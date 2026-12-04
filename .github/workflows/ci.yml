@@ -1,0 +1,138 @@
+# CI for babe-kv-cache (docs/plan.md section 14).
+# Jobs that depend on later milestones (abi, install-test, python) are added
+# together with the corresponding milestone (M6/M11).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: 4
+  CTEST_PARALLEL_LEVEL: 4
+  BABE_KV_PROP_ITERS: 200
+
+jobs:
+  build-test:
+    name: build-test (${{ matrix.compiler.name }}, ${{ matrix.build_type }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler:
+          - { name: gcc-12,   cc: gcc-12,   cxx: g++-12,     packages: "gcc-12 g++-12" }
+          - { name: gcc-13,   cc: gcc-13,   cxx: g++-13,     packages: "gcc-13 g++-13" }
+          - { name: gcc-14,   cc: gcc-14,   cxx: g++-14,     packages: "gcc-14 g++-14" }
+          - { name: clang-18, cc: clang-18, cxx: clang++-18, packages: "clang-18" }
+        build_type: [Debug, Release]
+    env:
+      CC: ${{ matrix.compiler.cc }}
+      CXX: ${{ matrix.compiler.cxx }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build ${{ matrix.compiler.packages }}
+      - name: Select preset
+        run: |
+          if [ "${{ matrix.build_type }}" = "Debug" ]; then
+            echo "PRESET=dev-debug" >> "$GITHUB_ENV"
+          else
+            echo "PRESET=dev-release" >> "$GITHUB_ENV"
+          fi
+      - name: Configure
+        run: cmake --preset "$PRESET"
+      - name: Build
+        run: cmake --build --preset "$PRESET"
+      - name: Test
+        run: ctest --preset "$PRESET"
+
+  sanitizers:
+    name: sanitizers (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: gcc-13 asan-ubsan,   preset: asan-ubsan, cc: gcc-13,   cxx: g++-13 }
+          - { name: clang-18 asan-ubsan, preset: asan-ubsan, cc: clang-18, cxx: clang++-18 }
+          - { name: clang-18 tsan,       preset: tsan,       cc: clang-18, cxx: clang++-18 }
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build gcc-13 g++-13 clang-18 libclang-rt-18-dev
+      - name: Reduce ASLR entropy (sanitizer runtimes on recent kernels)
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }}
+      - name: Test
+        run: ctest --preset ${{ matrix.preset }}
+
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build clang-18 clang-format-18 clang-tidy-18
+      - name: clang-format
+        run: |
+          git ls-files -z '*.c' '*.h' '*.cpp' '*.hpp' \
+            | xargs -0 -r clang-format-18 --dry-run -Werror
+      - name: Configure (compile_commands.json for clang-tidy)
+        env:
+          CC: clang-18
+          CXX: clang++-18
+        run: cmake --preset dev-debug
+      - name: clang-tidy
+        run: |
+          git ls-files -z '*.c' '*.cpp' \
+            | grep -z -v '^plugins/bad/' \
+            | xargs -0 -r clang-tidy-18 -p build/dev-debug --quiet
+
+  coverage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build gcc-13 g++-13 gcovr
+      - name: Configure
+        env:
+          CC: gcc-13
+          CXX: g++-13
+        run: cmake --preset coverage
+      - name: Build
+        run: cmake --build --preset coverage
+      - name: Test
+        run: ctest --preset coverage
+      - name: Report (no threshold in v0.1)
+        run: |
+          mkdir -p coverage
+          gcovr --root . --object-directory build/coverage \
+            --gcov-executable gcov-13 \
+            --exclude 'build/' --exclude 'tests/' \
+            --txt --html-details coverage/index.html
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage/

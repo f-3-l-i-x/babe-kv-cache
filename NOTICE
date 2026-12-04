@@ -1,0 +1,47 @@
+babe-kv-cache
+Copyright (c) 2026 The babe-kv-cache authors
+Licensed under the MIT License (see LICENSE).
+
+This project re-implements the memory subsystem (KV cache, sliding-window
+KV cache, recurrent and hybrid memory, batch allocation) of llama.cpp. The
+logic is ported from, and verified against, the following upstream project:
+
+  llama.cpp / ggml
+  https://github.com/ggml-org/llama.cpp
+  Reference commit: 32da68d
+  Copyright (c) 2023-2026 The ggml authors
+  Licensed under the MIT License
+
+  Relevant upstream sources include src/llama-memory*.{h,cpp},
+  src/llama-kv-cache*.{h,cpp}, src/llama-kv-cells.h,
+  src/llama-memory-recurrent.{h,cpp}, src/llama-memory-hybrid.{h,cpp},
+  src/llama-batch.{h,cpp} and the f16 / q8_0 reference conversions in ggml.
+
+The upstream MIT license text applies to the ported portions:
+
+  MIT License
+
+  Copyright (c) 2023-2026 The ggml authors
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+Third-party components fetched at build time (not redistributed):
+
+  GoogleTest (tests only), https://github.com/google/googletest, tag v1.15.2,
+  BSD-3-Clause License.

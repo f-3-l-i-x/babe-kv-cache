@@ -1,0 +1,36 @@
+# Nightly jobs (docs/plan.md section 14): property tests with 20 000
+# iterations. Stub until the property tests exist (milestone M4); with no
+# tests labelled "property" the run is a no-op.
+# Fuzzing (v0.2) will be added here as well.
+name: nightly
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: 4
+  BABE_KV_PROP_ITERS: 20000
+
+jobs:
+  property:
+    runs-on: ubuntu-24.04
+    env:
+      CC: gcc-13
+      CXX: g++-13
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build gcc-13 g++-13
+      - name: Configure
+        run: cmake --preset dev-release
+      - name: Build
+        run: cmake --build --preset dev-release
+      - name: Property tests
+        run: ctest --test-dir build/dev-release -L property --output-on-failure --no-tests=ignore

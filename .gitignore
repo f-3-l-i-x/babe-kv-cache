@@ -1,0 +1,31 @@
+# Build trees (all presets use build/<preset>)
+/build/
+/build-*/
+/out/
+CMakeUserPresets.json
+
+# Tooling caches
+.cache/
+compile_commands.json
+.clangd
+.ccls-cache/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
+
+# Coverage
+*.gcda
+*.gcno
+*.gcov
+/coverage/
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store

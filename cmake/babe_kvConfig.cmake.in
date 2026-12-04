@@ -1,0 +1,22 @@
+# babe_kvConfig.cmake: package configuration for find_package(babe_kv).
+#
+# Provides (once installed targets exist, see docs/plan.md section 14):
+#   babe_kv::babe_kv             core library (incl. C facade)
+#   babe_kv::babe_kv_static_pic  static PIC library for plugins
+#   babe_kv::babe_kv_policies    engine-side helpers
+#   babe_kv::babe_kv_ref         reference attention / toy models (optional)
+#   babe_kv::plugin_sdk          header-only plugin SDK
+# and the CMake function babe_kv_add_plugin() (BabeKvPlugin.cmake).
+
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
+# The exported targets file is installed together with the first library
+# target. It is optional so that the M0 scaffold package stays loadable.
+include("${CMAKE_CURRENT_LIST_DIR}/babe_kvTargets.cmake" OPTIONAL)
+
+include("${CMAKE_CURRENT_LIST_DIR}/BabeKvPlugin.cmake")
+
+check_required_components(babe_kv)

@@ -1,0 +1,128 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "BABE_KV_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "dev",
+      "hidden": true,
+      "inherits": "base",
+      "cacheVariables": { "BABE_KV_WERROR": "ON" }
+    },
+    {
+      "name": "dev-debug",
+      "displayName": "Dev Debug (-Werror)",
+      "inherits": "dev",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "dev-release",
+      "displayName": "Dev Release (-Werror)",
+      "inherits": "dev",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "asan-ubsan",
+      "displayName": "ASan + UBSan (-Werror)",
+      "inherits": "dev",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "BABE_KV_SANITIZE": "address;undefined"
+      }
+    },
+    {
+      "name": "tsan",
+      "displayName": "TSan (-Werror)",
+      "inherits": "dev",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "BABE_KV_SANITIZE": "thread"
+      }
+    },
+    {
+      "name": "coverage",
+      "displayName": "Coverage (gcovr report)",
+      "inherits": "dev",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "BABE_KV_COVERAGE": "ON"
+      }
+    },
+    {
+      "name": "debug",
+      "displayName": "Debug (warnings not fatal)",
+      "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "release",
+      "displayName": "Release (warnings not fatal)",
+      "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "dev-debug",   "configurePreset": "dev-debug" },
+    { "name": "dev-release", "configurePreset": "dev-release" },
+    { "name": "asan-ubsan",  "configurePreset": "asan-ubsan" },
+    { "name": "tsan",        "configurePreset": "tsan" },
+    { "name": "coverage",    "configurePreset": "coverage" },
+    { "name": "debug",       "configurePreset": "debug" },
+    { "name": "release",     "configurePreset": "release" }
+  ],
+  "testPresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error", "stopOnFailure": false }
+    },
+    { "name": "dev-debug",   "inherits": "base", "configurePreset": "dev-debug" },
+    { "name": "dev-release", "inherits": "base", "configurePreset": "dev-release" },
+    {
+      "name": "asan-ubsan",
+      "inherits": "base",
+      "configurePreset": "asan-ubsan",
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1:strict_string_checks=1:detect_stack_use_after_return=1",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      }
+    },
+    {
+      "name": "tsan",
+      "inherits": "base",
+      "configurePreset": "tsan",
+      "environment": { "TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1" }
+    },
+    { "name": "coverage",    "inherits": "base", "configurePreset": "coverage" },
+    { "name": "debug",       "inherits": "base", "configurePreset": "debug" },
+    { "name": "release",     "inherits": "base", "configurePreset": "release" }
+  ],
+  "workflowPresets": [
+    {
+      "name": "dev-debug",
+      "steps": [
+        { "type": "configure", "name": "dev-debug" },
+        { "type": "build",     "name": "dev-debug" },
+        { "type": "test",      "name": "dev-debug" }
+      ]
+    },
+    {
+      "name": "asan-ubsan",
+      "steps": [
+        { "type": "configure", "name": "asan-ubsan" },
+        { "type": "build",     "name": "asan-ubsan" },
+        { "type": "test",      "name": "asan-ubsan" }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+/* Linker version script for babe_kv plugins (C ABI v1).
+ * Only the entry point is exported; everything else stays local.
+ * See docs/plan.md section 11.2, rule 10. */
+{
+  global:
+    babe_kv_plugin_entry_v1;
+  local:
+    *;
+};

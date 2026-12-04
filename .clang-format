@@ -1,0 +1,41 @@
+# clang-format 18. CI runs: clang-format --dry-run -Werror on all C/C++ sources.
+---
+BasedOnStyle: Google
+Language: Cpp
+Standard: c++20
+ColumnLimit: 100
+IndentWidth: 2
+ContinuationIndentWidth: 4
+AccessModifierOffset: -1
+PointerAlignment: Left
+ReferenceAlignment: Left
+DerivePointerAlignment: false
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Never
+AllowShortEnumsOnASingleLine: false
+BreakBeforeBraces: Attach
+FixNamespaceComments: true
+NamespaceIndentation: None
+IncludeBlocks: Regroup
+IncludeCategories:
+  # 1. gtest / gmock
+  - Regex: '^<(gtest|gmock)/'
+    Priority: 1
+  # 2. project headers
+  - Regex: '^[<"](babe_kv|babe_kv_ref|babe_kv_testkit)/'
+    Priority: 3
+  # 3. C system headers
+  - Regex: '^<[a-z_0-9/]+\.h>'
+    Priority: 4
+  # 4. C++ standard library
+  - Regex: '^<[a-z_0-9]+>'
+    Priority: 5
+  - Regex: '.*'
+    Priority: 6
+SortIncludes: CaseSensitive
+---
+Language: Json
+DisableFormat: true
+...
