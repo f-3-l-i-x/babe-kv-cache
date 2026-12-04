@@ -117,6 +117,7 @@ class BABE_KV_EXPORT kv_cache final : public memory_i, public detail::composable
   memory_context_ptr init_ubatches(std::span<const ubatch> ubatches) override;
   [[nodiscard]] errc check_seq_op(const detail::seq_op& op) const override;
   void validate_seq_op(const detail::seq_op& op) const override;
+  void prepare_seq_op(const detail::seq_op& op) override;
   /// Reads and checks the whole payload and simulates the placement of its
   /// cells (state_read without the commit point and without a change).
   std::unique_ptr<detail::state_stage> stage_state_read(io_read_i& io, seq_id_t seq,
@@ -208,7 +209,8 @@ class BABE_KV_EXPORT kv_cache final : public memory_i, public detail::composable
 
  private:
   friend struct test::kv_cache_access;
-  struct kv_stage;  // stage_state_read / commit_state_read
+  struct kv_stage;     // stage_state_read / commit_state_read
+  struct seq_op_plan;  // the allocations of a sequence operation (S-87)
 
   struct layer {
     int32_t il = -1;
@@ -218,6 +220,11 @@ class BABE_KV_EXPORT kv_cache final : public memory_i, public detail::composable
 
   void check_seq(seq_id_t seq, const char* what) const;
   void validate_op(const detail::seq_op& op) const;  // throws like the operation
+  // everything a valid sequence operation allocates, before its first change
+  [[nodiscard]] std::unique_ptr<seq_op_plan> make_plan(const detail::seq_op& op) const;
+  // the plan of prepare_seq_op if it is for op and the cache did not change
+  // since, otherwise a new one
+  [[nodiscard]] std::unique_ptr<seq_op_plan> take_plan(const detail::seq_op& op);
   void validate_ubatch(const ubatch& ub) const;
   void validate_positions(std::span<const ubatch> ubatches) const;  // S-29
   void seq_rm_impl(seq_id_t seq, pos_t p0, pos_t p1);
@@ -254,6 +261,7 @@ class BABE_KV_EXPORT kv_cache final : public memory_i, public detail::composable
   // already rotated (n_stream x n_layer, empty when no update is partial)
   std::vector<uint8_t> shift_done_;
   uint64_t gen_ = 0;
+  std::unique_ptr<seq_op_plan> plan_;  // prepare_seq_op
 };
 
 /// Context of kv_cache::init_batch / init_ubatches / init_full / init_update

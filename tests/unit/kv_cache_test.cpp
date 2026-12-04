@@ -645,6 +645,42 @@ TEST(KvCacheStreams, SeqKeepActsOnTheStreamOfTheSequenceOnly) {
 
 // --- unified mode ---------------------------------------------------------------
 
+TEST(KvCacheSeqOps, PreparedOperationIsOnlyUsedUnchanged) {  // composable_i, S-87
+  // prepare_seq_op allocates for exactly one operation on exactly this
+  // state: after a change, or for another operation, the operation computes
+  // its own plan
+  kv_cache kv(small_spec(), small_params(16, 2, true));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 10).status, memory_status::success);
+  const auto positions = [&](seq_id_t q) {
+    std::vector<pos_t> out;
+    for (const uint32_t i : kv.cells(0).seq_cells(q, 0, 100)) {
+      out.push_back(kv.cells(0).pos_get(i));
+    }
+    return out;
+  };
+  const detail::seq_op add{detail::seq_op::add, 0, 0, 5, -1, 3};
+  kv.prepare_seq_op(add);
+  ASSERT_TRUE(kv.seq_rm(0, 7, -1));  // the prepared cells of 7..9 are gone
+  kv.seq_add(0, 5, -1, 3);
+  kv.check_invariants();
+  EXPECT_EQ(positions(0), (std::vector<pos_t>{0, 1, 2, 3, 4, 8, 9}));
+  // prepared for another operation
+  const detail::seq_op cp{detail::seq_op::cp, 0, 1, -1, -1, 0};
+  kv.prepare_seq_op(cp);
+  kv.seq_cp(0, 1, 0, 3);
+  kv.check_invariants();
+  EXPECT_EQ(positions(1), (std::vector<pos_t>{0, 1, 2}));
+  // prepared and used
+  kv.prepare_seq_op(cp);
+  kv.seq_cp(0, 1, -1, -1);
+  kv.check_invariants();
+  EXPECT_EQ(positions(1), positions(0));
+  // an invalid operation is refused by the preparation as by the operation
+  EXPECT_EQ(code_of([&] { kv.prepare_seq_op({detail::seq_op::add, 0, 0, -1, -1, 1}); }),
+            errc::unsupported);  // shared cells (S-21)
+}
+
 TEST(KvCacheUnified, SharedPrefixViaSeqCp) {
   kv_cache kv(small_spec(), small_params(32, 2, true));
   batch_allocr balloc;

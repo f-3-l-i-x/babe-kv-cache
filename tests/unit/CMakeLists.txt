@@ -40,6 +40,16 @@ babe_kv_add_test(babe_kv_unit_kv
   LINK_LIBRARIES babe_kv)
 target_include_directories(babe_kv_unit_kv PRIVATE "${PROJECT_SOURCE_DIR}/tests/support")
 
+# Out-of-memory injection on the built-in memories. Its own executable: it
+# replaces the global operator new.
+babe_kv_add_test(babe_kv_unit_oom
+  LABEL unit
+  SOURCES
+    oom_test.cpp
+    ../support/alloc_failure.cpp
+  LINK_LIBRARIES babe_kv)
+target_include_directories(babe_kv_unit_oom PRIVATE "${PROJECT_SOURCE_DIR}/tests/support")
+
 babe_kv_add_test(babe_kv_unit_registry
   LABEL unit
   SOURCES

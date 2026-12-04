@@ -19,6 +19,7 @@
 #include <ostream>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -454,7 +455,9 @@ void kv_cache::validate_op(const detail::seq_op& op) const {
                                               "init_update().apply() again first");
       }
       const kv_cells& c = v_cells_[seq_to_stream_[static_cast<size_t>(op.seq)]];
-      for (const uint32_t i : c.seq_cells(op.seq, p0, p1)) {
+      // without allocating: a composite runs this check of its second child
+      // after the first child changed (S-87)
+      c.for_each_cell(op.seq, p0, p1, [&](uint32_t i) {
         if (c.seq_count(i) > 1) {
           throw error(errc::unsupported,
                       std::string("kv_cache::") + (is_add ? "seq_add" : "seq_div") + ": cell " +
@@ -470,7 +473,7 @@ void kv_cache::validate_op(const detail::seq_op& op) const {
                                              (is_add ? "seq_add" : "seq_div") +
                                              ": position or shift overflows");
         }
-      }
+      });
       return;
     }
   }
@@ -675,10 +678,21 @@ void kv_cache::apply_ubatch(const slot_info& sinfo, const ubatch& ub) {
       per * sinfo.n_groups() != ub.n_tokens) {
     throw error(errc::invalid_arg, "kv_cache::apply_ubatch: slot does not match the ubatch");
   }
+  // Strong guarantee (semantics.md S-87): every allocation comes before the
+  // first change. The index nodes of the new cells come from a pool, the
+  // removals (SWA reuse, I7 purge) only erase nodes. The slot was found on
+  // this very state (the context checks the generation), so the cell
+  // operations below cannot refuse.
+  std::vector<pos_t> max_rm(params_.n_seq_max, -1);
+  size_t n_ids = 0;
+  for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+    n_ids += static_cast<size_t>(ub.n_seq_id[i]);
+  }
+  kv_cells::node_pool pool;
+  kv_cells::reserve(pool, ub.n_tokens, n_ids);
+
   ++gen_;
   sync_swa_floors();
-
-  std::vector<pos_t> max_rm(params_.n_seq_max, -1);
   bool any_rm = false;
   for (uint32_t g = 0; g < sinfo.n_groups(); ++g) {
     kv_cells& cells = v_cells_[sinfo.strm[g]];
@@ -694,9 +708,9 @@ void kv_cache::apply_ubatch(const slot_info& sinfo, const ubatch& ub) {
         any_rm = true;
         cells.rm(idx);
       }
-      cells.pos_set(idx, ub.pos[i]);
+      cells.pos_set(idx, ub.pos[i], pool);
       for (int32_t k = 0; k < ub.n_seq_id[i]; ++k) {
-        cells.seq_add(idx, ub.seq_id[i][k]);
+        cells.seq_add(idx, ub.seq_id[i][k], pool);
       }
     }
   }
@@ -727,7 +741,10 @@ void kv_cache::apply_ubatch(const slot_info& sinfo, const ubatch& ub) {
 std::vector<kv_cache::slot_info> kv_cache::prepare(std::span<const ubatch> ubatches) {
   // Undo log. A stream gets a full snapshot as soon as one of its slot cells
   // is occupied (SWA reuse: the I7 purge can touch cells outside the slot);
-  // otherwise only the slot cells are saved. Restored in reverse order.
+  // otherwise only the slot cells are recorded: they were empty, so undoing
+  // them clears them. Restored in reverse order, without allocating (moves
+  // and removals only), so a failed allocation during the dry run leaves the
+  // cache unchanged (semantics.md S-87).
   struct undo_t {
     uint32_t stream;
     bool full;
@@ -736,20 +753,25 @@ std::vector<kv_cache::slot_info> kv_cache::prepare(std::span<const ubatch> ubatc
   };
   std::vector<undo_t> undo;
   std::vector<bool> full_saved(n_stream_, false);
-  const std::vector<uint32_t> heads_old = v_heads_;
-  const std::vector<pos_t> floors_old = swa_floor_;
+  std::vector<uint32_t> heads_old = v_heads_;
+  std::vector<pos_t> floors_old = swa_floor_;
   const uint64_t gen_old = gen_;
 
-  auto restore = [&]() {
+  auto restore = [&]() noexcept {
     for (auto it = undo.rbegin(); it != undo.rend(); ++it) {
+      kv_cells& cells = v_cells_[it->stream];
       if (it->full) {
-        v_cells_[it->stream].restore_all(it->saved);
-      } else {
-        v_cells_[it->stream].set(it->idxs, it->saved);
+        cells = std::move(it->saved);
+        continue;
+      }
+      for (const uint32_t i : it->idxs) {
+        if (!cells.is_empty(i)) {
+          cells.rm(i);
+        }
       }
     }
-    v_heads_ = heads_old;
-    swa_floor_ = floors_old;
+    v_heads_ = std::move(heads_old);
+    swa_floor_ = std::move(floors_old);
     gen_ = gen_old;
   };
 
@@ -778,7 +800,7 @@ std::vector<kv_cache::slot_info> kv_cache::prepare(std::span<const ubatch> ubatc
           undo.push_back(undo_t{strm, true, {}, cells.snapshot_all()});
           full_saved[strm] = true;
         } else {
-          undo.push_back(undo_t{strm, false, sinfo.idxs[g], cells.cp(sinfo.idxs[g])});
+          undo.push_back(undo_t{strm, false, sinfo.idxs[g], kv_cells{}});
         }
       }
       apply_ubatch(sinfo, ub);
@@ -990,22 +1012,112 @@ bool kv_cache::seq_rm(seq_id_t seq, pos_t p0, pos_t p1) {
   return true;
 }
 
+// Everything a sequence operation allocates, made before its first change,
+// so that the operation is atomic also when memory runs out (S-87).
+struct kv_cache::seq_op_plan {
+  detail::seq_op op;
+  uint64_t gen = 0;
+  // seq_cp within a stream: the cells of src in the range, and a node for
+  // each; seq_add / seq_div: the cells of the sequence in the range
+  std::vector<uint32_t> cells;
+  kv_cells::node_pool pool;
+  // seq_cp across streams: the new cells of the dst stream
+  std::unique_ptr<kv_cells> next;
+};
+
+std::unique_ptr<kv_cache::seq_op_plan> kv_cache::make_plan(const detail::seq_op& op) const {
+  auto plan = std::make_unique<seq_op_plan>();
+  plan->op = op;
+  plan->gen = gen_;
+  pos_t p0 = op.p0;
+  pos_t p1 = op.p1;
+  normalize_range(p0, p1);
+  switch (op.kind) {
+    case detail::seq_op::cp: {
+      if (op.seq == op.dst) {
+        break;
+      }
+      const uint32_t s_src = seq_to_stream_[static_cast<size_t>(op.seq)];
+      const uint32_t s_dst = seq_to_stream_[static_cast<size_t>(op.dst)];
+      const kv_cells& from = v_cells_[s_src];
+      if (s_src == s_dst) {
+        plan->cells = from.seq_cells(op.seq, p0, p1);
+        kv_cells::reserve(plan->pool, 0, plan->cells.size());
+        break;
+      }
+      // the dst stream takes over the cells of src (same indices, pending
+      // shifts kept)
+      plan->next = std::make_unique<kv_cells>();
+      kv_cells& next = *plan->next;
+      next.resize(from.size());
+      const uint32_t end = from.used_max_p1();
+      for (uint32_t i = 0; i < end; ++i) {
+        if (from.is_empty(i) || !from.seq_has(i, op.seq)) {
+          continue;
+        }
+        const pos_t shift = from.get_shift(i);
+        next.pos_set(i, from.pos_get(i) - shift);
+        next.seq_add(i, op.dst);
+        if (shift != 0) {
+          (void)next.pos_add(i, shift);
+        }
+      }
+      if (from.seq_merged(op.seq)) {
+        next.seq_mark_merged(op.dst);
+      }
+      break;
+    }
+    case detail::seq_op::keep:
+      break;
+    case detail::seq_op::add:
+    case detail::seq_op::div: {
+      const bool noop = op.kind == detail::seq_op::add ? op.arg == 0 : op.arg == 1;
+      if (!noop && p0 < p1) {
+        const kv_cells& cells = v_cells_[seq_to_stream_[static_cast<size_t>(op.seq)]];
+        plan->cells = cells.seq_cells(op.seq, p0, p1);
+      }
+      break;
+    }
+  }
+  return plan;
+}
+
+std::unique_ptr<kv_cache::seq_op_plan> kv_cache::take_plan(const detail::seq_op& op) {
+  std::unique_ptr<seq_op_plan> plan = std::move(plan_);
+  if (plan && plan->gen == gen_ && plan->op.kind == op.kind && plan->op.seq == op.seq &&
+      plan->op.dst == op.dst && plan->op.p0 == op.p0 && plan->op.p1 == op.p1 &&
+      plan->op.arg == op.arg) {
+    return plan;
+  }
+  return make_plan(op);
+}
+
+void kv_cache::prepare_seq_op(const detail::seq_op& op) {
+  validate_op(op);
+  plan_ = make_plan(op);
+}
+
 void kv_cache::seq_cp(seq_id_t src, seq_id_t dst, pos_t p0, pos_t p1) {
-  validate_op({detail::seq_op::cp, src, dst, p0, p1, 0});
+  const detail::seq_op op{detail::seq_op::cp, src, dst, p0, p1, 0};
+  validate_op(op);
   if (src == dst) {
     return;
   }
+  const std::unique_ptr<seq_op_plan> plan = take_plan(op);  // every allocation (S-87)
   normalize_range(p0, p1);
   const uint32_t s_src = seq_to_stream_[static_cast<size_t>(src)];
   const uint32_t s_dst = seq_to_stream_[static_cast<size_t>(dst)];
+  if (s_src != s_dst && !plan->next) {
+    throw error(errc::internal, "kv_cache::seq_cp: the plan has no cells for the dst stream");
+  }
   ++gen_;
 
   if (s_src == s_dst) {
     // implicit seq_rm(dst, p0, p1) keeps I6 (deliberate deviation, semantics.md)
     kv_cells& cells = v_cells_[s_src];
     move_head_back(s_src, cells.seq_rm(dst, p0, p1));
-    for (const uint32_t i : cells.seq_cells(src, p0, p1)) {
-      cells.seq_add(i, dst);
+    for (const uint32_t i : plan->cells) {
+      cells.seq_add(i, dst, plan->pool);
     }
     if (cells.seq_merged(src)) {
       cells.seq_mark_merged(dst);
@@ -1015,26 +1127,10 @@ void kv_cache::seq_cp(seq_id_t src, seq_id_t dst, pos_t p0, pos_t p1) {
     return;
   }
 
-  // across streams: the dst stream takes over the cells (same indices, pending
-  // shifts kept) and the head; the data is copied immediately
-  const kv_cells& from = v_cells_[s_src];
-  kv_cells& to = v_cells_[s_dst];
-  to.reset();
-  const uint32_t end = from.used_max_p1();
-  for (uint32_t i = 0; i < end; ++i) {
-    if (from.is_empty(i) || !from.seq_has(i, src)) {
-      continue;
-    }
-    const pos_t shift = from.get_shift(i);
-    to.pos_set(i, from.pos_get(i) - shift);
-    to.seq_add(i, dst);
-    if (shift != 0) {
-      (void)to.pos_add(i, shift);
-    }
-  }
-  if (from.seq_merged(src)) {
-    to.seq_mark_merged(dst);
-  }
+  // across streams: the dst stream takes over the cells built by the plan
+  // and the head; the data is copied immediately
+  static_assert(std::is_nothrow_move_assignable_v<kv_cells>);
+  v_cells_[s_dst] = std::move(*plan->next);
   v_heads_[s_dst] = v_heads_[s_src];
   for (const layer& l : layers_) {
     const bool ok_k = ops::copy_stream(l.k.stream(s_dst), l.k.stream(s_src));
@@ -1064,7 +1160,8 @@ void kv_cache::seq_keep(seq_id_t seq) {
 }
 
 void kv_cache::seq_add(seq_id_t seq, pos_t p0, pos_t p1, pos_t shift) {
-  validate_op({detail::seq_op::add, seq, 0, p0, p1, shift});
+  const detail::seq_op op{detail::seq_op::add, seq, 0, p0, p1, shift};
+  validate_op(op);
   if (shift == 0) {
     return;
   }
@@ -1072,10 +1169,12 @@ void kv_cache::seq_add(seq_id_t seq, pos_t p0, pos_t p1, pos_t shift) {
   if (p0 == p1) {
     return;
   }
+  // every allocation first (S-87); pos_add re-keys without allocating
+  const std::unique_ptr<seq_op_plan> plan = take_plan(op);
   const uint32_t strm = seq_to_stream_[static_cast<size_t>(seq)];
   kv_cells& cells = v_cells_[strm];
   uint32_t new_head = kv_size_;
-  for (const uint32_t i : cells.seq_cells(seq, p0, p1)) {
+  for (const uint32_t i : plan->cells) {
     if (cells.pos_add(i, shift)) {
       new_head = std::min(new_head, i);
     }
@@ -1088,7 +1187,8 @@ void kv_cache::seq_add(seq_id_t seq, pos_t p0, pos_t p1, pos_t shift) {
 }
 
 void kv_cache::seq_div(seq_id_t seq, pos_t p0, pos_t p1, int d) {
-  validate_op({detail::seq_op::div, seq, 0, p0, p1, d});
+  const detail::seq_op op{detail::seq_op::div, seq, 0, p0, p1, d};
+  validate_op(op);
   if (d == 1) {
     return;
   }
@@ -1096,8 +1196,10 @@ void kv_cache::seq_div(seq_id_t seq, pos_t p0, pos_t p1, int d) {
   if (p0 == p1) {
     return;
   }
+  // every allocation first (S-87); pos_div re-keys without allocating
+  const std::unique_ptr<seq_op_plan> plan = take_plan(op);
   kv_cells& cells = v_cells_[seq_to_stream_[static_cast<size_t>(seq)]];
-  for (const uint32_t i : cells.seq_cells(seq, p0, p1)) {
+  for (const uint32_t i : plan->cells) {
     cells.pos_div(i, d);
   }
   // the head is not touched (verified part 1, 3.12)

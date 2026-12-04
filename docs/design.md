@@ -178,12 +178,19 @@ S-18 to S-27 (and S-08, now implemented).
   `std::set<std::pair<pos, cell>>` like llama.cpp (S-24). Preconditions throw
   instead of asserting (S-25). A friend `test::kv_cells_access` lets the unit
   tests corrupt internals to prove that every invariant check fires.
+  Removals only erase index nodes and `pos_add` / `pos_div` re-key them in
+  place, so none of them allocates; `pos_set` / `seq_add` can take their
+  node from a `node_pool` reserved in advance (S-87).
 - **`kv_cache`:** one 64-byte aligned buffer holds all K/V tensors
   (`cache_k_l<il>`, `cache_v_l<il>`); `get_breakdown()` reports the tensor
   bytes without alignment padding, so it equals `estimate_bytes`.
   `prepare()` keeps an undo log (slot cells, or a full stream snapshot as
   soon as a slot reuses an occupied cell) and restores heads and the I7
-  bookkeeping, so `init_batch` never changes `state_digest` (S-18).
+  bookkeeping without allocating, so `init_batch` never changes
+  `state_digest` (S-18), also when it runs out of memory. `apply_ubatch`
+  and the sequence operations allocate everything before their first
+  change (a `node_pool`, a plan of the operation), so a failed allocation
+  leaves the cache unchanged (S-87).
   I7 is checked through a per-sequence "SWA floor" (highest evicted
   position); it is reset when the sequence is emptied, shifted or copied
   into. A mutation counter (`generation()`) makes stale contexts refuse
@@ -490,7 +497,10 @@ corrected expectations: `semantics.md` S-52 to S-57; the payload:
   "partial" flag) and a split policy (attempt number -> ubatches, `nullopt`
   when there is no further attempt). `init_batch` tries the attempts until
   every child places the same ubatches (`init_ubatches`); sequence operations
-  are checked on every child first (`can_seq_rm`, `validate_seq_op`);
+  are checked on every child first (`can_seq_rm`, `validate_seq_op`), then
+  every child allocates what its operation needs (`prepare_seq_op`), so that
+  no child changes unless all of them can (also when memory runs out,
+  semantics.md S-87);
   `seq_pos_min` / `seq_pos_max` default to max / min over the children;
   `init_update` combines the child update contexts and refuses a shift that
   `get_can_shift()` forbids; the breakdown sums the children and keeps the

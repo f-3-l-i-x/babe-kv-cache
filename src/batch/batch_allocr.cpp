@@ -101,10 +101,11 @@ struct batch_allocr::impl {
     arena.release();
   }
 
+  // Does not allocate: init() sizes `used` (one flag per token).
   void split_reset() noexcept {
     out_ids.clear();
     n_used = 0;
-    used.assign(pos.size(), false);
+    std::fill(used.begin(), used.end(), false);
   }
 
   // Array of n value-initialised T in the arena (nullptr for n == 0).
@@ -302,6 +303,7 @@ void batch_allocr::impl::init(const batch_view& b, const memory_i* mem, uint32_t
     }
   }
 
+  used.assign(n, false);  // the only allocation of split_reset() happens here
   split_reset();
 }
 

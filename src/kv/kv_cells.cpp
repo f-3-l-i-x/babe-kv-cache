@@ -39,6 +39,19 @@ void kv_cells::check_seq(seq_id_t s) {
   }
 }
 
+void kv_cells::reserve(node_pool& pool, size_t n_cell, size_t n_seq) {
+  pool.cell_nodes_.reserve(pool.cell_nodes_.size() + n_cell);
+  pool.seq_nodes_.reserve(pool.seq_nodes_.size() + n_seq);
+  std::set<uint32_t> cells;
+  for (size_t k = 0; k < n_cell; ++k) {
+    pool.cell_nodes_.push_back(cells.extract(cells.insert(cells.end(), 0)));
+  }
+  std::set<std::pair<pos_t, uint32_t>> seqs;
+  for (size_t k = 0; k < n_seq; ++k) {
+    pool.seq_nodes_.push_back(seqs.extract(seqs.insert(seqs.end(), {0, 0})));
+  }
+}
+
 void kv_cells::resize(uint32_t n) {
   pos_.assign(n, -1);
   shift_.assign(n, 0);
@@ -72,6 +85,14 @@ pos_t kv_cells::pos_get(uint32_t i) const {
 }
 
 void kv_cells::pos_set(uint32_t i, pos_t p) {
+  pos_set_impl(i, p, nullptr);
+}
+
+void kv_cells::pos_set(uint32_t i, pos_t p, node_pool& pool) {
+  pos_set_impl(i, p, &pool);
+}
+
+void kv_cells::pos_set_impl(uint32_t i, pos_t p, node_pool* pool) {
   check_index(i);
   if (pos_[i] != -1) {
     throw error(errc::invalid_arg, "kv_cells::pos_set: cell " + std::to_string(i) + " is occupied");
@@ -80,8 +101,16 @@ void kv_cells::pos_set(uint32_t i, pos_t p) {
     throw error(errc::invalid_arg,
                 "kv_cells::pos_set: position " + std::to_string(p) + " outside [0, max_pos]");
   }
+  // the only allocation comes first
+  if (pool != nullptr && !pool->cell_nodes_.empty()) {
+    std::set<uint32_t>::node_type node = std::move(pool->cell_nodes_.back());
+    pool->cell_nodes_.pop_back();
+    node.value() = i;
+    used_.insert(std::move(node));
+  } else {
+    used_.insert(i);
+  }
   pos_[i] = p;
-  used_.insert(i);
 }
 
 bool kv_cells::pos_in(uint32_t i, pos_t p0, pos_t p1) const {
@@ -99,10 +128,10 @@ bool kv_cells::pos_add(uint32_t i, pos_t d) {
   if (!fits_pos(p) || p > max_pos || !fits_pos(sh)) {  // INT32_MAX is reserved (S-28)
     throw error(errc::invalid_arg, "kv_cells::pos_add: position or shift overflows");
   }
-  seq_pos_rm(i);
   has_shift_ = true;
   if (p < 0) {
     // cleared for all owners (llama-verification part 1, 2.4)
+    seq_pos_rm(i);
     seq_[i].clear();
     pos_[i] = -1;
     shift_[i] = 0;
@@ -110,9 +139,10 @@ bool kv_cells::pos_add(uint32_t i, pos_t d) {
     used_.erase(i);
     return true;
   }
+  const pos_t p_old = pos_[i];
   pos_[i] = static_cast<pos_t>(p);
   shift_[i] = static_cast<pos_t>(sh);
-  seq_pos_add(i, true);
+  seq_pos_rekey(i, p_old);
   return false;
 }
 
@@ -130,11 +160,10 @@ void kv_cells::pos_div(uint32_t i, int d) {
   if (!fits_pos(sh)) {
     throw error(errc::invalid_arg, "kv_cells::pos_div: shift overflows");
   }
-  seq_pos_rm(i);
   pos_[i] = p_new;
   shift_[i] = static_cast<pos_t>(sh);  // new - old, like pos_add (S-08)
   has_shift_ = true;
-  seq_pos_add(i, true);
+  seq_pos_rekey(i, p_old);
 }
 
 pos_t kv_cells::get_shift(uint32_t i) const {
@@ -173,6 +202,14 @@ const seq_set& kv_cells::seq_get_all(uint32_t i) const {
 }
 
 void kv_cells::seq_add(uint32_t i, seq_id_t s) {
+  seq_add_impl(i, s, nullptr);
+}
+
+void kv_cells::seq_add(uint32_t i, seq_id_t s, node_pool& pool) {
+  seq_add_impl(i, s, &pool);
+}
+
+void kv_cells::seq_add_impl(uint32_t i, seq_id_t s, node_pool* pool) {
   check_index(i);
   check_seq(s);
   if (pos_[i] == -1) {
@@ -182,8 +219,17 @@ void kv_cells::seq_add(uint32_t i, seq_id_t s) {
     throw error(errc::invalid_arg, "kv_cells::seq_add: cell " + std::to_string(i) +
                                        " already has sequence " + std::to_string(s));
   }
+  // the only allocation comes first
+  auto& sp = seq_pos_[static_cast<size_t>(s)];
+  if (pool != nullptr && !pool->seq_nodes_.empty()) {
+    std::set<std::pair<pos_t, uint32_t>>::node_type node = std::move(pool->seq_nodes_.back());
+    pool->seq_nodes_.pop_back();
+    node.value() = {pos_[i], i};
+    sp.insert(std::move(node));
+  } else {
+    sp.insert({pos_[i], i});
+  }
   seq_[i].set(s);
-  seq_pos_[static_cast<size_t>(s)].insert({pos_[i], i});
 }
 
 bool kv_cells::seq_rm(uint32_t i, seq_id_t s) {
@@ -239,10 +285,27 @@ void kv_cells::rm(uint32_t i) {
 uint32_t kv_cells::seq_rm(seq_id_t s, pos_t p0, pos_t p1) {
   check_seq(s);
   uint32_t first_freed = size();
-  for (const uint32_t i : seq_cells(s, p0, p1)) {
-    if (seq_rm(i, s)) {
+  if (p0 >= p1) {
+    return first_freed;
+  }
+  // erases while iterating, without a list of the cells: a removal must not
+  // allocate (composite commits and seq_keep rely on it, semantics.md S-87)
+  auto& sp = seq_pos_[static_cast<size_t>(s)];
+  auto it = sp.lower_bound({p0, 0});
+  while (it != sp.end() && it->first < p1) {
+    const uint32_t i = it->second;
+    it = sp.erase(it);
+    seq_[i].reset(s);
+    if (seq_[i].none()) {
+      pos_[i] = -1;
+      shift_[i] = 0;
+      ext_[i] = cell_ext{};
+      used_.erase(i);
       first_freed = std::min(first_freed, i);
     }
+  }
+  if (sp.empty()) {
+    merged_.reset(s);
   }
   return first_freed;
 }
@@ -289,15 +352,26 @@ void kv_cells::seq_mark_merged(seq_id_t s) {
   }
 }
 
-void kv_cells::seq_pos_add(uint32_t i, bool detect_merge) {
+void kv_cells::seq_pos_add(uint32_t i) {
+  seq_[i].for_each([&](seq_id_t s) { seq_pos_[static_cast<size_t>(s)].insert({pos_[i], i}); });
+}
+
+void kv_cells::seq_pos_rekey(uint32_t i, pos_t p_old) noexcept {
+  const pos_t p_new = pos_[i];
   seq_[i].for_each([&](seq_id_t s) {
     auto& sp = seq_pos_[static_cast<size_t>(s)];
-    const auto [it, inserted] = sp.insert({pos_[i], i});
-    if (!detect_merge || !inserted) {
+    std::set<std::pair<pos_t, uint32_t>>::node_type node = sp.extract({p_old, i});
+    if (node.empty()) {
+      return;  // not indexed (a broken I3, reported by check_invariants)
+    }
+    node.value().first = p_new;
+    const auto res = sp.insert(std::move(node));
+    if (!res.inserted) {
       return;
     }
-    const bool dup_next = std::next(it) != sp.end() && std::next(it)->first == pos_[i];
-    const bool dup_prev = it != sp.begin() && std::prev(it)->first == pos_[i];
+    const auto it = res.position;
+    const bool dup_next = std::next(it) != sp.end() && std::next(it)->first == p_new;
+    const bool dup_prev = it != sp.begin() && std::prev(it)->first == p_new;
     if (dup_next || dup_prev) {
       merged_.set(s);
     }
@@ -353,7 +427,7 @@ void kv_cells::set(std::span<const uint32_t> idxs, const kv_cells& other) {
     seq_[i] = other.seq_[k];
     if (pos_[i] != -1) {
       used_.insert(i);
-      seq_pos_add(i, false);
+      seq_pos_add(i);
     }
     has_shift_ = has_shift_ || shift_[i] != 0;
   }

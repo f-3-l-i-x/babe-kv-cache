@@ -326,6 +326,62 @@ TEST(HybridState, EveryFailedReadLeavesBothChildrenUnchanged) {  // P-STATE, S-4
   b.check_invariants();
 }
 
+TEST(HybridState, SectionsThatDisagreeAreRefused) {  // S-78 (review M10)
+  // whole and sequence states spliced from two memories whose sequence 0
+  // ends at 9 and at 5: the attention section of one, the recurrent
+  // section of the other. Both directions break H1 (the attention child
+  // ending behind and before the recurrent state) and are refused before
+  // anything changes.
+  const memory_params p = hyb_params(64, 1);
+  memory_hybrid a(hyb_spec(), p);
+  hyb_engine ea(a);
+  ASSERT_EQ(ea.run(0, 0, 10), memory_status::success);
+  memory_hybrid b(hyb_spec(), p);
+  hyb_engine eb(b);
+  ASSERT_EQ(eb.run(0, 0, 6), memory_status::success);
+  // the first section (attention) of x, then the second (recurrent) of y
+  const auto splice = [](const std::vector<std::byte>& x, const std::vector<std::byte>& y) {
+    const size_t end_x = 16 + static_cast<size_t>(u64_at(x, 8));
+    const size_t end_y = 16 + static_cast<size_t>(u64_at(y, 8));
+    EXPECT_EQ(u32_at(x, 4), memory_hybrid::tag_attn);
+    EXPECT_EQ(u32_at(y, end_y), memory_hybrid::tag_recr);
+    std::vector<std::byte> out(x.begin(), x.begin() + static_cast<ptrdiff_t>(end_x));
+    out.insert(out.end(), y.begin() + static_cast<ptrdiff_t>(end_y), y.end());
+    return out;
+  };
+  for (const seq_id_t seq : {-1, 0}) {
+    const std::vector<std::byte> wa = hyb_bytes(a, seq);
+    const std::vector<std::byte> wb = hyb_bytes(b, seq);
+    struct splice_case {
+      std::vector<std::byte> bytes;
+      const char* what;
+    };
+    for (const splice_case& sc : {splice_case{splice(wa, wb), "attention at 9, recurrent at 5"},
+                                  splice_case{splice(wb, wa), "attention at 5, recurrent at 9"}}) {
+      for (const bool occupied : {false, true}) {
+        SCOPED_TRACE(std::string(sc.what) + ", seq " + std::to_string(seq) +
+                     (occupied ? ", into an occupied memory" : ", into an empty memory"));
+        memory_hybrid c(hyb_spec(), p);
+        if (occupied) {
+          hyb_engine ec(c);
+          ASSERT_EQ(ec.run(0, 0, 4), memory_status::success);
+        }
+        const hyb_snapshot before(c);
+        buffer_reader r(sc.bytes);
+        EXPECT_EQ(code_of([&] { c.state_read(r, seq); }), errc::state_mismatch);
+        EXPECT_EQ(hyb_snapshot(c), before);
+        c.check_invariants();
+      }
+    }
+    // the unspliced states are read
+    memory_hybrid c(hyb_spec(), p);
+    buffer_reader r(wa);
+    c.state_read(r, seq);
+    c.check_invariants();
+    EXPECT_EQ(c.seq_pos_max(0), 9);
+  }
+}
+
 TEST(HybridState, EnvelopeNamesTheHybridMemory) {  // 10.3
   const model_memory_spec spec = hyb_spec();
   const memory_params p = hyb_params(32, 2);

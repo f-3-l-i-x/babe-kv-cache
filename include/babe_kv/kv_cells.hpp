@@ -26,6 +26,7 @@
 
 #include <array>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <set>
 #include <span>
@@ -93,6 +94,25 @@ class BABE_KV_EXPORT kv_cells {
     friend bool operator==(const cell_ext&, const cell_ext&) = default;
   };
 
+  /// Nodes of the cell index allocated in advance (reserve()). pos_set and
+  /// seq_add with a pool take their node from it and do not allocate while it
+  /// holds one, so a caller can allocate first and then change the cells
+  /// without a failure point in between (strong guarantee of
+  /// kv_cache::apply_ubatch and kv_cache::seq_cp, docs/semantics.md S-87).
+  /// Any kv_cells can use the nodes of any pool.
+  class node_pool {
+   public:
+    [[nodiscard]] size_t n_cell_nodes() const noexcept { return cell_nodes_.size(); }
+    [[nodiscard]] size_t n_seq_nodes() const noexcept { return seq_nodes_.size(); }
+
+   private:
+    friend class kv_cells;
+    std::vector<std::set<uint32_t>::node_type> cell_nodes_;
+    std::vector<std::set<std::pair<pos_t, uint32_t>>::node_type> seq_nodes_;
+  };
+  /// Adds n_cell nodes for pos_set and n_seq nodes for seq_add to the pool.
+  static void reserve(node_pool& pool, size_t n_cell, size_t n_seq);
+
   /// Resizes to n cells and empties everything.
   void resize(uint32_t n);
   /// Empties every cell (size unchanged).
@@ -114,18 +134,21 @@ class BABE_KV_EXPORT kv_cells {
   [[nodiscard]] pos_t pos_get(uint32_t i) const;
   /// Occupies an empty cell with position p in [0, max_pos] (no sequence yet:
   /// I1 holds again once seq_add follows). error(invalid_arg) if the cell is
-  /// occupied or p is out of range.
+  /// occupied or p is out of range. Unchanged if it throws.
   void pos_set(uint32_t i, pos_t p);
+  /// pos_set with the index node taken from the pool.
+  void pos_set(uint32_t i, pos_t p, node_pool& pool);
   /// pos in [p0, p1); false for an empty cell when p0 >= 0.
   [[nodiscard]] bool pos_in(uint32_t i, pos_t p0, pos_t p1) const;
   /// pos += d, shift += d (new - old), has_shift = true. If the position
   /// becomes negative the cell is cleared for all its sequences and true is
   /// returned. error(invalid_arg) on an empty cell or if the new position
-  /// exceeds max_pos or the shift overflows.
+  /// exceeds max_pos or the shift overflows. Does not allocate (the index
+  /// nodes are re-keyed in place).
   bool pos_add(uint32_t i, pos_t d);
   /// pos /= d (d >= 1), shift += new - old (docs/semantics.md S-08: llama.cpp
   /// accumulates old - new), has_shift = true. error(invalid_arg) on an empty
-  /// cell or d < 1.
+  /// cell or d < 1. Does not allocate.
   void pos_div(uint32_t i, int d);
   /// Accumulated shift of the cell (0 for an empty cell).
   [[nodiscard]] pos_t get_shift(uint32_t i) const;
@@ -138,8 +161,11 @@ class BABE_KV_EXPORT kv_cells {
   [[nodiscard]] seq_id_t seq_get(uint32_t i) const;
   [[nodiscard]] const seq_set& seq_get_all(uint32_t i) const;
   /// Adds s to an occupied cell that does not have it yet (llama.cpp asserts
-  /// both), otherwise error(invalid_arg).
+  /// both), otherwise error(invalid_arg). Unchanged if it throws.
   void seq_add(uint32_t i, seq_id_t s);
+  /// seq_add with the index node taken from the pool.
+  void seq_add(uint32_t i, seq_id_t s, node_pool& pool);
+  // The removals below only erase index nodes: they never allocate.
   /// Removes s from a cell that has it (otherwise error(invalid_arg)); true if
   /// the cell is empty afterwards.
   bool seq_rm(uint32_t i, seq_id_t s);
@@ -151,10 +177,24 @@ class BABE_KV_EXPORT kv_cells {
 
   // --- per sequence (s in [0, max_seq), otherwise error(invalid_arg))
   /// Removes s from every cell with a position in [p0, p1); returns the lowest
-  /// index of a cell that became empty, or size() if none did.
+  /// index of a cell that became empty, or size() if none did. Does not
+  /// allocate.
   uint32_t seq_rm(seq_id_t s, pos_t p0, pos_t p1);
   /// Cells of s with a position in [p0, p1), ordered by (pos, cell).
   [[nodiscard]] std::vector<uint32_t> seq_cells(seq_id_t s, pos_t p0, pos_t p1) const;
+  /// Calls f(cell) for the cells of seq_cells(s, p0, p1) in the same order,
+  /// without allocating. f must not change the cells.
+  template <class F>
+  void for_each_cell(seq_id_t s, pos_t p0, pos_t p1, const F& f) const {
+    check_seq(s);
+    if (p0 >= p1) {
+      return;
+    }
+    const auto& sp = seq_pos_[static_cast<size_t>(s)];
+    for (auto it = sp.lower_bound({p0, 0}); it != sp.end() && it->first < p1; ++it) {
+      f(it->second);
+    }
+  }
   /// Smallest / largest position of s, -1 if s has no cell. O(1).
   [[nodiscard]] pos_t seq_pos_min(seq_id_t s) const;
   [[nodiscard]] pos_t seq_pos_max(seq_id_t s) const;
@@ -190,10 +230,14 @@ class BABE_KV_EXPORT kv_cells {
 
   void check_index(uint32_t i) const;
   static void check_seq(seq_id_t s);
+  void pos_set_impl(uint32_t i, pos_t p, node_pool* pool);
+  void seq_add_impl(uint32_t i, seq_id_t s, node_pool* pool);
   // insert / erase (pos[i], i) for every sequence of cell i
-  void seq_pos_add(uint32_t i, bool detect_merge);
+  void seq_pos_add(uint32_t i);
   void seq_pos_rm(uint32_t i);
   void seq_pos_erase(seq_id_t s, pos_t p, uint32_t i);
+  // (p_old, i) -> (pos[i], i) for every sequence of cell i, re-using the nodes
+  void seq_pos_rekey(uint32_t i, pos_t p_old) noexcept;
 
   std::vector<pos_t> pos_;
   std::vector<pos_t> shift_;

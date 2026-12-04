@@ -298,8 +298,8 @@ freeze `babe.kv.1` and envelope version 1: they are produced by the
 independent encoder `tests/data/gen_state_v1.py`, and `save_state` must
 reproduce each byte for byte (`G17State.*`, `Files/G17Layout.*`; the
 `babe.kv_iswa.1` files: `G17StateIswa.*`; the `babe.recurrent.1` files:
-`G17StateRecurrent.*`), and each
-must load with the expected cells and K/V elements:
+`G17StateRecurrent.*`; the `babe.hybrid.1` files: `G17StateHybrid.*`), and
+each must load with the expected cells and K/V elements:
 
 | File | Covers |
 |---|---|
@@ -311,6 +311,8 @@ must load with the expected cells and K/V elements:
 | `state_v1_iswa_partial.bin` | `babe.kv_iswa.1`, `state_partial_only` sequence state: the SWA section only (M8) |
 | `state_v1_recurrent.bin` | `babe.recurrent.1`: whole memory, a shared state written once with both ids, a layer without memory (M9) |
 | `state_v1_recurrent_seq.bin` | `babe.recurrent.1`, `state_partial_only` sequence state (the full state of one sequence, no ids) (M9) |
+| `state_v1_hybrid.bin` | `babe.hybrid.1`: whole memory, the attention section with a run of sequence 0 and cells shared by sequences 1 and 2, the recurrent section with `n_layer` 4 and the shared state written once (M10) |
+| `state_v1_hybrid_partial.bin` | `babe.hybrid.1`, `state_partial_only` sequence state of sequence 1: the recurrent section only (M10) |
 
 Regenerate them only together with a deliberate format change:
 

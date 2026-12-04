@@ -203,7 +203,10 @@ void memory_hybrid::seq_keep(seq_id_t seq) {
   }
   // kv_cache::seq_keep acts on the stream of seq only (verified part 1,
   // 3.11), the recurrent child drops every other state (B7): remove the
-  // other sequences from the attention child too, so that H1 holds (S-77)
+  // other sequences from the attention child too, so that H1 holds (S-77).
+  // These removals cannot fail after the children changed: the ids are
+  // valid and kv_cache::seq_rm never allocates (S-87), so seq_keep stays
+  // atomic (V2).
   for (uint32_t s = 0; s < params().n_seq_max; ++s) {
     const auto t = static_cast<seq_id_t>(s);
     if (t != seq && attn_->seq_pos_max(t) >= 0) {
@@ -216,14 +219,14 @@ pos_t memory_hybrid::attn_pos_max_after(const detail::seq_op& op, pos_t p0, pos_
   const bool is_add = op.kind == detail::seq_op::add;
   const kv_cells& cells = attn_->cells(attn_->seq_to_stream(op.seq));
   int64_t best = -1;
-  for (const uint32_t i : cells.seq_cells(op.seq, 0, pos_inf)) {
+  cells.for_each_cell(op.seq, 0, pos_inf, [&](uint32_t i) {
     const int64_t x = cells.pos_get(i);
     int64_t y = x;
     if (x >= p0 && x < p1) {
       y = is_add ? x + op.arg : x / op.arg;
     }
     best = std::max(best, y < 0 ? int64_t{-1} : y);
-  }
+  });
   return static_cast<pos_t>(best);
 }
 

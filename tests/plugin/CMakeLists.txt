@@ -54,7 +54,7 @@ target_compile_definitions(babe_kv_plugin_tests PRIVATE
 if(NOT "thread" IN_LIST BABE_KV_SANITIZE)
   babe_kv_add_test(babe_kv_plugin_oom_tests
     LABEL plugin
-    SOURCES cabi_oom_test.cpp
+    SOURCES cabi_oom_test.cpp ../support/alloc_failure.cpp
     LINK_LIBRARIES babe_kv babe_kv_testkit)
   target_include_directories(babe_kv_plugin_oom_tests PRIVATE
     "${PROJECT_SOURCE_DIR}/tests/support"

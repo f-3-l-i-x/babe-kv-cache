@@ -338,6 +338,14 @@ class BABE_KV_EXPORT composable_i {
   /// operation would throw. The default throws error(check_seq_op(op)) with
   /// a generic message.
   virtual void validate_seq_op(const seq_op& op) const;
+  /// Allocates in advance everything that the next call of exactly this
+  /// (valid) operation needs, so that the call cannot fail on an allocation
+  /// as long as the memory does not change in between. A composite prepares
+  /// every child before the first child changes, so that a sequence
+  /// operation is atomic across its children also when memory runs out
+  /// (V2, docs/semantics.md S-87). The default does nothing: for a memory
+  /// whose sequence operations do not allocate.
+  virtual void prepare_seq_op(const seq_op& op) { (void)op; }
   /// Changes on every mutation of the memory, so that a composite can refuse
   /// a context once any child changed (contract L1/L2 across children).
   /// 0 = not tracked (the default).

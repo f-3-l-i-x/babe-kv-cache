@@ -389,6 +389,12 @@ void composite_memory::validate_seq_op(const detail::seq_op& op) const {
 
 void composite_memory::run_seq_op(const detail::seq_op& op) {
   validate_seq_op(op);  // every child first: an error changes no child (P-ATOM)
+  // every child allocates what its operation needs before the first child
+  // changes, so that running out of memory changes no child either (V2,
+  // semantics.md S-87)
+  for (const child& c : children_) {
+    c.comp->prepare_seq_op(op);
+  }
   for (const child& c : children_) {
     switch (op.kind) {
       case detail::seq_op::cp:
@@ -567,12 +573,17 @@ bool composite_memory::commit_state_read(detail::state_stage& stage) noexcept {
       return false;  // unreachable: no child changed since staging
     }
   }
+  // The trims cannot fail once the sections are committed: the ids and the
+  // ranges were checked at stage time (can_seq_rm), and the trimmed children
+  // are attention caches (the base child of kv_iswa, the attention child of
+  // a hybrid without a window), whose seq_rm only erases index nodes and
+  // never allocates (kv_cells::seq_rm, semantics.md S-87).
   try {
     for (const composite_stage::trim& t : st->trims) {
       (void)children_[t.child].mem->seq_rm(t.seq, t.p0, -1);
     }
   } catch (...) {
-    return false;  // unreachable: the attention cache removes without allocating
+    return false;  // unreachable, see above
   }
   return true;
 }
