@@ -94,7 +94,8 @@ constexpr size_t header_fixed_bytes = 6 + 4 + 4 /* id length */ + 8 + 4 + 8 + 4 
                                       4 /* unified, v_trans, has_ext, reserved */ + 4 + 4;
 
 std::string dtype_name(dtype t) {
-  return is_valid(t) ? std::string(traits(t).name) : "dtype " + std::to_string(static_cast<uint32_t>(t));
+  return is_valid(t) ? std::string(traits(t).name)
+                     : "dtype " + std::to_string(static_cast<uint32_t>(t));
 }
 
 std::string id_text(const std::string& id) {
@@ -173,9 +174,8 @@ class envelope_reader final : public io_read_i {
       return;
     }
     if (verified_) {
-      throw error(errc::state_format,
-                  "state envelope: the payload is read beyond its trailer (" +
-                      std::to_string(payload_) + " bytes)");
+      throw error(errc::state_format, "state envelope: the payload is read beyond its trailer (" +
+                                          std::to_string(payload_) + " bytes)");
     }
     raw(dst, n, "payload");
     crc_ = crc32(dst, n, crc_);
@@ -233,7 +233,9 @@ class envelope_reader final : public io_read_i {
 // Reads a header from `io`, through `crc` if given.
 template <class Read>
 state_header decode_header(const Read& read) {
-  auto fail = [](const std::string& msg) { throw error(errc::state_format, "state header: " + msg); };
+  auto fail = [](const std::string& msg) {
+    throw error(errc::state_format, "state header: " + msg);
+  };
   std::array<std::byte, 10> start{};
   read(start.data(), start.size());
   if (std::memcmp(start.data(), state_magic.data(), state_magic.size()) != 0) {
@@ -242,9 +244,9 @@ state_header decode_header(const Read& read) {
   state_header h;
   h.version = get_u32(start.data() + 6);
   if (h.version != state_envelope_version) {
-    throw error(errc::state_mismatch, "state header: envelope version " +
-                                          std::to_string(h.version) + " is not supported (this is " +
-                                          std::to_string(state_envelope_version) + ")");
+    throw error(errc::state_mismatch,
+                "state header: envelope version " + std::to_string(h.version) +
+                    " is not supported (this is " + std::to_string(state_envelope_version) + ")");
   }
   std::array<std::byte, 4> len_b{};
   read(len_b.data(), len_b.size());
@@ -429,9 +431,9 @@ void check_state_header(const state_header& saved, const state_header& own, seq_
   if (saved.params_digest != own.params_digest || saved.type_k != own.type_k ||
       saved.type_v != own.type_v || saved.v_trans != own.v_trans) {
     mismatch("cache layout differs: state K/V " + dtype_name(saved.type_k) + "/" +
-             dtype_name(saved.type_v) + (saved.v_trans ? " v_trans" : "") +
-             ", memory " + dtype_name(own.type_k) + "/" +
-             dtype_name(own.type_v) + (own.v_trans ? " v_trans" : ""));
+             dtype_name(saved.type_v) + (saved.v_trans ? " v_trans" : "") + ", memory " +
+             dtype_name(own.type_k) + "/" + dtype_name(own.type_v) +
+             (own.v_trans ? " v_trans" : ""));
   }
   if (saved.has_ext != own.has_ext) {
     mismatch("cell extensions (has_ext) differ");
@@ -441,10 +443,10 @@ void check_state_header(const state_header& saved, const state_header& own, seq_
              ", read with flags " + std::to_string(own.flags));
   }
   if ((saved.seq == -1) != (seq == -1)) {
-    mismatch(saved.seq == -1 ? "a whole-memory state cannot be read into sequence " +
-                                   std::to_string(seq)
-                             : "the state of sequence " + std::to_string(saved.seq) +
-                                   " cannot be read as a whole memory");
+    mismatch(saved.seq == -1
+                 ? "a whole-memory state cannot be read into sequence " + std::to_string(seq)
+                 : "the state of sequence " + std::to_string(saved.seq) +
+                       " cannot be read as a whole memory");
   }
 }
 
@@ -497,9 +499,9 @@ state_blob_info verify_state_blob(std::span<const std::byte> blob) {
   info.payload_bytes = get_u64(t);
   info.crc = get_u32(t + 8);
   if (info.payload_bytes != payload) {
-    throw error(errc::state_format, "state blob: the trailer says " +
-                                        std::to_string(info.payload_bytes) +
-                                        " payload bytes, the blob holds " + std::to_string(payload));
+    throw error(errc::state_format,
+                "state blob: the trailer says " + std::to_string(info.payload_bytes) +
+                    " payload bytes, the blob holds " + std::to_string(payload));
   }
   if (crc32(blob.data(), info.header_bytes + payload) != info.crc) {
     throw error(errc::state_format, "state blob: CRC-32 mismatch (damaged state)");

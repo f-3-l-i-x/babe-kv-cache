@@ -99,9 +99,9 @@ struct shadow_state {
     uint64_t data = 0;           // payload id of the K/V bytes
     friend bool operator==(const cell&, const cell&) = default;
   };
-  seq_id_t seq = -1;     // -1 = whole memory
-  bool partial = false;  // written with state_partial_only
-  bool empty = false;    // partial_only without a window: nothing was written
+  seq_id_t seq = -1;                       // -1 = whole memory
+  bool partial = false;                    // written with state_partial_only
+  bool empty = false;                      // partial_only without a window: nothing was written
   std::vector<std::vector<cell>> streams;  // whole: per stream; sequence: one list
   friend bool operator==(const shadow_state&, const shadow_state&) = default;
 };
@@ -250,7 +250,7 @@ class shadow_kv {
   std::vector<uint32_t> heads_;
   std::vector<bool> has_shift_;
   std::vector<std::vector<uint64_t>> data_;  // per stream and cell, see data()
-  std::map<int32_t, shadow_state> slots_;     // checkpoints
+  std::map<int32_t, shadow_state> slots_;    // checkpoints
   uint64_t next_payload_ = 1;
   shadow_fault fault_ = shadow_fault::none;
 };

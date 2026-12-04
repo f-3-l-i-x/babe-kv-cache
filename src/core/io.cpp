@@ -57,8 +57,8 @@ std::string errno_text() {
 file_writer::file_writer(const std::filesystem::path& path)
     : f_(std::fopen(path.string().c_str(), "wb")) {
   if (f_ == nullptr) {
-    throw error(errc::io, "file_writer: cannot open '" + path.string() + "' for writing" +
-                              errno_text());
+    throw error(errc::io,
+                "file_writer: cannot open '" + path.string() + "' for writing" + errno_text());
   }
 }
 

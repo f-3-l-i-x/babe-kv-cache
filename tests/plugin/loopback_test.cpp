@@ -352,8 +352,7 @@ TEST(Loopback, StatesMoveBetweenBuiltinAndLoopback) {
 
   for (const memory_factory* from : {direct.get(), &inproc, so.get()}) {
     for (const memory_factory* to : {direct.get(), &inproc, so.get()}) {
-      SCOPED_TRACE(from->name + " (" + from->origin + ") -> " + to->name + " (" + to->origin +
-                   ")");
+      SCOPED_TRACE(from->name + " (" + from->origin + ") -> " + to->name + " (" + to->origin + ")");
       const auto a = from->create(spec, params);
       static_cast<void>(tracer(*a, cfg).run(ops));
       buffer_writer whole;

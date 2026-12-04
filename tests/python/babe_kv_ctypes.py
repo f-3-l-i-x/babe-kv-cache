@@ -15,7 +15,9 @@ E_INVALID = -1
 E_NO_SLOT = -2
 E_UNSUPPORTED = -3
 E_REFUSED = -4
+E_STATE = -6
 E_INVALID_BATCH = -11
+E_STATE_MISMATCH = -12
 
 DTYPE_F32 = 0
 DTYPE_F16 = 1
@@ -103,6 +105,45 @@ class FactoryInfo(ctypes.Structure):
                 ("n_layer_kind_bindings", ctypes.c_uint32), ("reserved", ctypes.c_uint32)]
 
 
+IO_WRITE = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64)
+IO_READ = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64)
+
+
+class Io(ctypes.Structure):
+    _fields_ = [("struct_size", ctypes.c_uint32), ("reserved", ctypes.c_uint32),
+                ("user", ctypes.c_void_p), ("write", IO_WRITE), ("read", IO_READ)]
+
+
+class BytesSink:
+    """babe_kv_io that appends to a bytearray (keep the object alive while used)."""
+
+    def __init__(self):
+        self.data = bytearray()
+
+        def write(_user, src, n):
+            self.data += ctypes.string_at(src, n)
+            return OK
+
+        self.io = Io(ctypes.sizeof(Io), 0, None, IO_WRITE(write), IO_READ())
+
+
+class BytesSource:
+    """babe_kv_io that reads from bytes; a short read is E_IO (-10)."""
+
+    def __init__(self, data):
+        self.data = bytes(data)
+        self.at = 0
+
+        def read(_user, dst, n):
+            if self.at + n > len(self.data):
+                return -10
+            ctypes.memmove(dst, self.data[self.at:self.at + n], n)
+            self.at += n
+            return OK
+
+        self.io = Io(ctypes.sizeof(Io), 0, None, IO_WRITE(), IO_READ(read))
+
+
 P = ctypes.c_void_p
 PP = ctypes.POINTER(ctypes.c_void_p)
 ERR = ctypes.POINTER(Error)
@@ -148,6 +189,9 @@ _SIGNATURES = {
     "babe_kv_seq_keep": (I32, [P, I32, ERR]),
     "babe_kv_seq_pos_range": (I32, [P, I32, ctypes.POINTER(I32), ctypes.POINTER(I32), ERR]),
     "babe_kv_state_digest": (I32, [P, ctypes.POINTER(ctypes.c_uint64), ERR]),
+    "babe_kv_state_write": (I32, [P, ctypes.POINTER(Io), I32, U32, ERR]),
+    "babe_kv_state_read": (I32, [P, ctypes.POINTER(Io), I32, U32, ERR]),
+    "babe_kv_state_size": (I32, [P, I32, U32, ctypes.POINTER(ctypes.c_uint64), ERR]),
     "babe_kv_check_invariants": (I32, [P, ERR]),
     "babe_kv_fp32_to_fp16_row": (None, [P, P, ctypes.c_int64]),
     "babe_kv_fp16_to_fp32_row": (None, [P, P, ctypes.c_int64]),

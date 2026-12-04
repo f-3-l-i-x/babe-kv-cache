@@ -306,7 +306,10 @@ std::string op::describe() const {
       break;
     case kind::state_rt:
       os << "state_rt(" << seq << " -> " << dst << (partial ? ", partial" : "")
-         << (arg == 1 ? ", truncated" : arg == 2 ? ", damaged" : "") << ")";
+         << (arg == 1   ? ", truncated"
+             : arg == 2 ? ", damaged"
+                        : "")
+         << ")";
       break;
     case kind::checkpoint:
       if (restore) {

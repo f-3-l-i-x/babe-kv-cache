@@ -139,7 +139,7 @@ TEST(CMinimalKv, PassesTheAttentionPartsOfTheConformanceSuite) {  // PL-01
         << r.id << ": " << (r.failures.empty() ? "" : r.failures.front());
     passed += r.result == conformance::verdict::pass ? 1 : 0;
   }
-  EXPECT_EQ(passed, 12);  // everything except C-10 (M7) and C-14 (no K-shift)
+  EXPECT_EQ(passed, 12);  // everything except C-10 (no state I/O) and C-14 (no K-shift)
 }
 
 // ---------------------------------------------------------------------------

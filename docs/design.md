@@ -166,8 +166,12 @@ S-18 to S-27 (and S-08, now implemented).
   interfaces are non-copyable. `detail::seq_op`/`composable_i` live at the end
   of `memory.hpp` (no separate `detail/composable.hpp`).
 - **`io.hpp`:** `io_write_i`/`io_read_i` with `buffer_writer`,
-  `buffer_reader` and `counting_writer`; file streams come with the state
-  format (M7).
+  `buffer_reader`, `file_writer`, `file_reader` and `counting_writer`;
+  `io_read_i::commit_point()` marks the point of `state_read` after which the
+  memory changes (the envelope checks its trailer there, S-44).
+- **`state.hpp`** (M7): the host envelope (`save_state`, `load_state`,
+  `saved_state_size`, `verify_state_blob`, header encoding, CRC-32, params
+  digest); `state-format.md`, S-45.
 - **`kv_cells`:** the sequence bitset is `seq_set` (4 × `uint64_t` with
   `popcount`/`countr_zero` iteration); per-sequence positions are
   `std::set<std::pair<pos, cell>>` like llama.cpp (S-24). Preconditions throw
@@ -186,9 +190,13 @@ S-18 to S-27 (and S-08, now implemented).
 - **`kv_cache_context`:** batch, update (K-shift through `kv_cache::update`)
   and reservation (`init_full`, which owns its `ubatch_reserve` allocator)
   contexts. `stream_tokens`/`slot_indices`/`get_n_kv`/`set_input_kq_mask` are
-  complete; `cpy_k`/`cpy_v`/`get_k`/`get_v` returned failure until M5, the
-  state I/O throws `error(unsupported)` until M7 (`state_write` already
-  throws `pending_update` first, V5).
+  complete; `cpy_k`/`cpy_v`/`get_k`/`get_v` returned failure until M5.
+- **State I/O of `kv_cache`** (M7): the payload `babe.kv.1` follows
+  llama.cpp's layout; `state_read` stages the whole payload (cells and K/V
+  rows), places the cells on the live tables with an undo snapshot, passes
+  the commit point and only then commits, so every failure leaves the cache
+  unchanged (S-44). `state_write` throws `pending_update` with a pending
+  shift (V5).
 - **`state_digest`:** a word-wise 64-bit hash (FNV-style multiply plus a
   splitmix finaliser) over cell metadata, heads, SWA floors and all tensor
   bytes; only compared within one process.
@@ -227,7 +235,9 @@ Corrected plan expectations: `semantics.md` S-31.
   complete KQ mask (causal and non-causal, `row_stride > n_kv`), plus V1
   (digest unchanged by `init_batch`), V2 / P-ATOM (digest unchanged by every
   failing op), V3, V4, V5 (`state_write` throws `pending_update` exactly
-  while a shift is pending), the `shift_fn` deltas of `init_update`, the
+  while a shift is pending; otherwise the real `state_write` runs after every
+  op and must match `state_size`; after `failed_prepare` its bytes must be
+  unchanged, V1), the `shift_fn` deltas of `init_update`, the
   composite dry run `check_seq_op` and, for P-RING, "failed_prepare ⇔ some
   stream has fewer free cells than tokens" (without SWA / contiguity). It
   returns the first failure with a check id instead of using gtest, so the
@@ -241,8 +251,12 @@ Corrected plan expectations: `semantics.md` S-31.
   splitmix64 generator with integer-only helpers, so a seed reproduces the
   same ops with every compiler and standard library. Position arithmetic is
   done in 64 bits and saturates at `max_pos + 1` (a deliberately invalid
-  position) instead of overflowing. `state_roundtrip` and
-  `checkpoint` ops (plan 13.1) join with the state I/O in M7.
+  position) instead of overflowing. Since M7 the op kinds `state_rt`
+  (save, optionally truncate or damage, load into the same or another
+  sequence) and `checkpoint` (save into a slot, restore later) run through
+  the host envelope; their generator weights are 0 by default (the earlier
+  properties keep their op sequences), P-STATE and the loopback test enable
+  them (S-46).
 - **`shrinker`**: Zeller's ddmin over the ops (keeping the same check id),
   then over the tokens of every decode, then simplification of the decode
   options; `kv_reproducer()` prints a GoogleTest case in terms of the testkit

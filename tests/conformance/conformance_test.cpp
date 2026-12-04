@@ -6,7 +6,7 @@
 //   kv.dlopen       babe.loopback.kv from the loopback plugin library
 //   c_minimal_kv    the pure C11 plugin (PL-01: attention parts)
 // A check whose capability the target lacks is skipped with the reason
-// (e.g. C-14 for c_minimal_kv, C-10 until the state format of M7).
+// (C-10 and C-14 for c_minimal_kv: no CAP_STATE_IO, CAP_SEQ_ADD, CAP_SHIFT).
 #include <gtest/gtest.h>
 
 #include <babe_kv/plugin_loader.hpp>
@@ -90,14 +90,14 @@ INSTANTIATE_TEST_SUITE_P(Matrix, Conformance,
                          param_name);
 
 // The expected skips are exactly the ones the capabilities explain: the
-// built-in kv on every path runs everything but C-10; c_minimal_kv (no
-// CAP_SEQ_ADD / CAP_SHIFT) additionally skips C-14. Every check id is
-// covered (C-01..C-14), so a check that starts skipping is caught.
+// built-in kv on every path runs everything (C-10 since M7); c_minimal_kv
+// (no CAP_STATE_IO, CAP_SEQ_ADD, CAP_SHIFT) skips C-10 and C-14. Every check
+// id is covered (C-01..C-14), so a check that starts skipping is caught.
 TEST(ConformanceCoverage, SkipsAreExplainedByCapabilities) {
   for (const std::string& key : target_keys()) {
     const target& t = targets().at(key);
     for (const check_result& r : conformance::run_all(t)) {
-      const bool expected_skip = r.id == "C-10" || (key == "c_minimal_kv" && r.id == "C-14");
+      const bool expected_skip = key == "c_minimal_kv" && (r.id == "C-10" || r.id == "C-14");
       EXPECT_EQ(r.result == verdict::skip, expected_skip)
           << key << " " << r.id << ": " << r.skip_reason;
     }

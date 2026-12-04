@@ -606,9 +606,8 @@ errc shadow_kv::load_state(const shadow_state& st, seq_id_t dst) {
   }
   shadow_kv trial = *this;
   trial.seq_rm(dst, -1, -1);
-  const std::vector<shadow_state::cell> cells = st.streams.empty()
-                                                    ? std::vector<shadow_state::cell>{}
-                                                    : st.streams.front();
+  const std::vector<shadow_state::cell> cells =
+      st.streams.empty() ? std::vector<shadow_state::cell>{} : st.streams.front();
   if (!cells.empty()) {
     shadow_ubatch ub;
     for (size_t k = 0; k < cells.size(); ++k) {

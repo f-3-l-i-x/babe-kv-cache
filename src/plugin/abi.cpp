@@ -725,8 +725,8 @@ void c_io_reader::read_to(void* dst, size_t n) {
 void c_io_reader::commit_point() {
   const babe_kv_status st = io_.read(io_.user, nullptr, 0);
   if (st < 0) {
-    throw error(to_errc(st), "host io: the commit point was refused (" +
-                                 std::string(status_name(st)) + ")");
+    throw error(to_errc(st),
+                "host io: the commit point was refused (" + std::string(status_name(st)) + ")");
   }
 }
 

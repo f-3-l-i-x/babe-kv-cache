@@ -116,8 +116,7 @@ BABE_KV_EXPORT void load_state(memory_i& mem, const model_memory_spec& spec,
 /// Exact number of bytes save_state writes (counting dry run).
 [[nodiscard]] BABE_KV_EXPORT size_t saved_state_size(const memory_i& mem,
                                                      const model_memory_spec& spec,
-                                                     const memory_params& params,
-                                                     seq_id_t seq = -1,
+                                                     const memory_params& params, seq_id_t seq = -1,
                                                      uint32_t flags = state_all);
 
 /// A complete saved state, checked without a memory: header, trailer length

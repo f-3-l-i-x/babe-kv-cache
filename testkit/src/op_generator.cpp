@@ -463,8 +463,8 @@ class generator {
   }
 
   void random_step() {
-    std::array<uint32_t, 10> w{opt_.w_decode, opt_.w_rm,     opt_.w_cp,    opt_.w_keep,
-                               opt_.w_add,    opt_.w_div,    opt_.w_update, opt_.w_clear,
+    std::array<uint32_t, 10> w{opt_.w_decode, opt_.w_rm,  opt_.w_cp,     opt_.w_keep,
+                               opt_.w_add,    opt_.w_div, opt_.w_update, opt_.w_clear,
                                opt_.w_state,  opt_.w_ckpt};
     if (fill() > 0.75) {
       w[1] *= 3;  // keep the cache from staying full

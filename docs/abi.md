@@ -256,8 +256,31 @@ BABE_KV_DEFINE_PLUGINS(babe::kv::sdk::descriptor<paged_def>())
 `Loopback.DirectInProcessAndDlopenAgree` runs generated operation sequences
 on the built-in, the in-process ABI and the `dlopen` path and compares every
 observable result (status, ubatches, cells, masks, K/V bytes via
-`state_digest`, positions, errors). The state part of PL-02 follows with the
-state format in M7 (the loopback `kv` gets `CAP_STATE_IO` then).
+`state_digest`, the `state_write` payload, positions, errors); the generated
+operations include state roundtrips and checkpoints through the host
+envelope. `Loopback.StatesMoveBetweenBuiltinAndLoopback` loads a state of
+each path into each other path (PL-02 state part: same `state_format_id`,
+byte-identical payloads). The loopback `kv` has `CAP_STATE_IO` since M7.
+
+## State I/O
+
+`state_write` / `state_read` (`CAP_STATE_IO`) move the implementation's
+payload through a host stream (`babe_kv_io`); the host writes the envelope
+around it (header, trailer with length and CRC-32, `state-format.md`).
+`state_read` must be atomic: a plugin reads and checks its complete payload
+first and then announces its **commit point** with a read of 0 bytes and
+`dst == NULL` (`io->read(io->user, NULL, 0)`), before it changes anything.
+The host checks the envelope's trailer there and returns `E_STATE` if the
+state is damaged; the plugin then returns that status and leaves the memory
+unchanged. The SDK maps this to `io_read_i::commit_point()` (and never
+forwards other reads of 0 bytes). A plugin that never announces a commit
+point still works: the host checks the trailer after `state_read` returns
+and, on a mismatch, clears the target (the sequence, or the whole memory)
+before it reports `E_STATE` (semantics.md S-45 (5)). Status codes:
+`E_STATE` (malformed or damaged, `state_format`), `E_STATE_MISMATCH`
+(another model, format or layout), `E_NO_SLOT` (the cells do not fit),
+`E_PENDING` (`state_write` with a pending K-shift, V5), `E_IO` (the stream
+failed).
 
 ## C plugin `c_minimal_kv`
 
@@ -325,8 +348,10 @@ descriptor. With a model spec (`--model iswa`, `--layers
 '30*attn_full,2*attn_swa'`, `--swa standard:4096`, `--type-k q8_0`, ...) it
 prints the memory class, the required capabilities, `estimate_bytes`, the
 registry's selection and, for every implementation, why it would or would
-not be chosen (capabilities first, then `supports()`). Dumping a state file
-follows with the state format (M7).
+not be chosen (capabilities first, then `supports()`). `--state FILE` checks
+a saved state (envelope header, length, CRC-32) and prints its header; with
+a model spec it also says whether the state belongs to that model and K/V
+layout.
 
 ## Host C facade (`babe_kv_host.h`)
 
@@ -345,7 +370,7 @@ Deviations from the plan sketch: semantics.md S-40.
 | decode | `babe_kv_decode_begin` (`E_NO_SLOT` = `failed_prepare`), `_apply`, `_next`, `_ubatch`, `_end`; attention views `_has_attn_layer`, `_n_stream`, `_stream_tokens`, `_slot_indices`, `_get_n_kv`, `_cpy_kv`, `_get_kv`, `_set_input_kq_mask`; recurrent views `_has_recr_layer`, `_recr_cell`, `_get_rs` |
 | update | `babe_kv_update(handle, shift_cb, optimize, &status)` (init_update + apply), `babe_kv_get_can_shift` |
 | sequences | `babe_kv_clear`, `_can_seq_rm` / `_seq_rm` (`OK` or `E_REFUSED`), `_seq_cp`, `_seq_keep`, `_seq_add`, `_seq_div`, `_seq_pos_range` |
-| state, diagnostics | `babe_kv_state_write` / `_read` (`babe_kv_io`), `_state_size`, `_state_digest`, `_check_invariants` |
+| state, diagnostics | `babe_kv_state_write` / `_read` (`babe_kv_io`; with the host envelope, `state-format.md`; reads are atomic and may target another sequence), `_state_size` (exact bytes of `_state_write`), `_state_digest`, `_check_invariants` |
 | numerics | `babe_kv_fp32_to_fp16_row`, `babe_kv_fp16_to_fp32_row`, `babe_kv_quantize_row_q8_0`, `babe_kv_dequantize_row_q8_0` |
 
 Lifetimes: a handle keeps its plugin library alive (it may outlive the

@@ -72,8 +72,7 @@ inline void decode_data(kv_cache& kv, batch_builder& b) {
     ASSERT_NE(a, nullptr);
     for (const int32_t il : kv.layer_ids()) {
       for (const bool is_v : {false, true}) {
-        const uint32_t n_embd =
-            is_v ? kv.spec().n_embd_v_gqa(il) : kv.spec().n_embd_k_gqa(il);
+        const uint32_t n_embd = is_v ? kv.spec().n_embd_v_gqa(il) : kv.spec().n_embd_k_gqa(il);
         std::vector<float> rows;
         for (uint32_t t = 0; t < ub.n_tokens; ++t) {
           for (uint32_t d = 0; d < n_embd; ++d) {
@@ -122,8 +121,7 @@ inline std::vector<std::byte> cell_bytes(const kv_cache& kv, uint32_t s, uint32_
 
 /// The occupied cells (all, or those of `seq` relabelled as `as`), sorted:
 /// independent of cell indices and streams.
-inline std::vector<cell_content> content(const kv_cache& kv, seq_id_t seq = -1,
-                                         seq_id_t as = -1) {
+inline std::vector<cell_content> content(const kv_cache& kv, seq_id_t seq = -1, seq_id_t as = -1) {
   std::vector<cell_content> out;
   for (uint32_t s = 0; s < kv.n_stream(); ++s) {
     const kv_cells& c = kv.cells(s);

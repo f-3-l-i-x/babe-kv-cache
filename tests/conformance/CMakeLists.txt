@@ -36,3 +36,13 @@ add_test(NAME InspectTool.RejectionReasons
 set_tests_properties(InspectTool.RejectionReasons PROPERTIES
   LABELS conformance
   PASS_REGULAR_EXPRESSION "class +attention_swa.*babe.c_minimal_kv: rejected: missing capabilities attn_swa")
+# babe-kv-inspect --state: the golden state file G-17 (envelope check and header)
+add_test(NAME InspectTool.StateFile
+  COMMAND babe-kv-inspect --quiet --state "${PROJECT_SOURCE_DIR}/tests/data/state_v1.bin")
+set_tests_properties(InspectTool.StateFile PROPERTIES
+  LABELS conformance
+  PASS_REGULAR_EXPRESSION "payload 316 B, CRC-32 0x[0-9a-f]+ \\(ok\\).*format +babe.kv.1.*K / V +f16 / f32.*content +whole memory")
+add_test(NAME InspectTool.DamagedStateFile
+  COMMAND babe-kv-inspect --quiet --state "${PROJECT_SOURCE_DIR}/tests/data/g12_attention.bin")
+set_tests_properties(InspectTool.DamagedStateFile PROPERTIES
+  LABELS conformance WILL_FAIL TRUE)

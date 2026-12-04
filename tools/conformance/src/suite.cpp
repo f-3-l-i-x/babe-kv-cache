@@ -8,6 +8,7 @@
 #include <babe_kv/model_spec.hpp>
 #include <babe_kv/params.hpp>
 #include <babe_kv/registry.hpp>
+#include <babe_kv/state.hpp>
 #include <babe_kv/tensor.hpp>
 #include <babe_kv/types.hpp>
 #include <babe_kv_ref/toy_transformer.hpp>
@@ -461,6 +462,19 @@ bool try_digest(const memory_i& m, uint64_t* out) {
   }
 }
 
+/// The payload of state_write (needs CAP_STATE_IO).
+std::vector<std::byte> payload_of(const memory_i& m, seq_id_t seq = -1) {
+  buffer_writer w;
+  m.state_write(w, seq, state_all);
+  return w.take();
+}
+
+std::vector<std::byte> saved(const memory_i& m, const config& cfg, seq_id_t seq) {
+  buffer_writer w;
+  save_state(m, cfg.spec, cfg.params, w, seq, state_all);
+  return w.take();
+}
+
 // ---------------------------------------------------------------------------
 // C-01 fresh memory
 
@@ -560,11 +574,18 @@ void c04(ctx& c, const target& t) {
     }
     c.expect(m.state_digest() == d0, "destroying an unapplied context changed the state (V1)");
     // no room: 12 more tokens do not fit into 16 cells
+    std::vector<std::byte> p0;
+    if (has(t, BABE_KV_CAP_STATE_IO)) {
+      p0 = payload_of(m);
+    }
     const memory_status st = e.decode_run(c, 0, 5, 12);
     c.expect(st == memory_status::failed_prepare,
              "12 tokens into a full cache: " + std::string(to_string(st)) +
                  " (expected failed_prepare)");
     c.expect(m.state_digest() == d0, "failed_prepare changed the state (V1)");
+    if (has(t, BABE_KV_CAP_STATE_IO)) {
+      c.expect(payload_of(m) == p0, "state_write after failed_prepare is not byte-identical (V1)");
+    }
     // invalid n_ubatch
     expect_throws(c, errc::invalid_arg, "init_batch with n_ubatch > params.n_ubatch", [&] {
       std::vector<pos_t> pos{5};
@@ -1301,7 +1322,7 @@ void c14(ctx& c, const target& t) {
         m.state_write(w);
       });
     } else {
-      c.note("state_write part not checked: no CAP_STATE_IO (M7)");
+      c.note("state_write part not checked: no CAP_STATE_IO");
     }
     c.expect(e.update(c) == memory_status::success, "init_update with a pending shift");
     e.must_decode(c, 0, 8, 1);
@@ -1309,8 +1330,110 @@ void c14(ctx& c, const target& t) {
   });
 }
 
-void c10(ctx& c, const target& /*t*/) {
-  c.skip("state roundtrip: the state format and state I/O arrive with M7");
+// ---------------------------------------------------------------------------
+// C-10 state roundtrip through the host envelope (P-STATE, shortened)
+
+void c10(ctx& c, const target& t) {
+  if (!has(t, BABE_KV_CAP_STATE_IO)) {
+    c.skip("needs CAP_STATE_IO");
+  }
+  for_each_layout(c, t, 2, 16, [&](memory_i& m, const config& cfg) {
+    engine e(m, cfg);
+    e.must_decode(c, 0, 0, 6);
+    e.must_decode(c, 1, 0, 4);
+    c.require(m.seq_rm(0, 2, 3), "seq_rm(0, 2, 3) was refused");
+    // size, determinism, envelope size
+    const std::vector<std::byte> p1 = payload_of(m);
+    c.expect(payload_of(m) == p1, "two state_write calls wrote different bytes");
+    c.expect(m.state_size(-1, state_all) == p1.size(), "state_size != bytes of state_write");
+    c.expect(m.state_size(0, state_all) == payload_of(m, 0).size(),
+             "state_size(0) != bytes of state_write(0)");
+    const std::vector<std::byte> whole = saved(m, cfg, -1);
+    c.expect(saved_state_size(m, cfg.spec, cfg.params, -1, state_all) == whole.size(),
+             "saved_state_size != bytes of save_state");
+    try {
+      const state_blob_info info = verify_state_blob(whole);
+      c.expect(info.header.state_format_id == t.factory->state_format_id,
+               "the envelope names format '" + info.header.state_format_id + "', the factory '" +
+                   t.factory->state_format_id + "'");
+      c.expect(info.payload_bytes == p1.size(), "the envelope payload is not state_write's");
+    } catch (const error& ex) {
+      c.expect(false, std::string("verify_state_blob: ") + ex.what());
+    }
+
+    // the whole memory into a second instance (that holds other data)
+    auto m2 = create_or_fail(c, t, cfg);
+    engine e2(*m2, cfg);
+    e2.must_decode(c, 1, 0, 9);
+    {
+      buffer_reader r(whole);
+      load_state(*m2, cfg.spec, cfg.params, r, -1, state_all);
+      c.expect(r.n_remaining() == 0, "load_state left bytes unread");
+    }
+    check_inv(c, *m2, "loading a whole state");
+    for (const seq_id_t s : {0, 1}) {
+      c.expect(m2->seq_pos_min(s) == m.seq_pos_min(s) && m2->seq_pos_max(s) == m.seq_pos_max(s),
+               "seq " + std::to_string(s) + ": positions " + pos_str(*m2, s) + " after the load, " +
+                   pos_str(m, s) + " saved");
+    }
+    c.expect(payload_of(*m2) == p1, "the restored memory writes other bytes");
+    for (const seq_id_t s : {0, 1}) {
+      const engine::probe_result a = e.probe(c, s);
+      const engine::probe_result b = e2.probe(c, s);
+      c.expect(a.ok && b.ok && a.visible == b.visible && a.hash == b.hash,
+               "seq " + std::to_string(s) + ": the restored memory attends to other K/V (" +
+                   std::to_string(b.visible) + " cells visible, saved " +
+                   std::to_string(a.visible) + ")");
+    }
+
+    // sequence 0 into sequence 1 of a third instance; sequence 0 stays
+    auto m3 = create_or_fail(c, t, cfg);
+    engine e3(*m3, cfg);
+    e3.must_decode(c, 0, 0, 3);
+    e3.must_decode(c, 1, 0, 2);
+    const std::vector<std::byte> one = saved(m, cfg, 0);
+    {
+      buffer_reader r(one);
+      load_state(*m3, cfg.spec, cfg.params, r, 1, state_all);
+    }
+    check_inv(c, *m3, "loading a sequence state into another sequence");
+    c.expect(m3->seq_pos_min(1) == m.seq_pos_min(0) && m3->seq_pos_max(1) == m.seq_pos_max(0),
+             "seq 1 after loading seq 0: " + pos_str(*m3, 1) + ", saved " + pos_str(m, 0));
+    c.expect(m3->seq_pos_max(0) == 2, "loading into seq 1 changed seq 0: " + pos_str(*m3, 0));
+    c.expect(e3.probe(c, 1).visible == e.probe(c, 0).visible,
+             "the restored sequence sees another number of cells");
+
+    // refused loads change nothing (S-44)
+    uint64_t d0 = 0;
+    const bool digest = try_digest(*m3, &d0);
+    const std::vector<std::byte> before = payload_of(*m3);
+    const auto refused = [&](const std::vector<std::byte>& blob, seq_id_t seq, errc code,
+                             const std::string& what) {
+      expect_throws(c, code, what, [&] {
+        buffer_reader r(blob);
+        load_state(*m3, cfg.spec, cfg.params, r, seq, state_all);
+      });
+      uint64_t d1 = 0;
+      if (digest && try_digest(*m3, &d1)) {
+        c.expect(d1 == d0, what + " changed the state");
+      }
+      c.expect(payload_of(*m3) == before, what + " changed state_write");
+    };
+    refused(std::vector<std::byte>(one.begin(), one.end() - 1), 0, errc::state_format,
+            "a truncated state");
+    std::vector<std::byte> damaged = one;
+    damaged[damaged.size() / 2] ^= std::byte{0x04};
+    refused(damaged, 0, errc::state_format, "a damaged state");
+    refused(whole, 0, errc::state_mismatch, "a whole-memory state into a sequence");
+    model_memory_spec other = cfg.spec;
+    other.arch = "conformance-other";
+    {
+      buffer_writer w;
+      save_state(*m3, other, cfg.params, w, 0, state_all);  // the host claims another model
+      refused(w.take(), 0, errc::state_mismatch, "a state of another model");
+    }
+    check_inv(c, *m3, "refused loads");
+  });
 }
 
 // ---------------------------------------------------------------------------

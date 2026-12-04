@@ -9,6 +9,7 @@
 
 #include <babe_kv/allocator.hpp>
 #include <babe_kv/batch_allocr.hpp>
+#include <babe_kv/io.hpp>
 #include <babe_kv/kv_cache.hpp>
 #include <babe_kv/memory.hpp>
 #include <babe_kv/model_spec.hpp>
@@ -240,7 +241,8 @@ INSTANTIATE_TEST_SUITE_P(Pad, BoardFlow, ::testing::Values(1u, 256u),
                            return "n_kv_pad_" + std::to_string(i.param);
                          });
 
-// G-13: kv_size 16 fully occupied, one more token -> failed_prepare, digest unchanged
+// G-13: kv_size 16 fully occupied, one more token -> failed_prepare, digest
+// unchanged and (from M7) state_write byte-identical
 TEST(GoldenKv, G13_CacheFull) {
   memory_params p;
   p.kv_size = 16;
@@ -257,6 +259,8 @@ TEST(GoldenKv, G13_CacheFull) {
   apply_all(*ctx);
   EXPECT_EQ(kv.cells(0).get_used(), 16u);
   const uint64_t digest = kv.state_digest();
+  buffer_writer before;
+  kv.state_write(before);
   batch_builder one;
   one.add(16, {0}, true);
   balloc.init(one.view(), &kv, 1, false);
@@ -264,6 +268,10 @@ TEST(GoldenKv, G13_CacheFull) {
   EXPECT_EQ(full->get_status(), memory_status::failed_prepare);
   EXPECT_FALSE(full->apply());
   EXPECT_EQ(kv.state_digest(), digest);
+  buffer_writer after;
+  kv.state_write(after);
+  EXPECT_EQ(after.data(), before.data());
+  EXPECT_EQ(after.n_bytes(), kv.state_size());
   kv.check_invariants();
 }
 

@@ -106,10 +106,9 @@ struct fake {
   }
 };
 
-constexpr uint64_t all_kv_caps = cap_attn_full | cap_attn_swa | cap_seq_cp | cap_shift |
-                                 cap_partial_seq_rm | cap_state_io | cap_unified |
-                                 cap_multi_stream | cap_f16 | cap_q8_0 | cap_seq_add |
-                                 cap_composable;
+constexpr uint64_t all_kv_caps =
+    cap_attn_full | cap_attn_swa | cap_seq_cp | cap_shift | cap_partial_seq_rm | cap_state_io |
+    cap_unified | cap_multi_stream | cap_f16 | cap_q8_0 | cap_seq_add | cap_composable;
 
 // ---------------------------------------------------------------------------
 // built-ins and names

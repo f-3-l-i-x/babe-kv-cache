@@ -1120,7 +1120,7 @@ struct staged_block {
   std::vector<pos_t> pos;
   std::vector<std::vector<seq_id_t>> seqs;  // whole state: the cell's ids; sequence state: unused
   std::vector<std::vector<std::byte>> k;    // per cache layer: n_cells rows
-  std::vector<std::vector<std::byte>> v;    // rows, or with v_trans [n_embd_v_gqa][n_cells] elements
+  std::vector<std::vector<std::byte>> v;  // rows, or with v_trans [n_embd_v_gqa][n_cells] elements
 };
 
 // true if some sequence holds a position twice in the cells (merged by
@@ -1298,9 +1298,9 @@ void kv_cache::state_read(io_read_i& io, seq_id_t seq, uint32_t flags) {
         continue;
       }
       if (n_seq == 0 || n_seq > params_.n_seq_max) {
-        state_fail(errc::state_format,
-                   "a cell has " + std::to_string(n_seq) + " sequence ids (n_seq_max " +
-                       std::to_string(params_.n_seq_max) + ")");
+        state_fail(errc::state_format, "a cell has " + std::to_string(n_seq) +
+                                           " sequence ids (n_seq_max " +
+                                           std::to_string(params_.n_seq_max) + ")");
       }
       auto& ids = b.seqs[i];
       for (uint32_t k = 0; k < n_seq; ++k) {
@@ -1310,9 +1310,8 @@ void kv_cache::state_read(io_read_i& io, seq_id_t seq, uint32_t flags) {
                                              std::to_string(params_.n_seq_max) + ")");
         }
         if (seq_to_stream_[static_cast<size_t>(q)] != s) {
-          state_fail(errc::state_format, "sequence " + std::to_string(q) +
-                                             " stored in stream " + std::to_string(s) +
-                                             " (I5)");
+          state_fail(errc::state_format, "sequence " + std::to_string(q) + " stored in stream " +
+                                             std::to_string(s) + " (I5)");
         }
         if (std::find(ids.begin(), ids.end(), q) != ids.end()) {
           state_fail(errc::state_format, "a cell repeats sequence id " + std::to_string(q));
@@ -1326,13 +1325,12 @@ void kv_cache::state_read(io_read_i& io, seq_id_t seq, uint32_t flags) {
     const uint32_t n_rot_k = get_u32(io);
     const uint32_t n_rot_v = get_u32(io);
     if (v_trans != (params_.v_trans ? 1U : 0U)) {
-      state_fail(errc::state_mismatch, "V layout differs (v_trans " + std::to_string(v_trans) +
-                                           ")");
+      state_fail(errc::state_mismatch,
+                 "V layout differs (v_trans " + std::to_string(v_trans) + ")");
     }
     if (n_layer != layers_.size()) {
       state_fail(errc::state_mismatch, "the state has " + std::to_string(n_layer) +
-                                           " layers, this cache " +
-                                           std::to_string(layers_.size()));
+                                           " layers, this cache " + std::to_string(layers_.size()));
     }
     if (n_rot_k != 0 || n_rot_v != 0) {
       state_fail(errc::state_mismatch, "K/V rotation is not supported (S-34)");
@@ -1379,9 +1377,8 @@ void kv_cache::state_read(io_read_i& io, seq_id_t seq, uint32_t flags) {
         const size_t want_el = layers_[li].v.view().nb[0];
         if (el != want_el || n_embd != n_embd_v) {
           state_fail(errc::state_mismatch, "layer " + std::to_string(il) + ": transposed V " +
-                                               std::to_string(n_embd) + " x " +
-                                               std::to_string(el) + " B, expected " +
-                                               std::to_string(n_embd_v) + " x " +
+                                               std::to_string(n_embd) + " x " + std::to_string(el) +
+                                               " B, expected " + std::to_string(n_embd_v) + " x " +
                                                std::to_string(want_el) + " B");
         }
         bytes = static_cast<size_t>(n_embd_v) * n * want_el;

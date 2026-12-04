@@ -53,8 +53,8 @@ struct gen_options {
   uint32_t w_clear = 1;
   // state I/O (M7); 0 by default, so that the op sequences of the metadata
   // and data properties stay as before (P-STATE and the loopback test set them)
-  uint32_t w_state = 0;  // state_rt
-  uint32_t w_ckpt = 0;   // checkpoint save / load
+  uint32_t w_state = 0;      // state_rt
+  uint32_t w_ckpt = 0;       // checkpoint save / load
   uint32_t pct_invalid = 4;  // share of deliberately invalid ops
   uint32_t pct_shared = 30;  // unified: share of decodes with shared tokens
   /// P-RING: short decodes, periodic removal of the oldest positions and

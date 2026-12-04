@@ -83,9 +83,9 @@ struct run_stats {
   uint64_t cache_full = 0;       // failed_prepare with every cell used
   uint64_t updates_applied = 0;
   uint64_t seq_ops_ok = 0;
-  uint64_t stream_copies = 0;     // successful seq_cp across streams
-  uint64_t data_checks = 0;       // full data comparisons
-  uint64_t isolation_checks = 0;  // P-ISO comparisons with at least one other sequence
+  uint64_t stream_copies = 0;      // successful seq_cp across streams
+  uint64_t data_checks = 0;        // full data comparisons
+  uint64_t isolation_checks = 0;   // P-ISO comparisons with at least one other sequence
   uint64_t state_saves = 0;        // successful save_state (state_rt, checkpoint)
   uint64_t state_loads = 0;        // successful load_state
   uint64_t state_load_errors = 0;  // refused load_state (mismatch, no_slot, corrupt, bad id)

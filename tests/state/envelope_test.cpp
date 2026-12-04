@@ -81,11 +81,11 @@ TEST(StateEnvelope, HeaderRoundtrip) {
     buffer_reader br(b);
     return code_of([&] { static_cast<void>(read_state_header(br)); });
   };
-  EXPECT_EQ(patched(0, std::byte{'X'}), errc::state_format);      // magic
-  EXPECT_EQ(patched(6, std::byte{2}), errc::state_mismatch);      // version 2
-  EXPECT_EQ(patched(10, std::byte{0}), errc::state_format);       // id length 0
-  EXPECT_EQ(patched(14, std::byte{1}), errc::state_format);       // id not printable
-  EXPECT_EQ(patched(14 + 9 + 8, std::byte{9}), errc::state_format);  // memory kind
+  EXPECT_EQ(patched(0, std::byte{'X'}), errc::state_format);          // magic
+  EXPECT_EQ(patched(6, std::byte{2}), errc::state_mismatch);          // version 2
+  EXPECT_EQ(patched(10, std::byte{0}), errc::state_format);           // id length 0
+  EXPECT_EQ(patched(14, std::byte{1}), errc::state_format);           // id not printable
+  EXPECT_EQ(patched(14 + 9 + 8, std::byte{9}), errc::state_format);   // memory kind
   EXPECT_EQ(patched(14 + 9 + 20, std::byte{2}), errc::state_format);  // K dtype
   EXPECT_EQ(patched(14 + 9 + 40, std::byte{2}), errc::state_format);  // unified = 2
   EXPECT_EQ(patched(14 + 9 + 43, std::byte{1}), errc::state_format);  // reserved

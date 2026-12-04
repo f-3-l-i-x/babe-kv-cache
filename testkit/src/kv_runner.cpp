@@ -575,8 +575,8 @@ class runner {
       return;
     }
     if (code == errc::ok && kv_.state_size() != w.n_bytes()) {
-      fail("state", "state_size " + std::to_string(kv_.state_size()) + " != " +
-                        std::to_string(w.n_bytes()) + " bytes written");
+      fail("state", "state_size " + std::to_string(kv_.state_size()) +
+                        " != " + std::to_string(w.n_bytes()) + " bytes written");
     }
   }
 

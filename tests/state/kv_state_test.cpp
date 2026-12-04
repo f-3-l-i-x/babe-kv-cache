@@ -170,6 +170,27 @@ INSTANTIATE_TEST_SUITE_P(Layouts, KvStateRoundtrip,
                                            layout_case{dtype::f32, dtype::f32, true, false},
                                            layout_case{dtype::q8_0, dtype::f16, true, true}));
 
+TEST(KvState, WholeStateWithEmptyStreams) {
+  // one stream per sequence; streams 0 and 2 hold no cell
+  const model_memory_spec spec = state_spec();
+  const memory_params params = state_params(8, 3, false, dtype::f16, dtype::f32, true);
+  kv_cache a(spec, params);
+  decode_run_data(a, 1, 0, 5);
+  const std::vector<std::byte> p = write_payload(a);
+  EXPECT_EQ(u32_at(p, 0), 3u);
+  EXPECT_EQ(u32_at(p, 4), 0u);  // stream 0: no cells
+  kv_cache b(spec, params);
+  decode_run_data(b, 0, 0, 3);
+  decode_run_data(b, 2, 0, 3);
+  buffer_reader r(p);
+  b.state_read(r);
+  b.check_invariants();
+  EXPECT_EQ(content(b), content(a));
+  EXPECT_EQ(b.seq_pos_max(0), -1);
+  EXPECT_EQ(b.seq_pos_max(2), -1);
+  EXPECT_EQ(write_payload(b), p);
+}
+
 TEST(KvState, SequenceStatesMoveBetweenStreamLayouts) {
   // a sequence state of a unified cache loads into a cache with one stream
   // per sequence and back (the stream count matters only for whole states)
@@ -227,8 +248,8 @@ TEST(KvState, MergedPositionsSurviveARoundtrip) {  // S-24
   kv_cache a(state_spec(), state_params(16));
   decode_run_data(a, 0, 0, 8);
   a.seq_div(0, 0, -1, 2);  // positions 0,0,1,1,2,2,3,3
-  const shift_fn fn = [](int32_t, uint32_t, tensor_view, std::span<const pos_t>,
-                         const rope_spec&) {};
+  const shift_fn fn = [](int32_t, uint32_t, tensor_view, std::span<const pos_t>, const rope_spec&) {
+  };
   ASSERT_TRUE(a.update(&fn));
   const std::vector<std::byte> whole = write_payload(a);
   kv_cache b(state_spec(), state_params(16));
@@ -329,12 +350,12 @@ TEST(KvState, FailedReadsLeaveTheCacheUnchanged) {  // P-STATE corruption, S-44
     return p;
   };
   const std::vector<std::tuple<size_t, uint32_t, errc>> bad = {
-      {0, 2, errc::state_mismatch},      // n_stream
-      {4, 17, errc::no_slot},            // cell_count > kv_size
+      {0, 2, errc::state_mismatch},          // n_stream
+      {4, 17, errc::no_slot},                // cell_count > kv_size
       {8, 0xFFFFFFFFU, errc::state_format},  // negative position
-      {12, 0, errc::state_format},       // a cell without sequence
-      {12, 3, errc::state_format},       // more ids than n_seq_max
-      {16, 5, errc::state_format},       // sequence id >= n_seq_max
+      {12, 0, errc::state_format},           // a cell without sequence
+      {12, 3, errc::state_format},           // more ids than n_seq_max
+      {16, 5, errc::state_format},           // sequence id >= n_seq_max
   };
   for (const auto& [off, v, want] : bad) {
     const std::vector<std::byte> p = patched(off, v);
@@ -419,8 +440,8 @@ TEST(KvState, InvalidArgumentsAndPendingShift) {  // V5
   EXPECT_EQ(code_of([&] { kv.state_write(w); }), errc::pending_update);
   EXPECT_EQ(code_of([&] { static_cast<void>(kv.state_size(0)); }), errc::pending_update);
   EXPECT_EQ(w.n_bytes(), 0u);
-  const shift_fn fn = [](int32_t, uint32_t, tensor_view, std::span<const pos_t>,
-                         const rope_spec&) {};
+  const shift_fn fn = [](int32_t, uint32_t, tensor_view, std::span<const pos_t>, const rope_spec&) {
+  };
   ASSERT_TRUE(kv.init_update(&fn, false)->apply());
   kv.state_write(w);
   EXPECT_GT(w.n_bytes(), 0u);

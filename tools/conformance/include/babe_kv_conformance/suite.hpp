@@ -16,8 +16,8 @@
 //
 //   C-01 fresh memory                 C-08 equivalence oracle (toy model)
 //   C-02 positions after n tokens     C-09 seq_add / K-shift capabilities
-//   C-03 full seq_rm and clear        C-10 state roundtrip (M7: skipped)
-//   C-04 V1 via state_digest          C-11 breakdown == estimate_bytes
+//   C-03 full seq_rm and clear        C-10 state roundtrip (host envelope)
+//   C-04 V1 (digest, state_write)     C-11 breakdown == estimate_bytes
 //   C-05 V2 / V3                      C-12 isolation of sequences
 //   C-06 invalid sequence ids         C-13 200 model-based operations
 //   C-07 seq_keep (stream scope)      C-14 V5 pending shift
