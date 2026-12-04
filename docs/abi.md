@@ -263,15 +263,28 @@ BABE_KV_DEFINE_PLUGINS(babe::kv::sdk::descriptor<paged_def>())
 `babe.loopback.*` with the built-ins' `state_format_id`; M6 provides
 `babe.loopback.kv`, M8 `babe.loopback.kv_iswa` (format `babe.kv_iswa.1`),
 M9 `babe.loopback.recurrent` (format `babe.recurrent.1`, caps
-`RECURRENT | SEQ_CP | SHIFT | STATE_IO | SEQ_ADD | COMPOSABLE`); `hybrid`
-joins with M10. The recurrent memory needed no ABI change: the context
+`RECURRENT | SEQ_CP | SHIFT | STATE_IO | SEQ_ADD | COMPOSABLE`) and M10
+`babe.loopback.hybrid` (format `babe.hybrid.1`, the caps of the built-in
+`hybrid`: `ATTN_FULL | ATTN_SWA | RECURRENT | SEQ_CP | SHIFT | STATE_IO |
+UNIFIED | MULTI_STREAM | F16 | Q8_0 | SEQ_ADD | COMPOSABLE`, without
+`PARTIAL_SEQ_RM`). The recurrent memory needed no ABI change: the context
 hooks `has_recr_layer`, `recr_cell` (cell and copy source of a sequence of
 the ubatch, -1 = zeroed) and `get_rs` (`BABE_KV_WHICH_R` / `_S`, the whole
 `[n_embd, size]` f32 tensor) are part of v1.0 since M6, and a memory without
 attention layers leaves the attention hooks NULL.
 `LoopbackRecurrent.DirectInProcessAndDlopenAgree` and
 `LoopbackRecurrent.StatesMoveBetweenAllPaths` compare a scripted recurrent
-session and its states on the three paths.
+session and its states on the three paths. The hybrid memory needed no ABI
+change either (no major or minor bump): a memory with both caps sets the
+attention hooks and the recurrent hooks of the context vtable together, the
+host forwards `attn()` and `recr()` of one context to them, the attention
+hooks answer `has_attn_layer` only for attention layers and the recurrent
+hooks `has_recr_layer` only for recurrent ones, and the host's L2 checks
+cover both views. `LoopbackHybrid.DirectInProcessAndDlopenAgree` (slots,
+K/V views, recurrent cells and copy sources, the `seq_rm` rule of C3 with
+D3, the refused partial `seq_cp` and `seq_add`, kept contexts after L2) and
+`LoopbackHybrid.StatesMoveBetweenAllPaths` (whole states and checkpoints)
+compare the three paths.
 `Loopback.DirectInProcessAndDlopenAgree` runs generated operation sequences
 on the built-in, the in-process ABI and the `dlopen` path and compares every
 observable result (status, ubatches, cells, masks, K/V bytes via

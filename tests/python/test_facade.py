@@ -49,7 +49,8 @@ def test_registry_lists_builtins_and_plugins(lib, loopback_path):
     n = ctypes.c_uint32()
     bk.check(lib, lib.babe_kv_registry_load_plugin(reg, loopback_path, ctypes.byref(n),
                                                    ctypes.byref(err)), err)
-    assert n.value == 3  # babe.loopback.kv, babe.loopback.kv_iswa, babe.loopback.recurrent
+    # babe.loopback.kv, babe.loopback.kv_iswa, babe.loopback.recurrent, babe.loopback.hybrid
+    assert n.value == 4
     names = []
     for i in range(lib.babe_kv_registry_count(reg)):
         fi = bk.FactoryInfo()
@@ -57,15 +58,20 @@ def test_registry_lists_builtins_and_plugins(lib, loopback_path):
         bk.check(lib, lib.babe_kv_registry_info(reg, i, ctypes.byref(fi), ctypes.byref(err)),
                  err)
         names.append((fi.name.decode(), fi.origin.decode()))
-        recurrent = fi.name.decode().endswith("recurrent")
-        assert fi.caps & (bk.CAP_RECURRENT if recurrent else bk.CAP_ATTN_FULL)
+        name = fi.name.decode()
+        if name.endswith("hybrid"):
+            assert fi.caps & bk.CAP_RECURRENT and fi.caps & bk.CAP_ATTN_FULL
+        else:
+            assert fi.caps & (bk.CAP_RECURRENT if name.endswith("recurrent") else bk.CAP_ATTN_FULL)
     lib.babe_kv_registry_destroy(reg)
     assert names[0] == ("kv", "builtin")
     assert names[1] == ("kv_iswa", "builtin")
     assert names[2] == ("recurrent", "builtin")
-    assert names[3][0] == "babe.loopback.kv" and names[3][1].endswith(".so")
-    assert names[4][0] == "babe.loopback.kv_iswa" and names[4][1].endswith(".so")
-    assert names[5][0] == "babe.loopback.recurrent" and names[5][1].endswith(".so")
+    assert names[3] == ("hybrid", "builtin")
+    assert names[4][0] == "babe.loopback.kv" and names[4][1].endswith(".so")
+    assert names[5][0] == "babe.loopback.kv_iswa" and names[5][1].endswith(".so")
+    assert names[6][0] == "babe.loopback.recurrent" and names[6][1].endswith(".so")
+    assert names[7][0] == "babe.loopback.hybrid" and names[7][1].endswith(".so")
 
 
 def test_board_size_estimate(lib):

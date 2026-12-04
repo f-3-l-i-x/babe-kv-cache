@@ -232,7 +232,37 @@ for byte (`G17StateRecurrent.*`).
 
 ### `hybrid`
 
-Follows with M10 (plan 9).
+`state_format_id` `"babe.hybrid.1"` (built-in `hybrid` and
+`babe.loopback.hybrid`); the envelope names memory kind `hybrid` and the
+fingerprint of the whole spec (both children's layers). The payload is the
+composite payload of `kv_iswa` (tagged sections, one per child) with the
+sections
+
+```
+tag 1 = attention child  (the "babe.kv.1" layout above)
+tag 2 = recurrent child  (the "babe.recurrent.1" layout above)
+```
+
+`state_all` writes both sections in this order (llama.cpp writes the
+attention part, then the recurrent part, C5). `state_partial_only` writes the
+recurrent section only; if every attention layer is `attn_swa` (one
+attention cache with the window), it writes the attention section as well,
+which then holds the window of each sequence (like the SWA cache of
+`llama_memory_hybrid_iswa`).
+
+Reading stages both sections completely, announces the commit point once and
+commits both children; any error leaves both children unchanged (S-78).
+Reading `state_partial_only` restores the recurrent state at its position
+`p_ckpt` and, in the same call, removes from the attention child every
+position behind it (`seq_rm(seq, p_ckpt + 1, -1)`; a sequence without a state
+is removed from the attention child too), so that both children end every
+sequence at the same position (invariant H1) right after the read. The
+attention child must hold the restored sequence up to and including
+`p_ckpt`; otherwise (a checkpoint read into an empty, another or a shortened
+sequence, or a sequence whose position `p_ckpt` was removed) the read fails
+with `state_mismatch` and changes nothing (S-63, S-78). A whole or sequence
+state whose two sections end a sequence at different positions fails the
+same way.
 
 ## Trailer
 
@@ -242,11 +272,11 @@ fewer bytes than were written; the CRC detects damage that still parses.
 
 ## Partial states (`state_partial_only`)
 
-`flags = 1` saves only the part that a checkpoint needs: the SWA cache of an
-iSWA memory, the recurrent part of a hybrid memory (llama.cpp
-`LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY`). A plain `kv` cache without a window
-has no such part: its partial payload is empty. For `recurrent` the partial
-payload is the full payload. A partial state can only be
+`flags = 1` saves only the part that a checkpoint needs (llama.cpp
+`LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY`): the SWA cache of an iSWA memory, the
+recurrent part of a hybrid memory (plus the window of a pure-SWA attention
+part). A plain `kv` cache without a window has no such part: its partial
+payload is empty. For `recurrent` the partial payload is the full payload. A partial state can only be
 read with the same flag (`state_mismatch` otherwise).
 
 ## Compatibility and `state_format_id`

@@ -5,6 +5,7 @@ babe_kv_add_test(babe_kv_state
   LABEL state
   SOURCES
     envelope_test.cpp
+    hybrid_state_test.cpp
     iswa_state_test.cpp
     kv_state_test.cpp
     recurrent_state_test.cpp

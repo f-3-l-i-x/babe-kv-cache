@@ -31,6 +31,11 @@ add_test(NAME InspectTool.PluginsAndSelection
 set_tests_properties(InspectTool.PluginsAndSelection PROPERTIES
   LABELS conformance
   PASS_REGULAR_EXPRESSION "babe.c_minimal_kv: ABI 1.0.*capabilities +attn_full\\|seq_cp\\|unified.*class +attention.*selection +kv \\(builtin default\\).*babe.c_minimal_kv: supported")
+add_test(NAME InspectTool.HybridSelection
+  COMMAND babe-kv-inspect --quiet --model hybrid)
+set_tests_properties(InspectTool.HybridSelection PROPERTIES
+  LABELS conformance
+  PASS_REGULAR_EXPRESSION "class +hybrid.*selection +hybrid \\(builtin default\\).*recurrent: rejected")
 add_test(NAME InspectTool.RejectionReasons
   COMMAND babe-kv-inspect --quiet --plugin $<TARGET_FILE:babe_kv_c_minimal_kv> --model iswa)
 set_tests_properties(InspectTool.RejectionReasons PROPERTIES

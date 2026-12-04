@@ -167,8 +167,9 @@ TEST(HostFacade, RegistryInfoAndSelection) {
   uint32_t n = 0;
   ASSERT_EQ(babe_kv_registry_load_plugin(reg.r, BABE_KV_LOOPBACK_PLUGIN, &n, &err), BABE_KV_OK)
       << err.message;
-  EXPECT_EQ(n, 3u);  // babe.loopback.kv, babe.loopback.kv_iswa and babe.loopback.recurrent
-  ASSERT_EQ(babe_kv_registry_count(reg.r), 6u);
+  // babe.loopback.kv, babe.loopback.kv_iswa, babe.loopback.recurrent and babe.loopback.hybrid
+  EXPECT_EQ(n, 4u);
+  ASSERT_EQ(babe_kv_registry_count(reg.r), 8u);
   babe_kv_factory_info fi{};
   fi.struct_size = sizeof(fi);
   ASSERT_EQ(babe_kv_registry_info(reg.r, 0, &fi, &err), BABE_KV_OK);
@@ -184,16 +185,25 @@ TEST(HostFacade, RegistryInfoAndSelection) {
   EXPECT_STREQ(fi.state_format_id, "babe.recurrent.1");
   EXPECT_NE((fi.caps & BABE_KV_CAP_RECURRENT), 0u);
   ASSERT_EQ(babe_kv_registry_info(reg.r, 3, &fi, &err), BABE_KV_OK);
+  EXPECT_STREQ(fi.name, "hybrid");
+  EXPECT_STREQ(fi.origin, "builtin");
+  EXPECT_STREQ(fi.state_format_id, "babe.hybrid.1");
+  EXPECT_NE((fi.caps & BABE_KV_CAP_RECURRENT), 0u);
+  EXPECT_NE((fi.caps & BABE_KV_CAP_ATTN_FULL), 0u);
+  ASSERT_EQ(babe_kv_registry_info(reg.r, 4, &fi, &err), BABE_KV_OK);
   EXPECT_STREQ(fi.name, "babe.loopback.kv");
   EXPECT_STREQ(fi.state_format_id, "babe.kv.1");
   EXPECT_NE((fi.caps & BABE_KV_CAP_ATTN_FULL), 0u);
-  ASSERT_EQ(babe_kv_registry_info(reg.r, 4, &fi, &err), BABE_KV_OK);
+  ASSERT_EQ(babe_kv_registry_info(reg.r, 5, &fi, &err), BABE_KV_OK);
   EXPECT_STREQ(fi.name, "babe.loopback.kv_iswa");
   EXPECT_STREQ(fi.state_format_id, "babe.kv_iswa.1");
-  ASSERT_EQ(babe_kv_registry_info(reg.r, 5, &fi, &err), BABE_KV_OK);
+  ASSERT_EQ(babe_kv_registry_info(reg.r, 6, &fi, &err), BABE_KV_OK);
   EXPECT_STREQ(fi.name, "babe.loopback.recurrent");
   EXPECT_STREQ(fi.state_format_id, "babe.recurrent.1");
-  EXPECT_EQ(babe_kv_registry_info(reg.r, 6, &fi, &err), BABE_KV_E_INVALID);
+  ASSERT_EQ(babe_kv_registry_info(reg.r, 7, &fi, &err), BABE_KV_OK);
+  EXPECT_STREQ(fi.name, "babe.loopback.hybrid");
+  EXPECT_STREQ(fi.state_format_id, "babe.hybrid.1");
+  EXPECT_EQ(babe_kv_registry_info(reg.r, 8, &fi, &err), BABE_KV_E_INVALID);
   // out-parameter rule: a caller with a smaller struct gets only that much
   babe_kv_factory_info small{};
   small.struct_size = offsetof(babe_kv_factory_info, version);
@@ -291,6 +301,85 @@ TEST(HostFacade, RecurrentSelectionAndDecode) {
     EXPECT_EQ(hi, 6);
     EXPECT_EQ(babe_kv_seq_rm(h, -1, -1, -1, &err), BABE_KV_OK);  // S-07
     ASSERT_EQ(babe_kv_seq_pos_range(h, 0, &lo, &hi, &err), BABE_KV_OK);
+    EXPECT_EQ(hi, -1);
+    babe_kv_destroy(h);
+  }
+}
+
+TEST(HostFacade, HybridSelectionAndDecode) {  // M10: registry "hybrid", plan 9
+  const registry_guard reg;
+  babe_kv_error err = make_err();
+  // layer 0 attention (2 x 4), layer 1 recurrent
+  c_spec s(2, 2, 4, 16, 2);
+  s.layers[1].kind = BABE_KV_LAYER_RECURRENT;
+  s.layers[1].n_head_kv = 0;
+  s.layers[1].head_dim_k = 0;
+  s.layers[1].head_dim_v = 0;
+  s.layers[1].n_embd_r = 3;
+  s.layers[1].n_embd_s = 4;
+  uint32_t kind = 99;
+  ASSERT_EQ(babe_kv_spec_classify(&s.spec, &kind, &err), BABE_KV_OK) << err.message;
+  EXPECT_EQ(kind, static_cast<uint32_t>(BABE_KV_KIND_HYBRID));
+  for (const char* impl : {static_cast<const char*>(nullptr), "babe.loopback.hybrid"}) {
+    if (impl != nullptr) {
+      ASSERT_EQ(babe_kv_registry_load_plugin(reg.r, BABE_KV_LOOPBACK_PLUGIN, nullptr, &err),
+                BABE_KV_OK)
+          << err.message;
+    }
+    babe_kv_handle* h = nullptr;
+    ASSERT_EQ(babe_kv_create(reg.r, &s.spec, &s.params, impl, &h, &err), BABE_KV_OK) << err.message;
+    babe_kv_memory_info info{};
+    info.struct_size = sizeof(info);
+    ASSERT_EQ(babe_kv_info(h, &info, &err), BABE_KV_OK);
+    EXPECT_STREQ(info.name, impl == nullptr ? "hybrid" : impl);
+    EXPECT_EQ(info.kind, static_cast<uint32_t>(BABE_KV_KIND_HYBRID));
+    EXPECT_STREQ(info.state_format_id, "babe.hybrid.1");
+    EXPECT_EQ(info.can_shift, 1u);
+    ASSERT_EQ(decode(h, range(0, 6), 8), BABE_KV_OK);
+    babe_kv_pos lo = 0;
+    babe_kv_pos hi = 0;
+    ASSERT_EQ(babe_kv_seq_pos_range(h, 0, &lo, &hi, &err), BABE_KV_OK);
+    EXPECT_EQ(lo, 5);  // max(attention 0, recurrent 5) (C4)
+    EXPECT_EQ(hi, 5);
+    // C3: the recurrent part refuses a suffix cut, a middle range is removed
+    // from the attention part only; an id >= n_seq_max is refused
+    EXPECT_EQ(babe_kv_seq_rm(h, 0, 3, -1, &err), BABE_KV_E_REFUSED);
+    EXPECT_EQ(babe_kv_seq_rm(h, 5, -1, -1, &err), BABE_KV_E_REFUSED);
+    EXPECT_EQ(babe_kv_seq_rm(h, 0, 1, 3, &err), BABE_KV_OK);
+    ASSERT_EQ(babe_kv_seq_pos_range(h, 0, &lo, &hi, &err), BABE_KV_OK);
+    EXPECT_EQ(hi, 5);
+    // a partial seq_cp is refused (the recurrent state is copied whole)
+    EXPECT_EQ(babe_kv_seq_cp(h, 0, 1, 0, 2, &err), BABE_KV_E_UNSUPPORTED);
+    ASSERT_EQ(babe_kv_seq_cp(h, 0, 1, -1, -1, &err), BABE_KV_OK);
+    // one token of sequence 1: attention and recurrent views of one context
+    const babe_kv_pos p = 6;
+    const int32_t n1 = 1;
+    const babe_kv_seq_id one = 1;
+    const babe_kv_seq_id* ids[] = {&one};
+    babe_kv_decode* d = nullptr;
+    ASSERT_EQ(babe_kv_decode_begin(h, 1, &p, &n1, ids, nullptr, 16, &d, &err), BABE_KV_OK)
+        << err.message;
+    ASSERT_EQ(babe_kv_decode_apply(d, &err), BABE_KV_OK);
+    EXPECT_EQ(babe_kv_decode_has_attn_layer(d, 0), 1u);
+    EXPECT_EQ(babe_kv_decode_has_attn_layer(d, 1), 0u);
+    EXPECT_EQ(babe_kv_decode_has_recr_layer(d, 0), 0u);
+    EXPECT_EQ(babe_kv_decode_has_recr_layer(d, 1), 1u);
+    int32_t cell = -1;
+    int32_t copy = -2;
+    ASSERT_EQ(babe_kv_decode_recr_cell(d, 0, &cell, &copy), BABE_KV_OK);
+    EXPECT_EQ(cell, 1);
+    EXPECT_EQ(copy, 0);  // copy on write of the shared state
+    babe_kv_tensor_view v{};
+    v.struct_size = sizeof(v);
+    ASSERT_EQ(babe_kv_decode_get_rs(d, 1, BABE_KV_WHICH_R, &v), BABE_KV_OK);
+    EXPECT_EQ(v.ne[0], 3);
+    EXPECT_EQ(v.ne[1], 2);
+    babe_kv_decode_end(d);
+    ASSERT_EQ(babe_kv_seq_pos_range(h, 1, &lo, &hi, &err), BABE_KV_OK);
+    EXPECT_EQ(hi, 6);
+    EXPECT_EQ(babe_kv_seq_rm(h, -1, 0, 3, &err), BABE_KV_E_REFUSED);  // D3: all or nothing
+    EXPECT_EQ(babe_kv_seq_rm(h, -1, -1, -1, &err), BABE_KV_OK);
+    ASSERT_EQ(babe_kv_seq_pos_range(h, 1, &lo, &hi, &err), BABE_KV_OK);
     EXPECT_EQ(hi, -1);
     babe_kv_destroy(h);
   }

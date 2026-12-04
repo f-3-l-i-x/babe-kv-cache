@@ -149,6 +149,10 @@ composite_memory::composite_memory(const model_memory_spec& spec, const memory_p
       }
     }
   }
+  order_.resize(children_.size());
+  for (size_t i = 0; i < order_.size(); ++i) {
+    order_[i] = i;
+  }
   layer_owner_.assign(spec_.layers.size(), -1);
   for (size_t il = 0; il < spec_.layers.size(); ++il) {
     for (size_t i = 0; i < children_.size(); ++i) {
@@ -164,6 +168,36 @@ composite_memory::composite_memory(const model_memory_spec& spec, const memory_p
 }
 
 composite_memory::~composite_memory() = default;
+
+void composite_memory::set_batch_order(std::vector<size_t> order) {
+  std::vector<bool> seen(children_.size(), false);
+  bool ok = order.size() == children_.size();
+  for (const size_t i : order) {
+    ok = ok && i < seen.size() && !seen[i];
+    if (ok) {
+      seen[i] = true;
+    }
+  }
+  if (!ok) {
+    throw error(errc::invalid_arg, info_.name + ": the batch order is not a permutation of the " +
+                                       std::to_string(children_.size()) + " children");
+  }
+  order_ = std::move(order);
+}
+
+std::optional<pos_t> composite_memory::staged_seq_pos_max(const detail::state_stage& stage,
+                                                          size_t i, seq_id_t seq) const {
+  const auto* st = dynamic_cast<const composite_stage*>(&stage);
+  if (st == nullptr || st->owner != this) {
+    return std::nullopt;
+  }
+  for (const auto& [c, s] : st->stages) {
+    if (c == i) {
+      return s->seq_pos_max(seq);
+    }
+  }
+  return std::nullopt;
+}
 
 memory_i& composite_memory::child_memory(size_t i) const {
   if (i >= children_.size()) {
@@ -219,14 +253,15 @@ uint64_t composite_memory::generation() const noexcept {
 
 memory_context_ptr composite_memory::make_batch_context(std::span<const ubatch> ubatches,
                                                         batch_allocr::epoch_token epoch) {
-  std::vector<memory_context_ptr> ctxs;
-  ctxs.reserve(children_.size());
-  for (const child& c : children_) {
-    memory_context_ptr ctx = c.comp->init_ubatches(ubatches);
+  // prepared in the batch order, stored in child order (attn() forwards by
+  // the child index of a layer)
+  std::vector<memory_context_ptr> ctxs(children_.size());
+  for (const size_t i : order_) {
+    memory_context_ptr ctx = children_[i].comp->init_ubatches(ubatches);
     if (ctx->get_status() != memory_status::success) {
       return std::make_unique<composite_context>(ctx->get_status());
     }
-    ctxs.push_back(std::move(ctx));
+    ctxs[i] = std::move(ctx);
   }
   auto res = std::make_unique<composite_context>(
       this, std::move(ctxs), std::vector<ubatch>(ubatches.begin(), ubatches.end()),
@@ -697,11 +732,13 @@ bool composite_context::apply() noexcept {
   if (applied_ || i_cur_ >= ubatches_.size()) {
     return false;
   }
-  for (size_t i = 0; i < children_.size(); ++i) {
-    if (!children_[i]->apply()) {
+  const std::vector<size_t>& order = mem_->order_;
+  for (size_t k = 0; k < order.size(); ++k) {
+    if (!children_[order[k]]->apply()) {
       // only an allocation failure gets here once valid() held; a child
       // that applied before stays applied, and the context is unusable
-      broken_ = i > 0;
+      // (semantics.md S-52, S-79)
+      broken_ = k > 0;
       record_generations();
       return false;
     }

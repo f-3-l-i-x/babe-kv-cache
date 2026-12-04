@@ -11,9 +11,10 @@
 //   - range [p0, p1); p0 < 0 means 0, p1 < 0 means "to infinity";
 //   - only seq_rm accepts seq == -1 ("every sequence"); every other negative
 //     id and every id >= n_seq_max is error(invalid_arg) (llama.cpp asserts);
-//     memory_recurrent follows llama.cpp's recurrent rule instead: seq_rm
-//     with any negative id means "every sequence" and an id >= n_seq_max
-//     returns false (semantics.md S-07, S-66);
+//     memory_recurrent (and memory_hybrid, which asks it first) follows
+//     llama.cpp's recurrent rule instead: seq_rm with any negative id means
+//     "every sequence" and an id >= n_seq_max returns false (semantics.md
+//     S-07, S-66, S-76);
 //   - an operation that throws leaves the state unchanged (contract V2).
 #pragma once
 

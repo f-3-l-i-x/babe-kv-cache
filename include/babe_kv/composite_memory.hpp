@@ -7,7 +7,8 @@
 //                  (composable_i::init_ubatches), otherwise the next attempt
 //                  runs; if none is left: failed_prepare, every child
 //                  unchanged (V1);
-//   context        next() / apply() run the child contexts in lockstep;
+//   context        next() / apply() run the child contexts in lockstep
+//                  (in the batch order, default: child order);
 //                  attn() forwards by the global layer index il to the child
 //                  that holds the layer; a context is refused once any child
 //                  changed after it was created (L1) or its allocator was
@@ -123,6 +124,8 @@ class BABE_KV_EXPORT composite_memory : public memory_i, public detail::composab
   [[nodiscard]] std::string_view child_name(size_t i) const;
   /// Index of the child that holds layer il, -1 if none does.
   [[nodiscard]] int32_t layer_child(int32_t il) const noexcept;
+  /// Order in which the children prepare and apply a batch (child indices).
+  [[nodiscard]] const std::vector<size_t>& batch_order() const noexcept { return order_; }
   [[nodiscard]] const model_memory_spec& spec() const noexcept { return spec_; }
   [[nodiscard]] const memory_params& params() const noexcept { return params_; }
 
@@ -149,6 +152,19 @@ class BABE_KV_EXPORT composite_memory : public memory_i, public detail::composab
 
   [[nodiscard]] const child& child_at(size_t i) const { return children_.at(i); }
 
+  /// Order in which the children prepare (init_ubatches) and apply a batch
+  /// (a permutation of the child indices; default: child order). The state
+  /// sections and the sequence operations keep the child order.
+  /// error(invalid_arg) if `order` is not a permutation.
+  void set_batch_order(std::vector<size_t> order);
+
+  /// For a stage of this composite (stage_state_read): the last position of
+  /// `seq` that child i holds once the stage is committed, if child i has a
+  /// section in the stage; std::nullopt for a child without a section (it
+  /// is truncated or untouched) or a stage of another memory.
+  [[nodiscard]] std::optional<pos_t> staged_seq_pos_max(const detail::state_stage& stage, size_t i,
+                                                        seq_id_t seq) const;
+
   /// Name used in error messages ("kv_cache_iswa").
   [[nodiscard]] std::string_view kind_name() const noexcept { return info_.name; }
 
@@ -170,6 +186,7 @@ class BABE_KV_EXPORT composite_memory : public memory_i, public detail::composab
   split_policy split_;
   memory_info info_;
   std::vector<int32_t> layer_owner_;  // per global layer: child index or -1
+  std::vector<size_t> order_;         // batch order (prepare / apply)
 };
 
 /// Context of a composite: the child contexts in lockstep (batch), the

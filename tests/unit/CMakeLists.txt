@@ -31,6 +31,7 @@ target_include_directories(babe_kv_unit_batch PRIVATE "${PROJECT_SOURCE_DIR}/tes
 babe_kv_add_test(babe_kv_unit_kv
   LABEL unit
   SOURCES
+    hybrid_test.cpp
     kv_cache_test.cpp
     kv_cells_test.cpp
     kv_data_test.cpp

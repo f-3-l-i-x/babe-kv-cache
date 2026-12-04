@@ -6,4 +6,5 @@
 
 BABE_KV_DEFINE_PLUGINS(babe::kv::sdk::descriptor<babe::kv::loopback::kv_def>(),
                        babe::kv::sdk::descriptor<babe::kv::loopback::kv_iswa_def>(),
-                       babe::kv::sdk::descriptor<babe::kv::loopback::recurrent_def>())
+                       babe::kv::sdk::descriptor<babe::kv::loopback::recurrent_def>(),
+                       babe::kv::sdk::descriptor<babe::kv::loopback::hybrid_def>())

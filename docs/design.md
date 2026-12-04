@@ -661,3 +661,49 @@ expectations: `semantics.md` S-70 to S-73.
   `tests/python/test_recurrent.py` (selection, an engine and a model of the
   states in Python, the `seq_rm` rule, the payload parsed independently,
   loopback bytes).
+
+### Implementation notes M10 (part A)
+
+`memory_hybrid` (plan section 9). Deviations, decisions on the open issues
+of M8 / M9 and corrected expectations: `semantics.md` S-75 to S-81; the
+payload: `state-format.md` "`hybrid`".
+
+- **`memory_hybrid`** (`include/babe_kv/memory_hybrid.hpp`,
+  `src/kv/memory_hybrid.cpp`) is a `composite_memory` with two built-in
+  children: `attn` (a `kv_cache` over every attention layer; a pure-SWA
+  attention part gets the spec's window) and `recr` (a `memory_recurrent`
+  over every recurrent layer). The split policy is C2's single attempt. The
+  composite gained a **batch order** (`set_batch_order`): the children
+  prepare and apply a ubatch in that order (the hybrid: recurrent first),
+  while state sections and sequence operations keep the child order.
+- **Sequence operations.** `can_seq_rm` / `seq_rm` override the composite's
+  "ask every child" with C3's order, so the recurrent child decides every id
+  class without the attention child throwing. `validate_seq_op` adds the
+  hybrid rules (H1) to the children's checks: a `seq_cp` range must cover
+  `src` and `dst`, a `seq_add` / `seq_div` must leave both children at the
+  same last position (computed from the attention cells). `seq_keep` also
+  removes the other sequences from the attention streams.
+- **State.** The composite's staged read (S-55) does the work; the hybrid
+  overrides `stage_state_read` to check H1 for the result before the commit
+  point, using the composite's new `staged_seq_pos_max` (the position a
+  staged child will hold) and the attention cells (the position a truncated
+  attention child will hold). A windowed attention child is marked
+  `partial`, so its window is part of a checkpoint.
+- **Invariants and diagnostics.** `check_invariants` adds H1 to the
+  children's invariants; `dump` prints the last positions of both children.
+- **Registry and plugins:** built-in factory `hybrid` (memory class
+  `hybrid`; mixed full / sliding-window attention is refused by `supports`),
+  loopback export `babe.loopback.hybrid`; the C ABI v1 and the C facade
+  already carried a context with both views.
+- **Tests:** `tests/unit/hybrid_test.cpp` (construction and sizes, the
+  split of C2, forwarding by layer, lockstep, the `seq_rm` matrix with every
+  id class, the other sequence operations and H1, positions, pending
+  shifts, L1 / L2, invariants), `Composite.BatchOrderDecidesWhichChildAppliesFirst`,
+  `tests/state/hybrid_state_test.cpp` (sections, roundtrips, the atomic
+  checkpoint restore, failed reads truncated at every byte, envelope),
+  `tests/plugin/loopback_hybrid_test.cpp` (built-in, in-process ABI and
+  `dlopen` agree; states move between them),
+  `HostFacade.HybridSelectionAndDecode`, `tests/python/test_hybrid.py`,
+  `InspectTool.HybridSelection` and the registry listings. The shared helper
+  `tests/support/hybrid_test_util.hpp` has a toy engine that writes K/V rows
+  and folds the recurrent rows of every ubatch.

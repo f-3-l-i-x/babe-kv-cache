@@ -6,6 +6,7 @@
 #include <babe_kv/kv_cache.hpp>
 #include <babe_kv/log.hpp>
 #include <babe_kv/memory.hpp>
+#include <babe_kv/memory_hybrid.hpp>
 #include <babe_kv/memory_recurrent.hpp>
 #include <babe_kv/model_spec.hpp>
 #include <babe_kv/params.hpp>
@@ -137,10 +138,17 @@ TEST(Registry, WithBuiltinsHasKv) {
   EXPECT_EQ(recr->lib, nullptr);
   EXPECT_EQ(recr->caps,
             cap_recurrent | cap_seq_cp | cap_shift | cap_state_io | cap_seq_add | cap_composable);
-  ASSERT_EQ(reg->list().size(), 3u);
+  const factory_ptr hyb = reg->find("hybrid");
+  ASSERT_NE(hyb, nullptr);
+  EXPECT_EQ(hyb->origin, "builtin");
+  EXPECT_EQ(hyb->state_format_id, "babe.hybrid.1");
+  EXPECT_EQ(hyb->lib, nullptr);
+  EXPECT_EQ(hyb->caps, (all_kv_caps & ~uint64_t{cap_partial_seq_rm}) | cap_recurrent);
+  ASSERT_EQ(reg->list().size(), 4u);
   EXPECT_EQ(reg->list()[0]->name, "kv");
   EXPECT_EQ(reg->list()[1]->name, "kv_iswa");
   EXPECT_EQ(reg->list()[2]->name, "recurrent");
+  EXPECT_EQ(reg->list()[3]->name, "hybrid");
 }
 
 TEST(Registry, DefaultForAndBuiltinNames) {
@@ -199,8 +207,8 @@ TEST(Registry, AddRejectsInvalidFactories) {
   memory_factory c = fk.make("acme.c", all_kv_caps);
   c.layer_kind_bindings = {0x10001};
   EXPECT_NE(what_of([&] { reg->add(c); }).find("conflicts"), std::string::npos);
-  // nothing of the rejected ones was registered (3 built-ins + 2 added)
-  EXPECT_EQ(reg->list().size(), 5u);
+  // nothing of the rejected ones was registered (4 built-ins + 2 added)
+  EXPECT_EQ(reg->list().size(), 6u);
 }
 
 TEST(Registry, CapsToString) {
@@ -276,19 +284,65 @@ TEST(RegistrySelect, PureSwaModelUsesKv) {
 
 TEST(RegistrySelect, MissingBuiltinsAreUnsupported) {
   const auto reg = memory_registry::with_builtins();
-  // hybrid follows with M10
-  for (const auto& kinds :
-       std::vector<std::vector<layer_kind>>{{layer_kind::attn_full, layer_kind::recurrent}}) {
-    const model_memory_spec spec = spec_with(kinds);
-    const selection sel = reg->select(spec, f32_params());
-    EXPECT_EQ(sel.chosen, nullptr);
-    EXPECT_EQ(sel.code, errc::unsupported);
-    EXPECT_EQ(sel.rule, "builtin default");
-    ASSERT_EQ(sel.rejected.size(), 1u);
-    EXPECT_EQ(sel.rejected[0].first, memory_registry::default_for(spec.classify()));
-    EXPECT_EQ(code_of([&] { static_cast<void>(reg->create(spec, f32_params())); }),
-              errc::unsupported);
-  }
+  // hybrid models whose attention layers mix attn_full and attn_swa
+  // (llama_memory_hybrid_iswa) follow in v0.2 (plan section 7)
+  model_memory_spec spec =
+      spec_with({layer_kind::attn_full, layer_kind::attn_swa, layer_kind::recurrent});
+  spec.swa = swa_type::standard;
+  spec.n_swa = 4;
+  const selection sel = reg->select(spec, f32_params());
+  EXPECT_EQ(sel.chosen, nullptr);
+  EXPECT_EQ(sel.code, errc::unsupported);
+  EXPECT_EQ(sel.rule, "builtin default");
+  ASSERT_EQ(sel.rejected.size(), 1u);
+  EXPECT_EQ(sel.rejected[0].first, memory_registry::default_for(spec.classify()));
+  EXPECT_NE(sel.rejected[0].second.find("attn_full and attn_swa"), std::string::npos)
+      << sel.rejected[0].second;
+  EXPECT_EQ(code_of([&] { static_cast<void>(reg->create(spec, f32_params())); }),
+            errc::unsupported);
+  // the class constructor refuses it as well
+  EXPECT_EQ(code_of([&] { memory_hybrid m(spec, f32_params()); }), errc::unsupported);
+}
+
+TEST(RegistrySelect, HybridModelSelectsHybrid) {
+  const auto reg = memory_registry::with_builtins();
+  const model_memory_spec spec =
+      spec_with({layer_kind::recurrent, layer_kind::attn_full, layer_kind::recurrent});
+  ASSERT_EQ(spec.classify(), memory_kind::hybrid);
+  const selection sel = reg->select(spec, f32_params());
+  ASSERT_NE(sel.chosen, nullptr);
+  EXPECT_EQ(sel.chosen->name, "hybrid");
+  EXPECT_EQ(sel.rule, "builtin default");
+  const auto mem = reg->create(spec, f32_params());
+  EXPECT_EQ(mem->info().name, "hybrid");
+  EXPECT_EQ(mem->info().kind, memory_kind::hybrid);
+  EXPECT_EQ(mem->info().state_format_id, "babe.hybrid.1");
+  EXPECT_EQ(mem->info().swa, swa_type::none);
+  const auto* hyb = dynamic_cast<memory_hybrid*>(mem.get());
+  ASSERT_NE(hyb, nullptr);
+  EXPECT_EQ(hyb->get_mem_attn()->layer_ids(), (std::vector<int32_t>{1}));
+  EXPECT_EQ(hyb->get_mem_recr()->layer_ids(), (std::vector<int32_t>{0, 2}));
+  // hybrid holds no attention or recurrent model, and the impl override
+  // stays within the memory class
+  std::string why;
+  EXPECT_FALSE(sel.chosen->supports(model_memory_spec::transformer(1, 2, 4), f32_params(), &why));
+  EXPECT_NE(why.find("memory class hybrid"), std::string::npos);
+  EXPECT_FALSE(sel.chosen->supports(spec_with({layer_kind::recurrent}), f32_params(), &why));
+  memory_params p = f32_params();
+  p.impl = "recurrent";
+  EXPECT_THROW(static_cast<void>(reg->create(spec, p)), error);
+  // a pure-SWA attention part: one kv_cache with the window, the hybrid
+  // needs CAP_ATTN_SWA as well (plan 11.1)
+  model_memory_spec swa = spec_with({layer_kind::attn_swa, layer_kind::recurrent});
+  swa.swa = swa_type::standard;
+  swa.n_swa = 4;
+  EXPECT_EQ(memory_registry::required_caps(swa, f32_params()) & (cap_attn_swa | cap_recurrent),
+            cap_attn_swa | cap_recurrent);
+  const auto mem_swa = reg->create(swa, f32_params());
+  EXPECT_EQ(mem_swa->info().name, "hybrid");
+  EXPECT_EQ(mem_swa->info().swa, swa_type::standard);
+  EXPECT_EQ(mem_swa->info().n_swa, 4u);
+  EXPECT_EQ(dynamic_cast<memory_hybrid*>(mem_swa.get())->get_mem_attn()->n_swa(), 4u);
 }
 
 TEST(RegistrySelect, RecurrentModelSelectsRecurrent) {
@@ -514,7 +568,7 @@ TEST(RegistryThreads, ConcurrentAddFindSelect) {
   for (std::thread& th : threads) {
     th.join();
   }
-  EXPECT_EQ(reg->list().size(), 83u);  // 3 built-ins + 80 added
+  EXPECT_EQ(reg->list().size(), 84u);  // 4 built-ins + 80 added
 }
 
 }  // namespace

@@ -152,6 +152,7 @@ memory_status decode_run(memory_i& m, const model_memory_spec& spec, const memor
 /// refusals).
 class test_composite final : public composite_memory {
  public:
+  using composite_memory::set_batch_order;
   using composite_memory::split_policy;
   struct part {
     std::unique_ptr<memory_i> mem;
@@ -1181,6 +1182,44 @@ TEST(Composite, ChildApplyFailureBreaksTheContext) {
   EXPECT_FALSE(ctx->apply());
   EXPECT_EQ(m.child_memory(0).seq_pos_max(0), 1);
   EXPECT_EQ(m.child_memory(1).seq_pos_max(0), -1);
+}
+
+TEST(Composite, BatchOrderDecidesWhichChildAppliesFirst) {  // S-79
+  // the child that can fail applies first: its failure changes nothing and
+  // the context can be retried; a failure after another child applied
+  // breaks the context (the order of memory_hybrid: recurrent first)
+  const model_memory_spec spec = model_memory_spec::transformer(2, 2, 4);
+  const memory_params p = iswa_params(32);
+  for (const bool failing_first : {true, false}) {
+    auto failing = std::make_unique<refusing_kv>(spec, p, [](int32_t il) { return il == 0; });
+    const std::shared_ptr<bool> fail = failing->fail_apply;
+    std::vector<test_composite::part> parts;
+    parts.push_back(make_part(std::move(failing), 0, "c0", 1));
+    parts.push_back(make_part(
+        std::make_unique<kv_cache>(spec, p, [](int32_t il) { return il == 1; }), 1, "c1", 2));
+    test_composite m(spec, p, std::move(parts), equal_split());
+    EXPECT_EQ(m.batch_order(), (std::vector<size_t>{0, 1}));
+    EXPECT_EQ(code_of([&] { m.set_batch_order({0, 0}); }), errc::invalid_arg);
+    EXPECT_EQ(code_of([&] { m.set_batch_order({1}); }), errc::invalid_arg);
+    EXPECT_EQ(code_of([&] { m.set_batch_order({0, 2}); }), errc::invalid_arg);
+    if (!failing_first) {
+      m.set_batch_order({1, 0});
+    }
+    batch_builder b;
+    b.add_run(0, 0, 2, true);
+    batch_allocr balloc;
+    balloc.init(b.view(), &m, 1, false);
+    memory_context_ptr ctx = m.init_batch(balloc, 2, false);
+    ASSERT_EQ(ctx->get_status(), memory_status::success);
+    *fail = true;
+    EXPECT_FALSE(ctx->apply());
+    EXPECT_EQ(m.child_memory(0).seq_pos_max(0), -1);
+    EXPECT_EQ(m.child_memory(1).seq_pos_max(0), failing_first ? -1 : 1);
+    // the injected failure happens once: a retry applies unless broken
+    EXPECT_EQ(ctx->apply(), failing_first);
+    EXPECT_EQ(m.child_memory(0).seq_pos_max(0), failing_first ? 1 : -1);
+    EXPECT_EQ(m.child_memory(1).seq_pos_max(0), 1);
+  }
 }
 
 TEST(KvIswa, FailedContextsAreInert) {

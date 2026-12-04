@@ -31,6 +31,7 @@ set(BABE_KV_CORE_SOURCES
   kv/kv_cache.cpp
   kv/kv_cache_iswa.cpp
   kv/kv_cells.cpp
+  kv/memory_hybrid.cpp
   kv/memory_recurrent.cpp
   plugin/abi.cpp
   plugin/cabi_memory.cpp

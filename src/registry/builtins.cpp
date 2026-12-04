@@ -2,6 +2,7 @@
 #include <babe_kv/kv_cache.hpp>
 #include <babe_kv/kv_cache_iswa.hpp>
 #include <babe_kv/memory.hpp>
+#include <babe_kv/memory_hybrid.hpp>
 #include <babe_kv/memory_recurrent.hpp>
 #include <babe_kv/model_spec.hpp>
 #include <babe_kv/params.hpp>
@@ -59,6 +60,36 @@ bool recurrent_supports(const model_memory_spec& spec, const memory_params& /*pa
   return true;
 }
 
+// hybrid: one kv_cache and one memory_recurrent for models that mix
+// attention and recurrent layers (memory class hybrid, plan section 9);
+// attention layers that mix attn_full and attn_swa are not supported in v0.1.
+bool hybrid_supports(const model_memory_spec& spec, const memory_params& /*params*/,
+                     std::string* why) {
+  const memory_kind kind = spec.classify();
+  if (kind != memory_kind::hybrid) {
+    if (why != nullptr) {
+      *why = "hybrid holds models of memory class hybrid only (this model is " +
+             std::string(to_string(kind)) + ")";
+    }
+    return false;
+  }
+  bool full = false;
+  bool swa = false;
+  for (const layer_spec& l : spec.layers) {
+    full = full || l.kind == layer_kind::attn_full;
+    swa = swa || l.kind == layer_kind::attn_swa;
+  }
+  if (full && swa) {
+    if (why != nullptr) {
+      *why =
+          "hybrid models whose attention layers mix attn_full and attn_swa are not supported in "
+          "v0.1";
+    }
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 void register_builtins(memory_registry& reg) {
@@ -109,6 +140,21 @@ void register_builtins(memory_registry& reg) {
     return std::make_unique<memory_recurrent>(spec, params);
   };
   reg.add(std::move(recr));
+
+  memory_factory hyb;
+  hyb.name = "hybrid";
+  hyb.version = "0.1.0";
+  hyb.description = "attention cache plus recurrent state memory (llama_memory_hybrid)";
+  hyb.caps = cap_attn_full | cap_attn_swa | cap_recurrent | cap_seq_cp | cap_shift | cap_state_io |
+             cap_unified | cap_multi_stream | cap_f16 | cap_q8_0 | cap_seq_add | cap_composable;
+  hyb.origin = "builtin";
+  hyb.state_format_id = "babe.hybrid.1";
+  hyb.supports = &hybrid_supports;
+  hyb.create = [](const model_memory_spec& spec,
+                  const memory_params& params) -> std::unique_ptr<memory_i> {
+    return std::make_unique<memory_hybrid>(spec, params);
+  };
+  reg.add(std::move(hyb));
 }
 
 }  // namespace babe::kv

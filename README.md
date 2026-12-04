@@ -20,13 +20,13 @@ through a stable C ABI v1.
 
 ## Status
 
-Milestones **M0 to M9** are done: scaffold and
-CI, core types and numerics, batch allocator, the standard KV cache
+Milestones **M0 to M9** and the implementation part of **M10** are done:
+scaffold and CI, core types and numerics, batch allocator, the standard KV cache
 (metadata and tensor data), the testkit with the property tests, a toy
 transformer that checks decoding through the cache against a cache-free
 reference, the plugin architecture of M6, the state I/O, K-shift and
 engine policies of M7, the composite base and the sliding-window cache
-of M8, and the recurrent memory of M9:
+of M8, the recurrent memory of M9 and the hybrid memory of M10:
 
 - the memory registry, the plugin C ABI v1 with the SDK and
   `babe_kv_add_plugin()`, the `dlopen` loader and the loopback plugin (the
@@ -77,8 +77,21 @@ of M8, and the recurrent memory of M9:
   moves only the position, rollbacks reported as refused) and the
   conformance suite on every path.
 
-The order of the remaining milestones (M10 and M11, v0.1 scope) is described
-in [`docs/plan.md`](docs/plan.md), section 15.
+- the hybrid memory `hybrid` (M10, `memory_hybrid`, as
+  `llama_memory_hybrid`): an attention cache and a recurrent memory over
+  the same sequences and ubatches, llama.cpp's split, `seq_rm` decided by
+  the recurrent part first (a suffix cut such as `seq_rm(0, 9, -1)` after 60
+  tokens is refused and changes neither part; `seq_rm(-1, ...)`
+  all-or-nothing, D3), the other sequence operations checked so that both
+  parts always end every sequence at the same position (H1), checkpoints of
+  the recurrent part whose restore truncates the attention part in the same
+  call, atomic state reads; selected for models that mix attention and
+  recurrent layers, also through the loopback plugin and the C facade. The
+  verification part of M10 (toy hybrid model, G-15, P-HYB, G-17, conformance)
+  follows.
+
+The order of the remaining milestones (rest of M10 and M11, v0.1 scope) is
+described in [`docs/plan.md`](docs/plan.md), section 15.
 
 ## Build
 

@@ -31,6 +31,7 @@ babe_kv_add_test(babe_kv_plugin_tests
     cabi_test.cpp
     loader_test.cpp
     loopback_test.cpp
+    loopback_hybrid_test.cpp
     loopback_recurrent_test.cpp
     ../support/sanitizer_options.cpp
   LINK_LIBRARIES babe_kv babe_kv_testkit ${CMAKE_DL_LIBS})
