@@ -615,3 +615,49 @@ corrected expectations: `semantics.md` S-58 to S-63.
   `tests/support/recurrent_test_util.hpp` has a toy engine that folds every
   ubatch into the state rows and an independent model of the expected rows
   of every sequence.
+
+### Implementation notes M9 (part B)
+
+Verification and integration of `recurrent` (plan 13.1 toy models, 13.3
+G-17, 13.4 P-REC / P-STATE / P-ATOM, 13.5, 10.2). Deviations and corrected
+expectations: `semantics.md` S-70 to S-73.
+
+- **Toy model.** `ref::toy_recurrent` (`ref/include/babe_kv_ref/toy_recurrent.hpp`)
+  has Mamba's state shapes: per layer a conv state of the last `d_conv - 1`
+  inputs (`n_embd_r`) and an SSM state `s = a (.) s + B c` (`n_embd_s`).
+  `forward_full` is the cache-free oracle of one sequence; `decode` drives a
+  `memory_i` like an engine (`init_batch`, `apply`, then per layer and
+  sequence set the rows of `cell(i)` through `get_r` / `get_s`, token by
+  token). Both paths execute the same float operations in the same order.
+- **Testkit.** `kv_case_config::recurrent` / `rs_size` select a
+  `memory_recurrent`; `shadow_recurrent` (`shadow_recurrent.hpp`) models one
+  state per sequence as a group (position, sharers, data) instead of cells,
+  so it does not copy the implementation's bookkeeping; `run_recr_case`
+  (`src/recr_runner.cpp`, reached through `run_kv_case`) checks the
+  placement through invariants (one cell per state, one block per ubatch in
+  set order, `s_copy`, the rows a ubatch starts from) and the data of every
+  state after every op and ubatch, besides V1-V5, L1 / L2 and the state I/O.
+  The batch rules and the split by sequence of `shadow_kv` became free
+  functions (`check_batch`, `split_by_sequence`) that both models use.
+  `generate_ops` and `random_config` (`config_space::pct_recurrent`) produce
+  recurrent cases; the shrinker and the reproducer work unchanged. New
+  oracle faults: `rec_old_rm_rule`, `rec_shared_in_place`,
+  `rec_neg_id_refused`. `engine_sim` and `babe_kv_policies` needed no change.
+- **Conformance.** The suite gained a recurrent configuration (two recurrent
+  layers, one layout), an engine that writes the recurrent states, a probe
+  through the sequence state, recurrent variants of C-08 (toy_recurrent),
+  C-13 (a model of one state per sequence) and C-15, and per-check recurrent
+  expectations (S-72). The parameterized test runs `recurrent` built-in,
+  through the in-process ABI and as `babe.loopback.recurrent`; C-14 also
+  checks that removing the shifted cells unblocks a memory that cannot
+  shift.
+- **Tests.** `tests/numeric/toy_recurrent_test.cpp`,
+  `tests/property/prop_rec_test.cpp` (P-REC: the `seq_rm` matrix, CoW,
+  `toy_recurrent` == `forward_full` in random sessions, `rollback_batch`; the
+  model-based P-ATOM / P-STATE runs; the harness), `tests/golden/g17_recurrent_test.cpp`
+  (G-17 with and without checkpoints, the engine flow, the golden files
+  `state_v1_recurrent.bin` / `state_v1_recurrent_seq.bin`),
+  `tests/unit/policies_recurrent_test.cpp` (policies and `engine_sim`),
+  `tests/python/test_recurrent.py` (selection, an engine and a model of the
+  states in Python, the `seq_rm` rule, the payload parsed independently,
+  loopback bytes).

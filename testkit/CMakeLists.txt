@@ -12,8 +12,10 @@ add_library(babe_kv_testkit STATIC
   src/op_generator.cpp
   src/poison_allocator.cpp
   src/property.cpp
+  src/recr_runner.cpp
   src/shadow_iswa.cpp
   src/shadow_model.cpp
+  src/shadow_recurrent.cpp
   src/shrinker.cpp)
 add_library(babe_kv::babe_kv_testkit ALIAS babe_kv_testkit)
 target_include_directories(babe_kv_testkit PUBLIC

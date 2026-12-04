@@ -20,13 +20,13 @@ through a stable C ABI v1.
 
 ## Status
 
-Milestones **M0 to M8** are done: scaffold and
+Milestones **M0 to M9** are done: scaffold and
 CI, core types and numerics, batch allocator, the standard KV cache
 (metadata and tensor data), the testkit with the property tests, a toy
 transformer that checks decoding through the cache against a cache-free
 reference, the plugin architecture of M6, the state I/O, K-shift and
-engine policies of M7, and the composite base and the sliding-window cache
-of M8:
+engine policies of M7, the composite base and the sliding-window cache
+of M8, and the recurrent memory of M9:
 
 - the memory registry, the plugin C ABI v1 with the SDK and
   `babe_kv_add_plugin()`, the `dlopen` loader and the loopback plugin (the
@@ -63,16 +63,21 @@ of M8:
   golden state files, with the engine policies (checkpoints of the window,
   context shift with `swa_full`, rollback) and the conformance suite.
 
-M9 part A adds the recurrent memory `recurrent` (`memory_recurrent`, as
-`llama_memory_recurrent`): one state per sequence in f32 r/s rows,
-llama.cpp's slot search with the reorder into a contiguous block,
-copy-on-write after `seq_cp` and zeroing of new states done by `apply()`,
-the verified `seq_rm` rule (with `seq_rm(-1, ...)` all-or-nothing, decision
-D3), atomic state I/O with llama.cpp's payload layout, selected for models
-whose layers are all recurrent, also through the loopback plugin and the C
-facade.
+- the recurrent memory `recurrent` (M9, `memory_recurrent`, as
+  `llama_memory_recurrent`): one state per sequence in f32 r/s rows,
+  llama.cpp's slot search with the reorder into a contiguous block,
+  copy-on-write after `seq_cp` and zeroing of new states done by `apply()`,
+  the verified `seq_rm` rule (with `seq_rm(-1, ...)` all-or-nothing, decision
+  D3), atomic state I/O with llama.cpp's payload layout, selected for models
+  whose layers are all recurrent, also through the loopback plugin and the C
+  facade; verified with a toy recurrent model (Mamba's state shapes) against
+  its cache-free reference, a model of the memory in the testkit (P-REC,
+  P-ATOM, P-STATE), G-17 with and without checkpoints, golden state files,
+  the engine policies (checkpoints of the full state, the context shift that
+  moves only the position, rollbacks reported as refused) and the
+  conformance suite on every path.
 
-The order of the remaining milestones (M9 part B to M11, v0.1 scope) is described
+The order of the remaining milestones (M10 and M11, v0.1 scope) is described
 in [`docs/plan.md`](docs/plan.md), section 15.
 
 ## Build

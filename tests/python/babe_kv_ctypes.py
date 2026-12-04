@@ -24,6 +24,7 @@ DTYPE_F16 = 1
 DTYPE_Q8_0 = 8
 LAYER_ATTN_FULL = 1
 LAYER_ATTN_SWA = 2
+LAYER_RECURRENT = 3
 PARAM_UNIFIED = 1
 PARAM_SWA_FULL = 4
 SWA_STANDARD = 1
@@ -34,8 +35,11 @@ MODEL_HAS_ROPE = 4
 MASK_CAUSAL = 1
 WHICH_K = 0
 WHICH_V = 1
+WHICH_R = 0
+WHICH_S = 1
 KIND_ATTENTION = 0
 KIND_ATTENTION_SWA = 1
+KIND_RECURRENT = 2
 CAP_ATTN_FULL = 1
 CAP_RECURRENT = 4
 
@@ -192,7 +196,14 @@ _SIGNATURES = {
     "babe_kv_decode_get_kv": (I32, [P, I32, U32, U32, ctypes.POINTER(TensorView)]),
     "babe_kv_decode_set_input_kq_mask": (I32, [P, I32, U32, ctypes.POINTER(ctypes.c_float),
                                                ctypes.c_uint64, U32]),
+    "babe_kv_decode_has_recr_layer": (U32, [P, I32]),
+    "babe_kv_decode_recr_cell": (I32, [P, U32, ctypes.POINTER(I32), ctypes.POINTER(I32)]),
+    "babe_kv_decode_get_rs": (I32, [P, I32, U32, ctypes.POINTER(TensorView)]),
     "babe_kv_seq_rm": (I32, [P, I32, I32, I32, ERR]),
+    "babe_kv_can_seq_rm": (I32, [P, I32, I32, I32, ERR]),
+    "babe_kv_seq_cp": (I32, [P, I32, I32, I32, I32, ERR]),
+    "babe_kv_seq_div": (I32, [P, I32, I32, I32, I32, ERR]),
+    "babe_kv_update": (I32, [P, P, U32, ctypes.POINTER(I32), ERR]),
     "babe_kv_seq_keep": (I32, [P, I32, ERR]),
     "babe_kv_seq_add": (I32, [P, I32, I32, I32, I32, ERR]),
     "babe_kv_update_rope": (I32, [P, U32, ctypes.POINTER(I32), ERR]),
@@ -207,6 +218,38 @@ _SIGNATURES = {
     "babe_kv_quantize_row_q8_0": (I32, [P, P, ctypes.c_int64]),
     "babe_kv_dequantize_row_q8_0": (I32, [P, P, ctypes.c_int64]),
 }
+
+
+class RecSpec:
+    """A model spec whose layers are all recurrent (r / s widths per layer,
+    f32 states, no RoPE) and its params: the memory class recurrent."""
+
+    def __init__(self, widths, n_seq_max=1, n_ubatch=8, rs_size=0, arch=b"python-recurrent"):
+        self.layers = (LayerSpec * len(widths))()
+        for l, (n_r, n_s) in zip(self.layers, widths):
+            l.struct_size = ctypes.sizeof(LayerSpec)
+            l.kind = LAYER_RECURRENT
+            l.n_embd_r = n_r
+            l.n_embd_s = n_s
+            l.kv_reuse_from = -1
+        self.spec = ModelSpec()
+        self.spec.struct_size = ctypes.sizeof(ModelSpec)
+        self.spec.arch = arch
+        self.spec.n_layer = len(widths)
+        self.spec.layer_spec_size = ctypes.sizeof(LayerSpec)
+        self.spec.layers = ctypes.cast(self.layers, ctypes.POINTER(LayerSpec))
+        self.spec.n_pos_per_token = 1
+        self.spec.flags = MODEL_CAUSAL
+        self.params = Params()
+        self.params.struct_size = ctypes.sizeof(Params)
+        self.params.kv_size = 16
+        self.params.n_seq_max = n_seq_max
+        self.params.n_ubatch = n_ubatch
+        self.params.type_k = DTYPE_F32
+        self.params.type_v = DTYPE_F32
+        self.params.n_kv_pad = 1
+        self.params.rs_size = rs_size
+        self.params.option_size = 24
 
 
 def load(path=None):

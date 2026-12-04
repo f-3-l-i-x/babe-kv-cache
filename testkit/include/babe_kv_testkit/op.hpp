@@ -42,10 +42,17 @@ struct kv_case_config {
   // n_layer >= 2 and swa != none); swa_full gives the SWA child kv_size cells.
   bool iswa = false;
   bool swa_full = false;
+  // recurrent (M9): a memory_recurrent instead of a kv_cache. Its n_layer
+  // layers are recurrent with r / s widths 3 + il / 5 + il (f32); rs_size
+  // cells (0: n_seq_max). kv_size, unified, swa, the data layout and rope
+  // do not apply.
+  bool recurrent = false;
+  uint32_t rs_size = 0;
 
   [[nodiscard]] uint32_t n_stream() const noexcept { return unified ? 1 : n_seq_max; }
   /// Spec: n_layer layers with 2 KV heads of dim head_dim (attn_swa if swa !=
-  /// none; with iswa only the odd layers).
+  /// none; with iswa only the odd layers); with recurrent n_layer recurrent
+  /// layers.
   [[nodiscard]] model_memory_spec spec() const;
   /// iSWA: the configuration a child of the kv_cache_iswa behaves like (the
   /// shadow model of that child): base = kv_size cells without a window,

@@ -10,6 +10,7 @@ babe_kv_add_test(babe_kv_property
     prop_harness_test.cpp
     prop_iso_test.cpp
     prop_mb_test.cpp
+    prop_rec_test.cpp
     prop_ring_test.cpp
     prop_shift_test.cpp
     prop_state_test.cpp

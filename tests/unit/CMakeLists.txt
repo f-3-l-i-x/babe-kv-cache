@@ -58,6 +58,7 @@ babe_kv_add_test(babe_kv_unit_policies
   LABEL unit
   SOURCES
     policies_iswa_test.cpp
+    policies_recurrent_test.cpp
     policies_sizing_test.cpp
     policies_test.cpp
   LINK_LIBRARIES babe_kv babe_kv_policies babe_kv_ref babe_kv_testkit)

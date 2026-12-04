@@ -53,6 +53,18 @@ std::string seqs_str(const std::vector<seq_id_t>& seqs) {
 // kv_case_config
 
 model_memory_spec kv_case_config::spec() const {
+  if (recurrent) {
+    model_memory_spec s;
+    s.arch = "testkit-recurrent";
+    for (uint32_t il = 0; il < n_layer; ++il) {
+      layer_spec l;
+      l.kind = layer_kind::recurrent;
+      l.n_embd_r = 3 + il;
+      l.n_embd_s = 5 + il;
+      s.layers.push_back(l);
+    }
+    return s;
+  }
   model_memory_spec s = model_memory_spec::transformer(n_layer, 2, head_dim);
   s.arch = "testkit";
   if (swa != swa_type::none) {
@@ -82,6 +94,7 @@ memory_params kv_case_config::params() const {
   p.require_contiguous = require_contiguous;
   p.n_kv_pad = n_kv_pad;
   p.swa_full = swa_full;
+  p.rs_size = rs_size;
   return p;
 }
 
@@ -108,6 +121,9 @@ std::string kv_case_config::describe() const {
   if (iswa) {
     os << " iswa=true swa_full=" << b(swa_full);
   }
+  if (recurrent) {
+    os << " recurrent=true rs_size=" << rs_size;
+  }
   return os.str();
 }
 
@@ -131,6 +147,10 @@ std::string kv_case_config::to_cpp(const std::string& var) const {
   if (iswa) {
     os << "  " << var << ".iswa = true;\n";
     os << "  " << var << ".swa_full = " << b(swa_full) << ";\n";
+  }
+  if (recurrent) {
+    os << "  " << var << ".recurrent = true;\n";
+    os << "  " << var << ".rs_size = " << rs_size << ";\n";
   }
   return os.str();
 }

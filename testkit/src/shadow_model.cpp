@@ -702,7 +702,11 @@ void shadow_kv::apply_update() {
 // ---------------------------------------------------------------------------
 // shadow_kv: decode
 
-bool shadow_kv::batch_valid(const op& o, std::vector<pos_t>& positions, std::string& why) const {
+bool check_batch(const op& o, uint32_t n_seq_max, bool multi_stream,
+                 const std::function<pos_t(seq_id_t)>& pos_min,
+                 const std::function<pos_t(seq_id_t)>& pos_max, std::vector<pos_t>& positions,
+                 std::string& why) {
+  const auto valid_seq = [&](seq_id_t s) { return s >= 0 && static_cast<uint32_t>(s) < n_seq_max; };
   const size_t n = o.tokens.size();
   if (n == 0) {
     why = "empty batch";
@@ -721,18 +725,18 @@ bool shadow_kv::batch_valid(const op& o, std::vector<pos_t>& positions, std::str
       }
     }
     seqs[i] = dedup_keep_order(o.tokens[i].seqs);
-    if (n_stream() > 1 && seqs[i].size() > 1) {
+    if (multi_stream && seqs[i].size() > 1) {
       why = "shared token in a multi-stream cache";
       return false;
     }
   }
   positions.assign(n, 0);
   if (o.auto_pos) {
-    std::vector<int64_t> next(cfg_.n_seq_max, -1);
+    std::vector<int64_t> next(n_seq_max, -1);
     for (size_t i = 0; i < n; ++i) {
       int64_t& nx = next[static_cast<size_t>(seqs[i][0])];
       if (nx < 0) {
-        nx = static_cast<int64_t>(std::max<pos_t>(seq_pos_max(seqs[i][0]), -1)) + 1;
+        nx = static_cast<int64_t>(std::max<pos_t>(pos_max(seqs[i][0]), -1)) + 1;
       }
       if (nx > max_pos) {
         why = "automatic position overflows";
@@ -750,7 +754,7 @@ bool shadow_kv::batch_valid(const op& o, std::vector<pos_t>& positions, std::str
     }
   }
   // per sequence: start behind the memory, gap-free, strictly increasing
-  for (seq_id_t s = 0; s < static_cast<seq_id_t>(cfg_.n_seq_max); ++s) {
+  for (seq_id_t s = 0; s < static_cast<seq_id_t>(n_seq_max); ++s) {
     std::vector<pos_t> ps;
     for (size_t i = 0; i < n; ++i) {
       if (std::find(seqs[i].begin(), seqs[i].end(), s) != seqs[i].end()) {
@@ -770,7 +774,7 @@ bool shadow_kv::batch_valid(const op& o, std::vector<pos_t>& positions, std::str
         return false;
       }
     }
-    const pos_t x = seq_pos_max(s);
+    const pos_t x = pos_max(s);
     if (x >= 0 && ps.front() != x + 1) {
       why = "sequence " + std::to_string(s) + " does not continue at " + std::to_string(x + 1);
       return false;
@@ -781,7 +785,7 @@ bool shadow_kv::batch_valid(const op& o, std::vector<pos_t>& positions, std::str
     for (size_t k = 1; k < seqs[i].size(); ++k) {
       const seq_id_t a = seqs[i][0];
       const seq_id_t c = seqs[i][k];
-      if (seq_pos_min(a) != seq_pos_min(c) || seq_pos_max(a) != seq_pos_max(c)) {
+      if (pos_min(a) != pos_min(c) || pos_max(a) != pos_max(c)) {
         why = "coupled sequences " + std::to_string(a) + " and " + std::to_string(c) +
               " have diverged";
         return false;
@@ -791,38 +795,30 @@ bool shadow_kv::batch_valid(const op& o, std::vector<pos_t>& positions, std::str
   return true;
 }
 
-std::vector<std::vector<uint32_t>> shadow_kv::reference_split(
-    const std::vector<std::vector<seq_id_t>>& seqs, uint32_t n_ubatch, bool embd_all) const {
-  uint32_t n_ub = n_ubatch;
-  if (fault_ == shadow_fault::split_short && n_ub > 1) {
-    --n_ub;
-  }
+bool shadow_kv::batch_valid(const op& o, std::vector<pos_t>& positions, std::string& why) const {
+  return check_batch(
+      o, cfg_.n_seq_max, n_stream() > 1, [this](seq_id_t s) { return seq_pos_min(s); },
+      [this](seq_id_t s) { return seq_pos_max(s); }, positions, why);
+}
+
+std::vector<std::vector<uint32_t>> split_by_sequence(const std::vector<std::vector<seq_id_t>>& seqs,
+                                                     uint32_t n_seq_max, uint32_t n_ubatch,
+                                                     bool embd_all) {
+  // every token has exactly one sequence, so a "sequence set" is a single
+  // sequence; per sequence its unused tokens in input order
   const auto n = static_cast<uint32_t>(seqs.size());
+  const uint32_t n_ub = n_ubatch;
   std::vector<std::vector<uint32_t>> parts;
-  if (n_stream() == 1) {
-    // split_simple: the tokens in input order, n_ub at a time
-    for (uint32_t i = 0; i < n; i += n_ub) {
-      std::vector<uint32_t> part;
-      for (uint32_t k = i; k < n && k < i + n_ub; ++k) {
-        part.push_back(k);
-      }
-      parts.push_back(std::move(part));
-    }
-    return parts;
-  }
-  // several streams: every token has exactly one sequence (batch_valid), so
-  // a "sequence set" is a single sequence; per sequence its unused tokens
-  // in input order
-  std::vector<std::vector<uint32_t>> queue(cfg_.n_seq_max);
+  std::vector<std::vector<uint32_t>> queue(n_seq_max);
   for (uint32_t i = 0; i < n; ++i) {
     queue[static_cast<size_t>(seqs[i][0])].push_back(i);
   }
-  std::vector<size_t> taken(cfg_.n_seq_max, 0);
+  std::vector<size_t> taken(n_seq_max, 0);
   auto first_unused_seq = [&]() -> seq_id_t {
     // the sequence of the first unused token in input order (-1 if none)
     uint32_t best = n;
     seq_id_t res = -1;
-    for (seq_id_t s = 0; s < static_cast<seq_id_t>(cfg_.n_seq_max); ++s) {
+    for (seq_id_t s = 0; s < static_cast<seq_id_t>(n_seq_max); ++s) {
       const auto& q = queue[static_cast<size_t>(s)];
       if (taken[static_cast<size_t>(s)] < q.size() && q[taken[static_cast<size_t>(s)]] < best) {
         best = q[taken[static_cast<size_t>(s)]];
@@ -847,8 +843,7 @@ std::vector<std::vector<uint32_t>> shadow_kv::reference_split(
       // token where it is met), so s+1 joins only with an unused token
       // behind the token at which s joined; at most n_ub sequences (S-11).
       uint32_t at = queue[static_cast<size_t>(s0)][taken[static_cast<size_t>(s0)]];
-      for (seq_id_t s = s0 + 1; s < static_cast<seq_id_t>(cfg_.n_seq_max) && chosen.size() < n_ub;
-           ++s) {
+      for (seq_id_t s = s0 + 1; s < static_cast<seq_id_t>(n_seq_max) && chosen.size() < n_ub; ++s) {
         const auto& q = queue[static_cast<size_t>(s)];
         const auto it = std::upper_bound(
             q.begin() + static_cast<std::ptrdiff_t>(taken[static_cast<size_t>(s)]), q.end(), at);
@@ -876,6 +871,29 @@ std::vector<std::vector<uint32_t>> shadow_kv::reference_split(
     parts.push_back(std::move(part));
   }
   return parts;
+}
+
+std::vector<std::vector<uint32_t>> shadow_kv::reference_split(
+    const std::vector<std::vector<seq_id_t>>& seqs, uint32_t n_ubatch, bool embd_all) const {
+  uint32_t n_ub = n_ubatch;
+  if (fault_ == shadow_fault::split_short && n_ub > 1) {
+    --n_ub;
+  }
+  const auto n = static_cast<uint32_t>(seqs.size());
+  std::vector<std::vector<uint32_t>> parts;
+  if (n_stream() == 1) {
+    // split_simple: the tokens in input order, n_ub at a time
+    for (uint32_t i = 0; i < n; i += n_ub) {
+      std::vector<uint32_t> part;
+      for (uint32_t k = i; k < n && k < i + n_ub; ++k) {
+        part.push_back(k);
+      }
+      parts.push_back(std::move(part));
+    }
+    return parts;
+  }
+  // several streams: every token has exactly one sequence (batch_valid)
+  return split_by_sequence(seqs, cfg_.n_seq_max, n_ub, embd_all);
 }
 
 shadow_decode_plan shadow_kv::plan_decode(const op& o) const {

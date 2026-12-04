@@ -222,6 +222,14 @@ size), `no_slot` (`cell_count > size`). Every failure leaves the memory
 unchanged (staged read, S-44); a composite can stage it
 (`composable_i::stage_state_read`).
 
+Golden files (M9): `tests/data/state_v1_recurrent.bin` (whole memory: a
+state at position 6 of sequence 0 and a state at 3 shared by sequences 1 and
+2, in a model with a layer without memory, so `n_layer` is 3 and two layers
+write rows) and `state_v1_recurrent_seq.bin` (sequence 1 with
+`state_partial_only`: one cell without ids), from the same independent
+encoder `tests/data/gen_state_v1.py`; `save_state` must reproduce them byte
+for byte (`G17StateRecurrent.*`).
+
 ### `hybrid`
 
 Follows with M10 (plan 9).
@@ -251,7 +259,8 @@ change of the envelope a new envelope version. The golden files (G-17, kv)
 freeze `babe.kv.1` and envelope version 1: they are produced by the
 independent encoder `tests/data/gen_state_v1.py`, and `save_state` must
 reproduce each byte for byte (`G17State.*`, `Files/G17Layout.*`; the
-`babe.kv_iswa.1` files: `G17StateIswa.*`), and each
+`babe.kv_iswa.1` files: `G17StateIswa.*`; the `babe.recurrent.1` files:
+`G17StateRecurrent.*`), and each
 must load with the expected cells and K/V elements:
 
 | File | Covers |
@@ -262,6 +271,8 @@ must load with the expected cells and K/V elements:
 | `state_v1_streams.bin` | three stream blocks, the middle one empty (`cell_count = 0` only), q8_0 rows |
 | `state_v1_iswa.bin` | `babe.kv_iswa.1`: both tagged sections of a `kv_iswa`, the SWA cells out of position order (M8) |
 | `state_v1_iswa_partial.bin` | `babe.kv_iswa.1`, `state_partial_only` sequence state: the SWA section only (M8) |
+| `state_v1_recurrent.bin` | `babe.recurrent.1`: whole memory, a shared state written once with both ids, a layer without memory (M9) |
+| `state_v1_recurrent_seq.bin` | `babe.recurrent.1`, `state_partial_only` sequence state (the full state of one sequence, no ids) (M9) |
 
 Regenerate them only together with a deliberate format change:
 

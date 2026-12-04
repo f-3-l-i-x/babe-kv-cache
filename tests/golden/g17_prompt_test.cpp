@@ -1,8 +1,8 @@
 // G-17 identical prompt (docs/plan.md 13.3), the `kv` part: the prompt equals
 // the slot content (21 tokens); policies::prompt_cache_reuse keeps n_past =
 // 20, exactly one token is recomputed, and the result equals a fresh run.
-// The kv_iswa part is in g16_g17_iswa_test.cpp; the recurrent and hybrid
-// parts follow with M9-M10. The golden state files that share the id G-17
+// The kv_iswa part is in g16_g17_iswa_test.cpp, the recurrent part in
+// g17_recurrent_test.cpp; the hybrid part follows with M10. The golden state files that share the id G-17
 // are in g17_state_test.cpp (docs/semantics.md S-46) and
 // g17_state_iswa_test.cpp.
 #include <gtest/gtest.h>

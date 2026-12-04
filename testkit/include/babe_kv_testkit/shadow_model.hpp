@@ -54,6 +54,7 @@
 #include <babe_kv_testkit/op.hpp>
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -77,6 +78,10 @@ enum class shadow_fault : uint8_t {
   iswa_base_positions,  // the composite reports the base child's positions
   iswa_no_truncate,     // a state_partial_only read leaves the base child as it was
   iswa_no_precheck,     // a sequence operation changes the children that accept it
+  // shadow_recurrent (M9)
+  rec_old_rm_rule,      // seq_rm uses plan 8's older formula (a cut at the tail drops it)
+  rec_shared_in_place,  // a decode of a shared state updates it in place (no copy-on-write)
+  rec_neg_id_refused,   // seq_rm with a negative id always refuses (llama.cpp, not D3)
 };
 
 /// Element d (of n_embd_{k,v}_gqa) of the K (is_v = false) or V row that the
@@ -111,6 +116,27 @@ struct shadow_state {
   std::vector<std::vector<cell>> streams;  // whole: per stream; sequence: one list
   friend bool operator==(const shadow_state&, const shadow_state&) = default;
 };
+
+/// Batch validation of batch_allocr::init (S-09, S-16) for a memory with
+/// n_seq_max sequences whose stored positions are pos_min / pos_max (-1 for
+/// an empty sequence): ids in range, no shared token with several streams
+/// (multi_stream), automatic positions behind the stored ones, positions in
+/// [0, max_pos], every sequence continues at pos_max + 1 without gaps, and
+/// coupled sequences have the same stored range. false with the reason if
+/// the batch is invalid, otherwise the resolved position of every token.
+[[nodiscard]] bool check_batch(const op& o, uint32_t n_seq_max, bool multi_stream,
+                               const std::function<pos_t(seq_id_t)>& pos_min,
+                               const std::function<pos_t(seq_id_t)>& pos_max,
+                               std::vector<pos_t>& positions, std::string& why);
+
+/// Reference split of batch_allocr::split_equal(n_ubatch, sequential = true)
+/// (or split_seq with embd_all) for a batch whose tokens have exactly one
+/// sequence each, written from plan 4.4 / S-11 / S-27 as plain loops: the
+/// token indices of every ubatch, set-major (the tokens of the first
+/// sequence set, then the next).
+[[nodiscard]] std::vector<std::vector<uint32_t>> split_by_sequence(
+    const std::vector<std::vector<seq_id_t>>& seqs, uint32_t n_seq_max, uint32_t n_ubatch,
+    bool embd_all);
 
 /// Owned copy of a ubatch: per token its index in the batch, output flag,
 /// position and sequence ids, plus the shape fields.

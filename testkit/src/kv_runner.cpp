@@ -55,6 +55,11 @@ void run_stats::add(const run_stats& o) {
   base_truncations += o.base_truncations;
   swa_scattered += o.swa_scattered;
   window_checks += o.window_checks;
+  rec_zeroed += o.rec_zeroed;
+  rec_copies += o.rec_copies;
+  rec_moved += o.rec_moved;
+  rec_rm_refused += o.rec_rm_refused;
+  rec_rm_dropped += o.rec_rm_dropped;
 }
 
 std::string run_stats::describe() const {
@@ -76,6 +81,11 @@ std::string run_stats::describe() const {
        << stale_refused << ", attempt-1 decodes " << attempt1_decodes << ", partial reads "
        << partial_reads << " (base truncated " << base_truncations << "), scattered swa slots "
        << swa_scattered << ", window checks " << window_checks;
+  }
+  if (rec_zeroed + rec_copies + rec_moved + rec_rm_refused + rec_rm_dropped != 0) {
+    os << ", recurrent: zeroed " << rec_zeroed << ", copied on write " << rec_copies << ", moved "
+       << rec_moved << ", seq_rm refused " << rec_rm_refused << ", dropped " << rec_rm_dropped
+       << ", stale contexts refused " << stale_refused;
   }
   return os.str();
 }
@@ -968,6 +978,9 @@ class runner {
 }  // namespace
 
 run_result run_kv_case(const kv_case_config& cfg, std::span<const op> ops, const run_options& opt) {
+  if (cfg.recurrent) {
+    return run_recr_case(cfg, ops, opt);
+  }
   if (cfg.iswa) {
     return run_iswa_case(cfg, ops, opt);
   }

@@ -59,6 +59,18 @@ state_v1_iswa.bin / state_v1_iswa_partial.bin: layers [attn_full, attn_swa],
   K[il][p][d] = k_val(il, p, d), V likewise. The partial file is sequence 0
   with flags 1: positions 4, 5 (the window of position 5), cells 0, 1.
 
+state_v1_recurrent.bin / state_v1_recurrent_seq.bin (M9, "babe.recurrent.1"):
+  layers [none, recurrent (n_embd_r 3, n_embd_s 5), recurrent (2, 4)], arch
+  "golden-recurrent", no RoPE, memory kind 2, kv_size 8 (informational),
+  n_seq_max 3, not unified (one stream), rs_size 0 (3 cells), K / V types f32.
+  Sequence 0 decoded at positions 0..6 (cell 0), sequence 1 at 0..3 (cell 1),
+  then seq_cp(1, 2): cells 0: pos 6 {0}   1: pos 3 {1,2}. The rows are set
+  to r[il][c][d] = k_val(il, c, d) and s[il][c][d] = v_val(il, c, d) (il =
+  the global layer index 1 or 2). The whole file holds both cells (the
+  shared one once, with both ids); the sequence file is sequence 1 with
+  flags 1 (state_partial_only, a checkpoint: the full state), one cell
+  without ids.
+
 Usage: python3 -I tests/data/gen_state_v1.py [output directory]
 Regenerate only for a deliberate format change (new state_format_id or
 envelope version), together with docs/state-format.md.
@@ -80,27 +92,40 @@ def fnv1a(data: bytes) -> int:
     return h
 
 
-ATTN_FULL, ATTN_SWA = 1, 2
+LAYER_NONE, ATTN_FULL, ATTN_SWA, RECURRENT = 0, 1, 2, 3
 SWA_NONE, SWA_STANDARD = 0, 1
+
+
+def fingerprint_layers(arch: str, layers: list, swa: int = SWA_NONE, n_swa: int = 0,
+                       rope_n_rot: int = None) -> int:
+    """model_memory_spec::fingerprint (docs/state-format.md, "Model fingerprint").
+    layers: per layer (kind, n_head_kv, head_dim_k, head_dim_v, n_embd_r,
+    n_embd_s); swa / n_swa: the window; rope_n_rot: RoPE {n_rot, mode 0,
+    10000, 1} or None for a spec without RoPE."""
+    a = arch.encode()
+    s = b"babe_kv.model_memory_spec.v1"
+    s += struct.pack("<Q", len(a)) + a
+    s += struct.pack("<Q", len(layers))
+    for kind, n_head_kv, hd_k, hd_v, n_r, n_s in layers:
+        # kind, n_head_kv, head_dim_k, head_dim_v, n_embd_r, n_embd_s, kv_reuse_from
+        s += struct.pack("<IIIIIIi", kind, n_head_kv, hd_k, hd_v, n_r, n_s, -1)
+    s += struct.pack("<III", swa, n_swa, 1)  # swa, n_swa, n_pos_per_token
+    s += struct.pack("<BB", 1, 0)  # causal, alibi
+    if rope_n_rot is None:
+        s += struct.pack("<B", 0)
+    else:
+        s += struct.pack("<Biiff", 1, rope_n_rot, 0, 10000.0, 1.0)  # rope
+    return fnv1a(s)
 
 
 def fingerprint(arch: str, heads: list, head_dim: int, kinds: list = None,
                 swa: int = SWA_NONE, n_swa: int = 0) -> int:
-    """model_memory_spec::fingerprint (docs/state-format.md, "Model fingerprint").
-    heads: n_head_kv per layer (head_dim for K and V); kinds: layer kinds
-    (default all attn_full); swa / n_swa: the window."""
-    a = arch.encode()
-    s = b"babe_kv.model_memory_spec.v1"
-    s += struct.pack("<Q", len(a)) + a
-    s += struct.pack("<Q", len(heads))
-    for il, n_head_kv in enumerate(heads):
-        kind = kinds[il] if kinds else ATTN_FULL
-        # kind, n_head_kv, head_dim_k, head_dim_v, n_embd_r, n_embd_s, kv_reuse_from
-        s += struct.pack("<IIIIIIi", kind, n_head_kv, head_dim, head_dim, 0, 0, -1)
-    s += struct.pack("<III", swa, n_swa, 1)  # swa, n_swa, n_pos_per_token
-    s += struct.pack("<BB", 1, 0)  # causal, alibi
-    s += struct.pack("<Biiff", 1, head_dim, 0, 10000.0, 1.0)  # rope
-    return fnv1a(s)
+    """The fingerprint of an attention spec: heads: n_head_kv per layer
+    (head_dim for K and V); kinds: layer kinds (default all attn_full);
+    RoPE {head_dim, 0, 10000, 1}."""
+    layers = [(kinds[il] if kinds else ATTN_FULL, n, head_dim, head_dim, 0, 0)
+              for il, n in enumerate(heads)]
+    return fingerprint_layers(arch, layers, swa, n_swa, head_dim)
 
 
 def params_digest(type_k: int, type_v: int, v_trans: bool) -> int:
@@ -191,13 +216,17 @@ def stream_block(cfg: dict, s: int, cells: list) -> bytes:
 
 def header(cfg: dict) -> bytes:
     fid = cfg.get("format_id", b"babe.kv.1")
-    n_stream = 1 if cfg["unified"] else cfg["n_seq_max"]
+    n_stream = cfg.get("n_stream", 1 if cfg["unified"] else cfg["n_seq_max"])
     h = b"BABEKV" + struct.pack("<I", 1)
     h += struct.pack("<I", len(fid)) + fid
-    h += struct.pack("<Q", fingerprint(cfg["arch"], cfg["heads"], cfg["head_dim"],
-                                       cfg.get("kinds"), cfg.get("swa", SWA_NONE),
-                                       cfg.get("n_swa", 0)))
-    h += struct.pack("<I", cfg.get("kind", 0))  # memory kind (0 attention, 1 attention_swa)
+    if "fingerprint" in cfg:
+        fp = cfg["fingerprint"]
+    else:
+        fp = fingerprint(cfg["arch"], cfg["heads"], cfg["head_dim"], cfg.get("kinds"),
+                         cfg.get("swa", SWA_NONE), cfg.get("n_swa", 0))
+    h += struct.pack("<Q", fp)
+    # memory kind (0 attention, 1 attention_swa, 2 recurrent)
+    h += struct.pack("<I", cfg.get("kind", 0))
     h += struct.pack("<Q", params_digest(cfg["type_k"], cfg["type_v"], cfg["v_trans"]))
     h += struct.pack("<II", cfg["type_k"], cfg["type_v"])
     h += struct.pack("<III", cfg["kv_size"], cfg["n_seq_max"], n_stream)
@@ -206,7 +235,32 @@ def header(cfg: dict) -> bytes:
     return h
 
 
+def recurrent_payload(cfg: dict) -> bytes:
+    """llama_memory_recurrent::state_write: the cells, then s_trans, n_layer
+    (every layer of the model), the r rows of every recurrent layer, then the
+    s rows; a sequence state writes its cell without ids."""
+    cells = cfg["cells"]  # [(cell index, pos, [seq ids])]
+    whole = cfg["seq"] == -1
+    p = struct.pack("<I", len(cells))
+    for _, pos, seqs in cells:
+        ids = seqs if whole else []
+        p += struct.pack("<iI", pos, len(ids)) + b"".join(struct.pack("<i", q) for q in ids)
+    p += struct.pack("<II", 0, len(cfg["layers"]))  # s_trans, n_layer
+    for is_s in (False, True):
+        for il, (kind, _, _, _, n_r, n_s) in enumerate(cfg["layers"]):
+            if kind != RECURRENT:
+                continue
+            n = n_s if is_s else n_r
+            f = v_val if is_s else k_val
+            p += struct.pack("<iQ", F32, 4 * n)
+            for c, _, _ in cells:
+                p += encode_row(F32, [f(il, c, d) for d in range(n)])
+    return p
+
+
 def payload(cfg: dict) -> bytes:
+    if "layers" in cfg:
+        return recurrent_payload(cfg)
     if "sections" in cfg:
         # composite payload: u32 n_sections, then per child u32 tag, u64
         # n_bytes and the child's babe.kv.1 payload
@@ -268,9 +322,19 @@ def configs() -> dict:
                                              (3, 3, [0])]))])
     iswa_partial = dict(iswa, flags=1, seq=0,
                         sections=[(2, iswa_child(1, [(0, 4, [0]), (1, 5, [0])]))])
+    rec_layers = [(LAYER_NONE, 0, 0, 0, 0, 0), (RECURRENT, 0, 0, 0, 3, 5),
+                  (RECURRENT, 0, 0, 0, 2, 4)]
+    recurrent = dict(base, arch="golden-recurrent", layers=rec_layers,
+                     fingerprint=fingerprint_layers("golden-recurrent", rec_layers),
+                     kind=2, format_id=b"babe.recurrent.1", type_k=F32, type_v=F32,
+                     v_trans=False, n_seq_max=3, unified=False, n_stream=1,
+                     cells=[(0, 6, [0]), (1, 3, [1, 2])])
+    recurrent_seq = dict(recurrent, flags=1, seq=1, cells=[(1, 3, [1, 2])])
     return {"state_v1.bin": plain, "state_v1_vtrans.bin": vtrans, "state_v1_seq.bin": seq,
             "state_v1_streams.bin": streams, "state_v1_iswa.bin": iswa,
-            "state_v1_iswa_partial.bin": iswa_partial}
+            "state_v1_iswa_partial.bin": iswa_partial,
+            "state_v1_recurrent.bin": recurrent,
+            "state_v1_recurrent_seq.bin": recurrent_seq}
 
 
 def main() -> None:

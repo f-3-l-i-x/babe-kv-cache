@@ -18,7 +18,12 @@
 // gets the same models with a standard sliding window on layer 1 (window 4;
 // 8 for the toy models, and C-15 keeps two layers); the checks then expect
 // the per-variant results of plan 13.5 (C-02 kv_iswa, C-09 failed_compute
-// without get_can_shift) and the window rules of plan section 7.
+// without get_can_shift) and the window rules of plan section 7. A target
+// that takes a model of two recurrent layers instead (memory class
+// recurrent) runs one configuration with the recurrent expectations of plan
+// section 8 (docs/semantics.md S-72): C-08 and C-15 use
+// babe_kv_ref::toy_recurrent, C-13 a model of one state per sequence, and
+// the probe of a sequence is its sequence state.
 //
 //   C-01 fresh memory                 C-08 equivalence oracle (toy model)
 //   C-02 positions after n tokens     C-09 seq_add / K-shift capabilities

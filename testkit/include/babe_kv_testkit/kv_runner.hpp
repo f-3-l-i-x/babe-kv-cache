@@ -38,6 +38,9 @@
 //   stale_context    iSWA (L1 / L2): a kept, partly applied context could
 //                    be applied after the memory changed or the allocator
 //                    was re-initialised
+//   recurrent        recurrent (run_recr_case): a state's cell, sharing,
+//                    s_copy or the rows a ubatch starts from differ from
+//                    the model, or the cells of a ubatch are not one block
 //   window           iSWA, P-SWA-1 (run_options::check_window): the SWA
 //                    layers of a token see other positions than a full cache
 //                    with the window
@@ -108,6 +111,12 @@ struct run_stats {
   uint64_t base_truncations = 0;   // partial reads that truncated the base child
   uint64_t swa_scattered = 0;      // ubatches placed in non-contiguous SWA cells
   uint64_t window_checks = 0;      // tokens compared for P-SWA-1
+  // recurrent (M9)
+  uint64_t rec_zeroed = 0;      // new states (zeroed in apply)
+  uint64_t rec_copies = 0;      // copy-on-write of a shared state
+  uint64_t rec_moved = 0;       // states moved by the reorder into a block
+  uint64_t rec_rm_refused = 0;  // seq_rm refused (suffix cut, bad id, partial seq < 0)
+  uint64_t rec_rm_dropped = 0;  // seq_rm calls that dropped at least one state
 
   void add(const run_stats& o);
   [[nodiscard]] std::string describe() const;
@@ -126,6 +135,20 @@ struct run_result {
 /// does not predict are reported as failures.
 [[nodiscard]] run_result run_kv_case(const kv_case_config& cfg, std::span<const op> ops,
                                      const run_options& opt = {});
+
+/// The same against a memory_recurrent and shadow_recurrent (cfg.recurrent;
+/// run_kv_case dispatches to it): per sequence the state's presence,
+/// position and sharing, one cell per state, the cells of every applied
+/// ubatch form one contiguous block in set order (the reorder of B4), the
+/// rows a ubatch starts from (zeroed, copied on write, kept or moved, as
+/// s_copy reports), the r / s data of every state, seq_rm == can_seq_rm
+/// (V3) and the seq_rm matrix, refused or throwing operations and
+/// failed_prepare leave state_digest and state_write unchanged (V1, V2,
+/// P-ATOM), init_update is no_update, state I/O through the host envelope,
+/// V4, and contexts refused after a change (L1) or a new
+/// batch_allocr::init (L2).
+[[nodiscard]] run_result run_recr_case(const kv_case_config& cfg, std::span<const op> ops,
+                                       const run_options& opt = {});
 
 /// The same against a kv_cache_iswa and shadow_iswa (cfg.iswa): every child
 /// is compared with its shadow child cell by cell (state, data, masks of a

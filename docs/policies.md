@@ -200,6 +200,36 @@ The helpers take any `memory_i`; for `kv_iswa` (S-59):
   child's positions is `invalid_batch` (S-58). `prompt_cache_reuse` does
   this when it re-processes.
 
+## Recurrent memories (`recurrent`)
+
+The helpers take a `memory_recurrent` unchanged (S-70). A recurrent state
+holds one position, the last token folded into it (`seq_pos_min ==
+seq_pos_max`), and cannot be cut back:
+
+- `can_reuse_prefix(seq, n_past)` / `can_continue_at` are true only for
+  `n_past == seq_pos_max + 1` (or `n_past <= 0`): a prompt that continues the
+  state keeps it; a prompt that shares less, or the identical prompt (whose
+  last token must be evaluated again for the logits), cannot;
+- `prompt_cache_reuse` therefore restores a checkpoint or re-processes the
+  prompt (`seq_rm(seq, -1, -1)`, `full_reprocess`), G-17;
+- `checkpoint_store` stores `state_partial_only`, which for a recurrent
+  memory is the full state; `restore_at_or_before(seq, target)` restores the
+  newest checkpoint at `c <= target - 1` and returns `n_past = c + 1` (one at
+  `target` itself is skipped: no token would be left to evaluate);
+- `context_shift` succeeds (`get_can_shift()` is true, as in llama.cpp): the
+  removal `seq_rm(n_keep, n_keep + n_discard)` changes nothing (the range lies
+  before the state's position) and the move lowers the state's position by
+  `n_discard`; the state keeps every token it has seen, so the next token
+  continues the full history. The K-shift has nothing to rotate
+  (`init_update` is `no_update`); the sequence's checkpoints are dropped.
+  An engine that needs the discarded tokens out of the state must re-process
+  the kept ones;
+- `rollback_ubatch` / `rollback_batch` cannot remove what a batch added to a
+  sequence it continued (a suffix cut through the state): such sequences are
+  returned in `failed`, their state already holds the batch; sequences the
+  batch started are removed. The engine calls `seq_rm(s, -1, -1)` or restores
+  a checkpoint (`engine_sim::last_rollback_refused`).
+
 ## Chunking (`chunk_sizes`)
 
 `chunk_sizes(n, chunk)` (core, `batch_allocr.hpp`) splits a prompt of `n`

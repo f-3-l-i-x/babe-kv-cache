@@ -1,5 +1,6 @@
 #include <babe_kv_testkit/op_generator.hpp>
 #include <babe_kv_testkit/shadow_iswa.hpp>
+#include <babe_kv_testkit/shadow_recurrent.hpp>
 
 #include <algorithm>
 #include <array>
@@ -63,6 +64,22 @@ kv_case_config random_config(rng& r, const config_space& sp) {
       c.n_swa = 1 + r.below(sp.swa_max);
     }
     c.swa_full = sp.pct_swa_full > 0 && r.percent(sp.pct_swa_full);
+  }
+  if (sp.pct_recurrent > 0 && r.percent(sp.pct_recurrent)) {
+    // the attention knobs do not apply; reset them for a readable description
+    c.recurrent = true;
+    c.iswa = false;
+    c.swa_full = false;
+    c.swa = swa_type::none;
+    c.n_swa = 0;
+    c.type_k = dtype::f32;
+    c.type_v = dtype::f32;
+    c.v_trans = false;
+    c.require_contiguous = false;
+    c.n_kv_pad = 1;
+    c.head_dim = 4;
+    c.n_layer = 1 + r.below(2);
+    c.rs_size = r.percent(30) ? c.n_seq_max + r.below(3) : 0;
   }
   return c;
 }
@@ -202,6 +219,12 @@ class generator {
       lo = 0;
       hi = 5;
     }
+    if constexpr (std::is_same_v<Model, shadow_recurrent>) {
+      // a state holds one position P (lo == hi): ranges around it cover the
+      // seq_rm matrix (S-66): behind P, a cut at or before P, a prefix or
+      // middle range before P, [0, P], the whole range
+      lo = 0;
+    }
     switch (r_.below(7)) {
       case 0:
       case 1:  // tail
@@ -264,7 +287,8 @@ class generator {
     }
     std::vector<std::vector<token>> runs;  // per sequence (or shared group), in order
     bool coupled = false;
-    if (cfg_.unified && cfg_.n_seq_max >= 2 && r_.percent(opt_.pct_shared)) {
+    constexpr bool rec = std::is_same_v<Model, shadow_recurrent>;
+    if ((cfg_.unified || rec) && cfg_.n_seq_max >= 2 && r_.percent(opt_.pct_shared)) {
       // shared tokens: sequences that are in sync (same stored range)
       const seq_id_t s0 = any_seq();
       std::vector<seq_id_t> group{s0};
@@ -355,7 +379,9 @@ class generator {
     } else if (u < 30) {
       o = o.with_n_ubatch(cfg_.n_ubatch + 1);  // invalid_arg
     }
-    if (r_.percent(10)) {
+    // a recurrent memory needs embd_all for tokens of several sequences
+    // (split_seq); without it the batch is failed_prepare
+    if (r_.percent(std::is_same_v<Model, shadow_recurrent> && coupled ? 75 : 10)) {
       o = o.with_embd_all();
     }
     const uint32_t a = r_.below(100);
@@ -465,8 +491,11 @@ class generator {
 
   // context shift as an engine does it: seq_rm + seq_add (+ update)
   void context_shift(seq_id_t s) {
-    const pos_t lo = m_.seq_pos_min(s);
+    pos_t lo = m_.seq_pos_min(s);
     const pos_t hi = m_.seq_pos_max(s);
+    if constexpr (std::is_same_v<Model, shadow_recurrent>) {
+      lo = lo < 0 ? lo : 0;  // the state covers the positions 0..P
+    }
     if (lo < 0 || hi - lo < 2) {
       return;
     }
@@ -613,6 +642,10 @@ class generator {
 }  // namespace
 
 std::vector<op> generate_ops(const kv_case_config& cfg, uint64_t seed, const gen_options& opt) {
+  if (cfg.recurrent) {
+    generator<shadow_recurrent> g(cfg, seed, opt);
+    return g.run();
+  }
   if (cfg.iswa) {
     generator<shadow_iswa> g(cfg, seed, opt);
     return g.run();
