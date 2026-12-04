@@ -1,6 +1,6 @@
-# Nightly jobs (docs/plan.md section 14): property tests with 20 000
-# iterations. Stub until the property tests exist (milestone M4); with no
-# tests labelled "property" the run is a no-op.
+# Nightly jobs (docs/plan.md section 14): property tests (label "property",
+# milestone M4) with 20 000 cases per test; a failure prints the case seed and
+# a minimised C++ reproducer.
 # Fuzzing (v0.2) will be added here as well.
 name: nightly
 

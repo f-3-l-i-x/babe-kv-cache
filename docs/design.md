@@ -193,3 +193,65 @@ S-18 to S-27 (and S-08, now implemented).
   splitmix finaliser) over cell metadata, heads, SWA floors and all tensor
   bytes; only compared within one process.
 
+
+### Implementation notes M4
+
+The testkit lives in `testkit/` (headers `babe_kv_testkit/*.hpp`, target
+`babe_kv_testkit`, built only with the tests and never installed). Property
+tests are in `tests/property/` (ctest label `property`), G-14 in
+`tests/golden/`, unit tests of the testkit in `tests/unit/testkit_test.cpp`.
+Corrected plan expectations: `semantics.md` S-31.
+
+- **`shadow_kv`** (`shadow_model.hpp`) is the reference model of the kv
+  metadata: per stream a plain array of cells (position, sorted sequence
+  list, accumulated shift, payload id), the heads and the pending-shift flag.
+  Every operation is a direct loop over the cells written from the documented
+  semantics (plan 6.2, S-08, S-18 .. S-29); it predicts the error code or
+  status of every operation, the split-independent batch validation (S-09,
+  S-16) and the exact placement of every ubatch with a reference ring search
+  (start at the head, or 0 if `head > used + 2n`; first `n` usable cells in
+  ring order, or the first non-wrapping block with `require_contiguous`;
+  usable = empty or SWA-masked for every owner). The split itself is taken
+  from `batch_allocr` (tested in M2). The payload ids are carried for the
+  K/V checks of M5 (`h(payload, il, d)`).
+- **`kv_runner`** executes an op sequence against a `kv_cache` and the model
+  and compares, after every op and every applied ubatch, every cell, head,
+  used count, shift and `seq_pos_min/max`, the stream maps, `n_kv` and the
+  complete KQ mask (causal and non-causal, `row_stride > n_kv`), plus V1
+  (digest unchanged by `init_batch`), V2 / P-ATOM (digest unchanged by every
+  failing op), V3, V4, V5 (`state_write` throws `pending_update` exactly
+  while a shift is pending), the `shift_fn` deltas of `init_update`, the
+  composite dry run `check_seq_op` and, for P-RING, "failed_prepare ⇔ some
+  stream has fewer free cells than tokens" (without SWA / contiguity). It
+  returns the first failure with a check id instead of using gtest, so the
+  shrinker can re-run it.
+- **`op_generator`** keeps its own `shadow_kv` while generating: batches
+  continue every sequence, shared tokens are only generated for sequences in
+  sync, ranges lie around the stored positions; context shifts (seq_rm +
+  seq_add + update) and a share of deliberately invalid ops (bad ids,
+  positions, partial cross-stream copies, seq_add on shared cells,
+  `n_ubatch` too large) exercise the error paths. Random numbers come from a
+  splitmix64 generator with integer-only helpers, so a seed reproduces the
+  same ops with every compiler and standard library. `state_roundtrip` and
+  `checkpoint` ops (plan 13.1) join with the state I/O in M7.
+- **`shrinker`**: Zeller's ddmin over the ops (keeping the same check id),
+  then over the tokens of every decode, then simplification of the decode
+  options; `kv_reproducer()` prints a GoogleTest case in terms of the testkit
+  API (the printer's output is itself compiled in `testkit_test.cpp`).
+- **Property driver** (`property.hpp`): case `i` uses seed
+  `BABE_KV_SEED + i` (default fixed), `BABE_KV_PROP_ITERS` cases per test
+  (default 200; nightly 20 000). A failure reports the case seed with a rerun
+  hint (`BABE_KV_SEED=<case seed> BABE_KV_PROP_ITERS=1`), the configuration,
+  the minimised ops and the reproducer. Coverage counters (`run_stats`) are
+  asserted when at least 100 cases ran. `PropHarness.*` runs the properties
+  with deliberately wrong oracles (`shadow_fault`) and requires detection
+  and a reproducer of at most 8 ops.
+- **`engine_sim`** drives a `memory_i` like llama-server (S-31): slot
+  selection by similarity, prompt reuse (until the M7 policy helpers:
+  `seq_rm(slot, n_past, -1)`, clear on refusal), `n_batch` rounds with the
+  server's retry rule, and `llama_context::decode` (pending update first,
+  then `init_batch` and `apply()` of every ubatch).
+- **`poison_allocator`** fills fresh memory with `0xFF` (NaN in f32, f16 and
+  as a q8_0 scale), reports `returns_zeroed() == false`, zeroes on
+  `discard()`, counts allocations and injects OOM (`fail_after`,
+  `fail_above`). A cache on it must show no poison after construction.

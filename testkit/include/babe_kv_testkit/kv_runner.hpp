@@ -1,0 +1,82 @@
+// kv_runner: executes an op sequence against a kv_cache and the shadow_kv
+// oracle and checks the contracts after every step (docs/plan.md 13.4 P-MB
+// metadata part, P-RING, P-ATOM for kv; contracts V1-V5 of section 5).
+//
+// Checks (the id is reported in run_result::check and used by the shrinker
+// to keep a failure of the same kind):
+//   exception        an op threw (or did not throw) differently from the model
+//   batch_validation batch_allocr::init and the model disagree on a batch
+//   status           init_batch / init_update status differs from the model
+//   ubatch           the context's ubatch differs from the split
+//   slot             cell placement differs from the reference ring search, or
+//                    a cell is handed out twice / while in use (P-RING)
+//   apply            apply() returned false for a valid context
+//   state            cells / heads / used / shifts / seq_pos_* differ (P-MB)
+//   invariants       check_invariants() threw (V4)
+//   digest           a failed or dry-run operation changed state_digest
+//                    (V1, V2, P-ATOM)
+//   can_seq_rm       can_seq_rm != seq_rm (V3)
+//   check_seq_op     the composite dry run disagrees with the operation
+//   pending_shift    V5: state_write / init_batch with a pending shift
+//   shift_fn         the K-shift callback got wrong layers, streams or deltas
+//   mask             KQ mask / n_kv / stream maps differ from the model
+//   capacity         P-RING: failed_prepare <=> not enough free cells
+//
+// The runner never uses gtest assertions, so it can be re-run by the
+// shrinker; it returns the first failure.
+#pragma once
+
+#include <babe_kv_testkit/op.hpp>
+#include <babe_kv_testkit/shadow_model.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+
+namespace babe::kv::testkit {
+
+struct run_options {
+  shadow_fault fault = shadow_fault::none;  // mutation tests of the harness
+  bool check_mask = true;
+};
+
+/// Counters of what a run exercised (the property tests assert coverage).
+struct run_stats {
+  uint64_t ops = 0;
+  uint64_t decodes = 0;
+  uint64_t decode_ok = 0;
+  uint64_t failed_prepare = 0;    // no room (not V5)
+  uint64_t blocked_by_shift = 0;  // V5
+  uint64_t invalid_batch = 0;
+  uint64_t invalid_arg = 0;  // any op
+  uint64_t unsupported = 0;  // any op
+  uint64_t ubatches_applied = 0;
+  uint64_t partial_applies = 0;  // decode with n_apply < #ubatches
+  uint64_t multi_ubatch = 0;     // successful decodes with > 1 ubatch
+  uint64_t shared_tokens = 0;    // tokens with several sequences placed
+  uint64_t swa_evictions = 0;    // occupied cells reused
+  uint64_t ring_wraps = 0;       // placements that wrapped around the end
+  uint64_t head_restarts = 0;    // placements starting before the head
+  uint64_t cache_full = 0;       // failed_prepare with every cell used
+  uint64_t updates_applied = 0;
+  uint64_t seq_ops_ok = 0;
+
+  void add(const run_stats& o);
+  [[nodiscard]] std::string describe() const;
+};
+
+struct run_result {
+  bool ok = true;
+  size_t op_index = 0;  // index of the failing op
+  std::string check;    // check id (see above)
+  std::string message;  // details incl. state dumps
+  run_stats stats;
+};
+
+/// Runs the ops against a fresh kv_cache built from cfg. Exceptions of the
+/// cache that the model does not predict are reported as failures.
+[[nodiscard]] run_result run_kv_case(const kv_case_config& cfg, std::span<const op> ops,
+                                     const run_options& opt = {});
+
+}  // namespace babe::kv::testkit

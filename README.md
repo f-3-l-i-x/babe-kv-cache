@@ -20,8 +20,9 @@ through a stable C ABI v1.
 
 ## Status
 
-Milestone **M0** (repository scaffold, build, CI) is done. There is no library
-code yet, only a smoke test. The order of the remaining milestones (M1 to M11,
+Milestones **M0 to M4** are done: scaffold and CI, core types and numerics,
+batch allocator, the metadata side of the standard KV cache, and the testkit
+with the property tests. The order of the remaining milestones (M5 to M11,
 v0.1 scope) is described in [`docs/plan.md`](docs/plan.md), section 15.
 
 ## Build
@@ -49,6 +50,15 @@ Presets (build directory is always `build/<preset>`):
 With clang: `CC=clang CXX=clang++ cmake --preset dev-debug -B build/clang-dev-debug`.
 
 Offline: `-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=<path-to-googletest>`.
+
+Property tests (ctest label `property`) run `BABE_KV_PROP_ITERS` random cases
+per test (default 200) from the base seed `BABE_KV_SEED`; a failure prints the
+case seed and a minimised C++ reproducer:
+
+```sh
+ctest --preset dev-release -L property
+BABE_KV_PROP_ITERS=20000 ctest --preset dev-release -L property   # nightly
+```
 
 Important CMake options: `BABE_KV_BUILD_TESTS`, `BABE_KV_WERROR`,
 `BABE_KV_SANITIZE` (`address;undefined` or `thread`), `BABE_KV_COVERAGE`,

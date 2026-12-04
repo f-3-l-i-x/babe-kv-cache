@@ -1,0 +1,201 @@
+// shadow_kv: an obviously correct, slow reference model of the kv_cache
+// metadata (docs/plan.md 13.1 "shadow_model", 13.4 P-MB / P-RING / P-ATOM).
+//
+// The model keeps, per stream, a plain array of cells (position, sorted
+// sequence list, accumulated shift, payload id) plus the head of every
+// stream and the pending-shift flag. Every operation is written as a direct
+// loop over the cells, following the documented babe semantics
+// (docs/semantics.md S-18 .. S-29, plan 6.2), not the cache's data
+// structures:
+//
+//   - seq ids: only seq_rm accepts -1; ids outside [0, n_seq_max) are
+//     invalid_arg (S-22); a throwing op changes nothing (V2);
+//   - seq_rm: cells lose the sequence; the head jumps back to the lowest cell
+//     that became empty if that is below the head;
+//   - seq_cp in a stream: seq_rm(dst, range) first, then dst joins every cell
+//     of src in the range (S-19); across streams: whole sequences only
+//     (otherwise unsupported), dst stream := src cells with their shifts,
+//     head copied (S-20);
+//   - seq_keep: only the stream of the sequence (plan 6.2);
+//   - seq_add / seq_div: a shared cell in the range is unsupported (S-21),
+//     overflow beyond max_pos is invalid_arg (S-28), a negative position
+//     clears the cell; seq_add resets the head (first freed cell, else 0),
+//     seq_div leaves it (S-27); shifts accumulate new - old (S-08);
+//   - decode: batch validation (S-09, S-16), V5 (pending shift ->
+//     failed_prepare), split by batch_allocr (the split itself is tested in
+//     M2), then per ubatch a reference ring search (find_slot) and placement
+//     with SWA eviction and the I7 purge (plan 6.2, S-27). The search is the
+//     llama.cpp rule written as a scan: start at the head (or at 0 if
+//     head > used + 2 n), take the first n usable cells in ring order, or
+//     with require_contiguous the first block of n usable cells that does
+//     not wrap. A cell is usable if it is empty or SWA-masked for every
+//     owner's next position.
+//
+// The model predicts the outcome of every operation (error code or status)
+// and the exact cell placement, so the kv_runner can compare the cache with
+// it cell by cell after every step.
+#pragma once
+
+#include <babe_kv/batch.hpp>
+#include <babe_kv/error.hpp>
+#include <babe_kv/memory.hpp>
+#include <babe_kv/model_spec.hpp>
+#include <babe_kv/types.hpp>
+#include <babe_kv_testkit/op.hpp>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace babe::kv::testkit {
+
+/// Deliberate oracle bugs for mutation tests of the property harness: a
+/// property run with a fault must fail (otherwise the checks are vacuous).
+enum class shadow_fault : uint8_t {
+  none,
+  no_head_jump_back,  // seq_rm never moves the head back
+  keep_all_streams,   // seq_keep clears the other sequences in every stream
+  no_swa_purge,       // placement skips the I7 purge after SWA reuse
+  seq_cp_no_rm,       // seq_cp within a stream keeps dst's old cells (llama.cpp)
+};
+
+struct shadow_cell {
+  pos_t pos = -1;
+  std::vector<seq_id_t> seqs;  // ascending
+  pos_t shift = 0;
+  uint64_t payload = 0;  // id of the token whose K/V the cell holds (0 = none)
+
+  [[nodiscard]] bool empty() const noexcept { return pos < 0; }
+  [[nodiscard]] bool has(seq_id_t s) const noexcept;
+  friend bool operator==(const shadow_cell&, const shadow_cell&) = default;
+};
+
+/// Owned copy of a ubatch (positions and sequence ids per token).
+struct shadow_ubatch {
+  std::vector<pos_t> pos;
+  std::vector<std::vector<seq_id_t>> seqs;
+  uint32_t n_seqs_unq = 0;
+
+  [[nodiscard]] uint32_t n_tokens() const noexcept { return static_cast<uint32_t>(pos.size()); }
+  [[nodiscard]] static shadow_ubatch from(const ubatch& ub);
+  [[nodiscard]] std::string describe() const;
+  friend bool operator==(const shadow_ubatch&, const shadow_ubatch&) = default;
+};
+
+/// Placement of one ubatch (kv_cache::slot_info without s0/s1).
+struct shadow_slot {
+  std::vector<uint32_t> strm;
+  std::vector<std::vector<uint32_t>> idxs;
+
+  [[nodiscard]] bool empty() const noexcept { return idxs.empty(); }
+  [[nodiscard]] std::string describe() const;
+  friend bool operator==(const shadow_slot&, const shadow_slot&) = default;
+};
+
+/// Predicted outcome of a decode op.
+struct shadow_decode_plan {
+  errc error = errc::ok;  // invalid_batch (batch_allocr::init), invalid_arg (n_ubatch)
+  memory_status status = memory_status::failed_prepare;
+  std::vector<shadow_ubatch> ubatches;
+  std::vector<shadow_slot> slots;  // per ubatch, on success
+  std::vector<pos_t> positions;    // per token (resolved auto positions)
+  std::string note;                // why it fails (for messages)
+  bool split_disagrees = false;    // the batch_allocr rejected a batch the model accepted
+};
+
+class shadow_kv {
+ public:
+  explicit shadow_kv(const kv_case_config& cfg);
+
+  [[nodiscard]] const kv_case_config& config() const noexcept { return cfg_; }
+  [[nodiscard]] uint32_t n_stream() const noexcept { return static_cast<uint32_t>(cells_.size()); }
+  [[nodiscard]] uint32_t size() const noexcept { return cfg_.kv_size; }
+  [[nodiscard]] const shadow_cell& cell(uint32_t stream, uint32_t i) const;
+  [[nodiscard]] uint32_t head(uint32_t stream) const;
+  [[nodiscard]] uint32_t used(uint32_t stream) const;
+  [[nodiscard]] uint32_t used_max_p1(uint32_t stream) const;
+  [[nodiscard]] bool has_shift(uint32_t stream) const;
+  [[nodiscard]] bool pending_shift() const;
+  [[nodiscard]] bool valid_seq(seq_id_t s) const noexcept;
+  [[nodiscard]] uint32_t seq_to_stream(seq_id_t s) const;
+  /// -1 if the sequence holds no cell (also for invalid ids).
+  [[nodiscard]] pos_t seq_pos_min(seq_id_t s) const;
+  [[nodiscard]] pos_t seq_pos_max(seq_id_t s) const;
+  /// Sorted positions of s (a multiset if seq_add/seq_div merged positions).
+  [[nodiscard]] std::vector<pos_t> positions(seq_id_t s) const;
+  /// Number of cells that are not usable by a new token (occupied and not
+  /// SWA-masked for every owner).
+  [[nodiscard]] uint32_t unusable(uint32_t stream) const;
+
+  // --- sequence operations: predicted error code; the state changes only on ok
+  errc seq_rm(seq_id_t s, pos_t p0, pos_t p1);
+  [[nodiscard]] errc check_seq_op(const op& o) const;  // seq_cp / keep / add / div
+  errc seq_cp(seq_id_t src, seq_id_t dst, pos_t p0, pos_t p1);
+  errc seq_keep(seq_id_t s);
+  errc seq_add(seq_id_t s, pos_t p0, pos_t p1, pos_t shift);
+  errc seq_div(seq_id_t s, pos_t p0, pos_t p1, int32_t d);
+  void clear();
+
+  /// Status of init_update(fn or nullptr): no_update without pending shift,
+  /// failed_compute if the spec has RoPE but no fn is given, else success.
+  [[nodiscard]] memory_status init_update_status(bool with_fn) const;
+  /// The shift that apply() of an update context hands to fn for a cell
+  /// (0 for empty cells), and the reset afterwards.
+  [[nodiscard]] pos_t update_delta(uint32_t stream, uint32_t i) const;
+  void apply_update();
+
+  // --- decode
+  /// Predicts init_batch for the op (no change).
+  [[nodiscard]] shadow_decode_plan plan_decode(const op& o) const;
+  /// Places one ubatch (eviction, I7 purge, heads).
+  void apply_ubatch(const shadow_slot& slot, const shadow_ubatch& ub);
+  /// Reference ring search; empty slot if there is no room.
+  [[nodiscard]] shadow_slot find_slot(const shadow_ubatch& ub) const;
+  /// Expected get_n_kv for a slot: max over its streams of
+  /// min(size, max(pad, round_up(used_max_p1, pad))).
+  [[nodiscard]] uint32_t n_kv(const shadow_slot& slot) const;
+  /// Expected mask entry (true = visible) for a token of sequence `seq` at
+  /// position p_tok and cell i of stream `stream`.
+  [[nodiscard]] bool visible(uint32_t stream, uint32_t i, seq_id_t seq, pos_t p_tok,
+                             bool causal) const;
+  /// is_masked_swa written from the definition (plan 6.2 / S-27).
+  [[nodiscard]] static bool swa_masked(swa_type t, uint32_t n_swa, pos_t p_cell, pos_t p_tok);
+
+  void set_fault(shadow_fault f) noexcept { fault_ = f; }
+  [[nodiscard]] shadow_fault fault() const noexcept { return fault_; }
+  [[nodiscard]] std::string dump() const;
+
+ private:
+  void normalize(pos_t& p0, pos_t& p1) const noexcept;
+  void move_head_back(uint32_t stream, uint32_t freed) noexcept;
+  void clear_cell(shadow_cell& c) noexcept;
+  bool remove_seq(shadow_cell& c, seq_id_t s);  // true if the cell became empty
+  [[nodiscard]] bool usable(uint32_t stream, uint32_t i) const;
+  [[nodiscard]] bool batch_valid(const op& o, std::vector<pos_t>& positions,
+                                 std::string& why) const;
+
+  kv_case_config cfg_;
+  std::vector<std::vector<shadow_cell>> cells_;
+  std::vector<uint32_t> heads_;
+  std::vector<bool> has_shift_;
+  uint64_t next_payload_ = 1;
+  shadow_fault fault_ = shadow_fault::none;
+};
+
+/// Owns the arrays of a batch_view built from the tokens of a decode op.
+class batch_storage {
+ public:
+  explicit batch_storage(const op& o);
+  /// pos == nullptr if the op uses automatic positions.
+  [[nodiscard]] batch_view view() const;
+
+ private:
+  bool auto_pos_ = false;
+  std::vector<pos_t> pos_;
+  std::vector<int32_t> n_seq_id_;
+  std::vector<std::vector<seq_id_t>> seqs_;
+  std::vector<const seq_id_t*> seq_ptr_;
+  std::vector<int8_t> output_;
+};
+
+}  // namespace babe::kv::testkit

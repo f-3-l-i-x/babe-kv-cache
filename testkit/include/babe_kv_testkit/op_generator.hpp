@@ -1,0 +1,67 @@
+// op_generator: seeded random op sequences for the property tests
+// (docs/plan.md 13.1 "op_generator", 13.4).
+//
+// The generator keeps its own shadow_kv while it generates, so batches
+// continue the sequences at the right positions, coupled (shared) tokens are
+// only generated for sequences that are in sync, and ranges of seq_* ops lie
+// around the stored positions. A small share of ops is deliberately invalid
+// (wrong positions, bad ids, cross-stream partial copies, seq_add on shared
+// cells, n_ubatch too large) to exercise the error paths (V2, P-ATOM).
+// Configurations cover unified and multi-stream caches, with and without SWA
+// (standard / chunked / symmetric), with and without require_contiguous,
+// and small kv_size so that caches fill up and the ring wraps.
+#pragma once
+
+#include <babe_kv_testkit/op.hpp>
+#include <babe_kv_testkit/rng.hpp>
+#include <babe_kv_testkit/shadow_model.hpp>
+
+#include <cstdint>
+#include <vector>
+
+namespace babe::kv::testkit {
+
+/// Ranges from which random_config draws a configuration.
+struct config_space {
+  uint32_t kv_min = 4;
+  uint32_t kv_max = 40;
+  uint32_t seq_max = 4;      // n_seq_max in [1, seq_max]
+  uint32_t ubatch_max = 12;  // params.n_ubatch in [1, ubatch_max]
+  uint32_t pct_unified = 50;
+  uint32_t pct_swa = 35;         // standard / chunked / symmetric
+  uint32_t swa_max = 6;          // n_swa in [1, swa_max]
+  uint32_t pct_contiguous = 15;  // require_contiguous
+  uint32_t pct_rope = 70;
+  uint32_t pct_pad = 20;  // n_kv_pad in {4, 256} instead of 1
+};
+
+/// Mix of the generated ops.
+struct gen_options {
+  uint32_t n_ops = 80;
+  // weights, in op::kind order
+  uint32_t w_decode = 40;
+  uint32_t w_rm = 16;
+  uint32_t w_cp = 8;
+  uint32_t w_keep = 3;
+  uint32_t w_add = 8;
+  uint32_t w_div = 4;
+  uint32_t w_update = 9;
+  uint32_t w_clear = 1;
+  uint32_t pct_invalid = 4;  // share of deliberately invalid ops
+  uint32_t pct_shared = 30;  // unified: share of decodes with shared tokens
+  /// P-RING: short decodes, periodic removal of the oldest positions and
+  /// context shifts, long runs.
+  bool ring = false;
+};
+
+[[nodiscard]] kv_case_config random_config(rng& r, const config_space& space);
+
+/// Deterministic for (cfg, seed, opt).
+[[nodiscard]] std::vector<op> generate_ops(const kv_case_config& cfg, uint64_t seed,
+                                           const gen_options& opt);
+
+/// Applies an op to the model as the runner would (predicted outcome; the
+/// model only changes where the op succeeds).
+void apply_to_model(shadow_kv& m, const op& o);
+
+}  // namespace babe::kv::testkit

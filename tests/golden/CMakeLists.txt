@@ -6,7 +6,8 @@ babe_kv_add_test(babe_kv_golden
     g03_g04_batch_test.cpp
     g05_g13_kv_test.cpp
     g12_attention_test.cpp
-  LINK_LIBRARIES babe_kv babe_kv_policies babe_kv_ref)
+    g14_engine_sim_test.cpp
+  LINK_LIBRARIES babe_kv babe_kv_policies babe_kv_ref babe_kv_testkit)
 target_compile_definitions(babe_kv_golden PRIVATE
   BABE_KV_TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/tests/data")
 target_include_directories(babe_kv_golden PRIVATE "${PROJECT_SOURCE_DIR}/tests/support")

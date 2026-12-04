@@ -84,7 +84,7 @@ babe_kv_enable_coverage()
 # Library targets
 # --------------------------------------------------------------------------
 # Milestones add further targets (docs/plan.md section 15):
-#   babe_kv_testkit (M4), babe_kv::plugin_sdk and plugins (M6), tools (M6).
+#   babe_kv::plugin_sdk and plugins (M6), tools (M6).
 #   babe_kv_policies starts in M2 (sizing) and is completed in M7.
 include(GNUInstallDirs)
 add_subdirectory(src)
@@ -145,6 +145,7 @@ install(FILES
 # --------------------------------------------------------------------------
 if(BABE_KV_BUILD_TESTS)
   enable_testing()
+  add_subdirectory(testkit)
   add_subdirectory(tests)
 endif()
 
