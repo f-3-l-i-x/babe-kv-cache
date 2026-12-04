@@ -222,7 +222,7 @@ class cabi_mctx final : public memory_context_i {
     [[nodiscard]] std::span<const uint32_t> list(list_fn fn, uint32_t s) const noexcept {
       const uint32_t* idx = nullptr;
       uint32_t n = 0;
-      if (fn(c(), s, &idx, &n) != BABE_KV_OK || (idx == nullptr && n > 0)) {
+      if (plugin_call(fn, c(), s, &idx, &n) != BABE_KV_OK || (idx == nullptr && n > 0)) {
         return {};
       }
       return {idx, n};
@@ -626,14 +626,17 @@ std::shared_ptr<const plugin_binding> bind_descriptor(const babe_kv_plugin* desc
     throw error(errc::abi, "plugin descriptor struct_size " + std::to_string(desc->struct_size) +
                                " is too small");
   }
+  // Only the three leading uint32_t fields are common to every ABI major;
+  // another major has another layout, so nothing beyond them (not even the
+  // name) is read before the major is known to be ours.
+  if (desc->abi_major != BABE_KV_ABI_MAJOR) {
+    abi_fail("?", "ABI major mismatch: plugin has " + std::to_string(desc->abi_major) +
+                      ", host has " + std::to_string(BABE_KV_ABI_MAJOR));
+  }
   const std::string_view early_name =
       desc->struct_size >= BABE_KV_PLUGIN_V1_0_SIZE && desc->name != nullptr
           ? std::string_view(desc->name)
           : std::string_view("?");
-  if (desc->abi_major != BABE_KV_ABI_MAJOR) {
-    abi_fail(early_name, "ABI major mismatch: plugin has " + std::to_string(desc->abi_major) +
-                             ", host has " + std::to_string(BABE_KV_ABI_MAJOR));
-  }
   auto b = std::make_shared<plugin_binding>();
   b->desc = copy_struct(desc, BABE_KV_PLUGIN_V1_0_SIZE, early_name, "descriptor");
   const babe_kv_plugin& d = b->desc;

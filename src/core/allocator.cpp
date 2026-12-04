@@ -28,6 +28,10 @@ void check_align(size_t align) {
     throw error(errc::invalid_arg,
                 "allocator: alignment " + std::to_string(align) + " is not a power of two");
   }
+  if (align > max_alignment) {
+    throw error(errc::invalid_arg, "allocator: alignment " + std::to_string(align) +
+                                       " exceeds the maximum " + std::to_string(max_alignment));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -42,8 +46,10 @@ class heap_allocator final : public allocator_i {
   void* allocate(size_t bytes, size_t align) override {
     check_align(align);
     const size_t a = align < buffer_alignment ? buffer_alignment : align;
-    // No object may exceed PTRDIFF_MAX; reject before rounding can overflow.
-    if (bytes > static_cast<size_t>(PTRDIFF_MAX) - 2 * a) {
+    // No object may exceed PTRDIFF_MAX; reject before rounding can overflow
+    // (a <= max_alignment, so 2 * a cannot wrap).
+    if (a > static_cast<size_t>(PTRDIFF_MAX) / 4 ||
+        bytes > static_cast<size_t>(PTRDIFF_MAX) - 2 * a) {
       throw error(errc::oom,
                   "allocator: request of " + std::to_string(bytes) + " bytes is too large");
     }

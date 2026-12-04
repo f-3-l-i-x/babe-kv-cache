@@ -9,9 +9,12 @@
 // plugin_library::open:
 //   1. the path is made absolute (a relative path is resolved against the
 //      working directory once, explicitly) and canonicalised;
-//   2. the process-wide cache is keyed by (st_dev, st_ino): the same file,
-//      also through a symlink or from another registry, is opened once and
-//      its entry runs exactly once;
+//   2. the process-wide cache is keyed by the dlopen handle (the mapped
+//      object), with a (st_dev, st_ino) fast path: the same file, also
+//      through a symlink or from another registry, is opened once and its
+//      entry runs exactly once. A file replaced at a path that is already
+//      loaded is NOT loaded (dlopen returns the mapped object): the cached
+//      library is returned with a warning, and its entry does not run again;
 //   3. dlopen(RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE); a failure passes the
 //      dlerror() text on (error(io));
 //   4. dlsym("babe_kv_plugin_entry_v1"), missing -> error(abi) "not a v1

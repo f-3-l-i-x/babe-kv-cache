@@ -33,11 +33,19 @@ struct cache_entry {
   std::shared_ptr<plugin_library> lib;  // nullptr: the entry ran, but the check failed
   errc code = errc::ok;
   std::string failure;
+  file_key key{};  // the file the library was loaded from (as stat'ed)
 };
 
+// The cache is keyed by the dlopen handle, the identity of the mapped
+// object: glibc's dlopen deduplicates by path name (and by inode), so a file
+// replaced at a path that is already loaded yields the old handle, and the
+// old library is returned without running its entry again. The (st_dev,
+// st_ino) map is a fast path that avoids dlopen for a known file; it is only
+// filled when the file did not change while it was being loaded.
 struct lib_cache {
   std::mutex mu;
-  std::map<file_key, cache_entry> entries;
+  std::map<void*, cache_entry> by_handle;
+  std::map<file_key, void*> by_file;
 };
 
 lib_cache& cache() {
@@ -81,17 +89,21 @@ std::shared_ptr<plugin_library> plugin_library::open(const std::filesystem::path
   lib_cache& c = cache();
   const std::lock_guard<std::mutex> lock(c.mu);
 
+  const auto outcome = [](const cache_entry& e) -> std::shared_ptr<plugin_library> {
+    if (e.lib == nullptr) {
+      throw error(e.code, e.failure);
+    }
+    return e.lib;
+  };
+
   file_key key{};
   const bool have_key = !ec && key_of(canon, key);
   if (have_key) {
-    const auto it = c.entries.find(key);
-    if (it != c.entries.end()) {
+    const auto it = c.by_file.find(key);
+    if (it != c.by_file.end()) {
       log(log_level::debug, "plugin: '" + shown.string() + "' (requested as '" + path.string() +
                                 "') is already loaded");
-      if (it->second.lib == nullptr) {
-        throw error(it->second.code, it->second.failure);
-      }
-      return it->second.lib;
+      return outcome(c.by_handle.at(it->second));
     }
   }
 
@@ -105,25 +117,52 @@ std::shared_ptr<plugin_library> plugin_library::open(const std::filesystem::path
     log(log_level::warn, "plugin: " + msg);
     throw error(errc::io, msg);
   }
-  if (!have_key && !key_of(shown, key)) {
+  {
+    // the object is already mapped: the same file under another name (a
+    // concurrent rename), or a file replaced at a path loaded before, for
+    // which dlopen returns the old object; its entry never runs twice
+    const auto it = c.by_handle.find(handle);
+    if (it != c.by_handle.end()) {
+      if (!have_key || it->second.key != key) {
+        log(log_level::warn, "plugin: '" + shown.string() +
+                                 "' resolves to a library mapped by an earlier load; the file "
+                                 "on disk differs from it (replaced after that load) and is NOT "
+                                 "loaded; the process keeps using the mapped library until it "
+                                 "restarts");
+      } else {
+        log(log_level::debug, "plugin: '" + shown.string() + "' is already loaded");
+      }
+      return outcome(it->second);
+    }
+  }
+  // the file may have been swapped between stat() and dlopen(): then it is
+  // unknown which one is mapped, and the library is cached by handle only
+  file_key after{};
+  const bool have_after = key_of(shown, after);
+  if (!have_key && !have_after) {
     const std::string msg = "cannot identify plugin file '" + shown.string() + "'";
     log(log_level::warn, "plugin: " + msg);
     throw error(errc::io, msg);
   }
-  {
-    // a concurrent rename may have made the file known under another path
-    const auto it = c.entries.find(key);
-    if (it != c.entries.end()) {
-      if (it->second.lib == nullptr) {
-        throw error(it->second.code, it->second.failure);
-      }
-      return it->second.lib;
-    }
+  const bool file_known = have_key && have_after && after == key;
+  if (!have_key) {
+    key = after;
+  } else if (!file_known) {
+    log(log_level::warn, "plugin: '" + shown.string() +
+                             "' changed while it was being loaded; the library is not cached "
+                             "by file identity");
   }
+  const auto remember = [&](cache_entry e) {
+    e.key = key;
+    c.by_handle[handle] = std::move(e);
+    if (file_known || !have_key) {
+      c.by_file[key] = handle;
+    }
+  };
 
   const auto remember_failure = [&](errc code, const std::string& msg) {
     log(log_level::warn, "plugin: " + msg);
-    c.entries[key] = cache_entry{nullptr, code, msg};
+    remember(cache_entry{nullptr, code, msg, {}});
     throw error(code, msg);
   };
 
@@ -170,7 +209,7 @@ std::shared_ptr<plugin_library> plugin_library::open(const std::filesystem::path
   }
 
   std::shared_ptr<plugin_library> lib(new plugin_library(shown, handle, std::move(descs)));
-  c.entries[key] = cache_entry{lib, errc::ok, {}};
+  remember(cache_entry{lib, errc::ok, {}, {}});
   log(log_level::info, "plugin: loaded '" + shown.string() + "': " + std::to_string(n) +
                            " implementation(s): " + summary);
   return lib;

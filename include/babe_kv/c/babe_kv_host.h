@@ -154,8 +154,9 @@ BABE_KV_HOST_API babe_kv_status babe_kv_create(const babe_kv_registry* reg,
                                                babe_kv_handle** out, babe_kv_error* err);
 /* Convenience: loads the plugin library at `path` (explicit path, logged)
  * and creates the implementation `name` from it (NULL: the library must
- * contain exactly one implementation). Uses a private registry with the
- * built-ins; the instance keeps the library alive. */
+ * contain exactly one implementation). A name the library does not contain
+ * is E_INVALID, also if it names a built-in. Uses a private registry with
+ * the built-ins; the instance keeps the library alive. */
 BABE_KV_HOST_API babe_kv_status babe_kv_create_from_plugin(const char* path, const char* name,
                                                            const babe_kv_model_spec* spec,
                                                            const babe_kv_params* params,

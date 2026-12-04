@@ -2,6 +2,7 @@
 # The paths reach the tests via $<TARGET_FILE:...> (tests/plugin).
 #
 #   babe_kv_bad_abi_major_2        PL-03  descriptor with abi_major 2
+#   babe_kv_bad_abi_major_2_layout PL-03  abi_major 2 with a non-v1 layout
 #   babe_kv_bad_no_entry           PL-05  no babe_kv_plugin_entry_v1 (exports a v2 entry)
 #   babe_kv_bad_entry_null         PL-05  entry returns NULL
 #   babe_kv_bad_entry_zero         PL-05  entry returns 0 descriptors
@@ -33,6 +34,7 @@ function(_babe_kv_bad_c_plugin target source)
 endfunction()
 
 _babe_kv_bad_c_plugin(babe_kv_bad_abi_major_2 abi_major_2.c)
+_babe_kv_bad_c_plugin(babe_kv_bad_abi_major_2_layout abi_major_2_layout.c)
 _babe_kv_bad_c_plugin(babe_kv_bad_entry_null entry_error.c BAD_VARIANT=1)
 _babe_kv_bad_c_plugin(babe_kv_bad_entry_zero entry_error.c BAD_VARIANT=2)
 _babe_kv_bad_c_plugin(babe_kv_bad_entry_null_desc entry_error.c BAD_VARIANT=3)
@@ -80,7 +82,7 @@ target_compile_definitions(babe_kv_test_frozen_v1_0 PRIVATE
 _babe_kv_bad_c_plugin(babe_kv_test_future_v1_1 future_v1_1/future_v1_1.c)
 
 set(BABE_KV_BAD_PLUGINS
-  babe_kv_bad_abi_major_2 babe_kv_bad_no_entry babe_kv_bad_entry_null babe_kv_bad_entry_zero
+  babe_kv_bad_abi_major_2 babe_kv_bad_abi_major_2_layout babe_kv_bad_no_entry babe_kv_bad_entry_null babe_kv_bad_entry_zero
   babe_kv_bad_entry_null_desc babe_kv_bad_null_vtbl babe_kv_bad_cap_without_fn
   babe_kv_bad_fn_without_cap babe_kv_bad_undefined_sym babe_kv_bad_throws babe_kv_bad_raw_throw
   babe_kv_test_host_cb babe_kv_test_frozen_v1_0 babe_kv_test_future_v1_1

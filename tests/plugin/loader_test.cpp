@@ -203,6 +203,33 @@ TEST(PluginLoader, SameFileTwiceRunsTheEntryOnce) {  // PL-11
   std::filesystem::remove_all(dir);
 }
 
+TEST(PluginLoader, FileReplacedAtALoadedPathIsNotLoadedAndTheEntryRunsOnce) {  // PL-11
+  // dlopen deduplicates by path name: after an atomic replace of the file
+  // (rebuild, mv over it) dlopen returns the object mapped before. The
+  // loader must return that library (keyed by handle), not run its entry a
+  // second time, and say that the new file is not loaded.
+  const std::filesystem::path dir = temp_dir("replace");
+  const std::filesystem::path live = dir / "live.so";
+  std::filesystem::copy_file(counter_path, live);
+  const log_capture logs;
+  const auto reg1 = memory_registry::with_builtins();
+  EXPECT_EQ(reg1->load_plugin(live), std::vector<std::string>{"babe_test.counter.kv"});
+  const std::shared_ptr<plugin_library> first = plugin_library::open(live);
+  EXPECT_EQ(logs.count("babe_test.counter: entry called"), 1u);
+
+  const std::filesystem::path next = dir / "live.so.new";
+  std::filesystem::copy_file(loopback_path, next);
+  std::filesystem::rename(next, live);  // a new inode at the same path
+
+  const auto reg2 = memory_registry::with_builtins();
+  EXPECT_EQ(reg2->load_plugin(live), std::vector<std::string>{"babe_test.counter.kv"});
+  EXPECT_EQ(plugin_library::open(live), first);
+  EXPECT_EQ(reg2->find("babe.loopback.kv"), nullptr);
+  EXPECT_EQ(logs.count("babe_test.counter: entry called"), 1u);  // never twice
+  EXPECT_GE(logs.count("is NOT loaded"), 1u);
+  std::filesystem::remove_all(dir);
+}
+
 TEST(PluginLoader, EnvironmentVariableLoadsExplicitPaths) {
   const std::string value = ":" + std::filesystem::canonical(loopback_path).string() + ":";
   ::setenv("BABE_KV_TEST_PLUGINS", value.c_str(), 1);

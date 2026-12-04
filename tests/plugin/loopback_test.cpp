@@ -173,9 +173,16 @@ class tracer {
         }
         const uint32_t n_kv = a->get_n_kv(0);
         out_ << " n_kv=" << n_kv;
-        std::vector<float> mask(toks.size() * n_kv);
-        const bool m = a->set_input_kq_mask(0, s, mask.data(), n_kv, mask_flags{true, false});
-        out_ << " mask=" << m << ":" << hash_bytes(mask.data(), mask.size() * sizeof(float)) << "]";
+        // causal, non-causal (embedding models) and ALiBi: the flags must
+        // cross the C ABI unchanged in both directions
+        for (const mask_flags mf :
+             {mask_flags{true, false}, mask_flags{false, false}, mask_flags{true, true}}) {
+          std::vector<float> mask(toks.size() * n_kv);
+          const bool m = a->set_input_kq_mask(0, s, mask.data(), n_kv, mf);
+          out_ << " mask" << (mf.causal ? "c" : "n") << (mf.alibi ? "a" : "") << "=" << m << ":"
+               << hash_bytes(mask.data(), mask.size() * sizeof(float));
+        }
+        out_ << "]";
       }
       out_ << " kv=" << write_kv(*ctx, spec_);
     } while (ctx->next());

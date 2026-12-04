@@ -214,6 +214,16 @@ TEST(CabiDescriptor, AbiMajorMismatch) {  // PL-03
   const std::string msg = x.check();
   EXPECT_NE(msg.find("ABI major mismatch"), std::string::npos) << msg;
   EXPECT_EQ(code_of([&] { check_descriptor(&x.d); }), errc::abi);
+  // another major has another layout: no field beyond abi_minor is read
+  // (a v1 name pointer that is really an integer must not be dereferenced)
+  desc_copy y;
+  y.d.abi_major = 2;
+  // NOLINTNEXTLINE(performance-no-int-to-ptr): a deliberately invalid pointer
+  y.d.name = reinterpret_cast<const char*>(uintptr_t{0x1234});
+  // NOLINTNEXTLINE(performance-no-int-to-ptr): likewise
+  y.d.memory_vtbl = reinterpret_cast<const babe_kv_memory_vtbl*>(uintptr_t{0x1234});
+  const std::string msg2 = y.check();
+  EXPECT_NE(msg2.find("ABI major mismatch"), std::string::npos) << msg2;
 }
 
 TEST(CabiDescriptor, StructSizes) {  // PL-04 (v1.0 sizes are the minimum)
@@ -718,6 +728,19 @@ TEST(CabiContext, ViewsMasksAndDump) {
   ASSERT_TRUE(a1->set_input_kq_mask(0, 0, m1.data(), n_kv, mask_flags{true, true}));
   ASSERT_TRUE(a2->set_input_kq_mask(0, 0, m2.data(), n_kv, mask_flags{true, true}));
   EXPECT_EQ(std::memcmp(m1.data(), m2.data(), m1.size() * sizeof(float)), 0);
+  // non-causal (embedding models): the flag crosses the C ABI in both
+  // directions (host -> BABE_KV_MASK_CAUSAL -> SDK mask_flags); the mask of
+  // a 5-token ubatch differs from the causal one
+  for (const bool alibi : {false, true}) {
+    std::vector<float> n1(size_t{5} * n_kv);
+    std::vector<float> n2(size_t{5} * n_kv);
+    std::vector<float> causal(size_t{5} * n_kv);
+    ASSERT_TRUE(a1->set_input_kq_mask(0, 0, n1.data(), n_kv, mask_flags{false, alibi}));
+    ASSERT_TRUE(a2->set_input_kq_mask(0, 0, n2.data(), n_kv, mask_flags{false, alibi}));
+    ASSERT_TRUE(a2->set_input_kq_mask(0, 0, causal.data(), n_kv, mask_flags{true, alibi}));
+    EXPECT_EQ(std::memcmp(n1.data(), n2.data(), n1.size() * sizeof(float)), 0) << alibi;
+    EXPECT_NE(std::memcmp(n1.data(), causal.data(), n1.size() * sizeof(float)), 0) << alibi;
+  }
   EXPECT_FALSE(a1->set_input_kq_mask(0, 0, nullptr, n_kv, mask_flags{}));
   // a K row of the wrong width is refused, nothing is written
   std::vector<float> wrong(15);

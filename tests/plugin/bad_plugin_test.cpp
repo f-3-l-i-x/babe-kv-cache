@@ -151,6 +151,15 @@ TEST(BadPlugins, AbiMajor2IsRejected) {  // PL-03
   EXPECT_EQ(load_code(BABE_KV_PLUGIN_babe_kv_bad_abi_major_2), errc::abi);
 }
 
+TEST(BadPlugins, AbiMajor2WithAnotherLayoutIsRejectedWithoutReadingIt) {  // PL-03
+  // integer data where v1 has the name pointer: the host must check the
+  // major before it reads any field beyond abi_minor
+  const std::string msg = load_error(BABE_KV_PLUGIN_babe_kv_bad_abi_major_2_layout);
+  EXPECT_NE(msg.find("ABI major mismatch"), std::string::npos) << msg;
+  EXPECT_NE(msg.find("plugin has 2"), std::string::npos) << msg;
+  EXPECT_EQ(load_code(BABE_KV_PLUGIN_babe_kv_bad_abi_major_2_layout), errc::abi);
+}
+
 TEST(BadPlugins, MissingEntryIsNotAV1Plugin) {  // PL-05
   const std::string msg = load_error(BABE_KV_PLUGIN_babe_kv_bad_no_entry);
   EXPECT_NE(msg.find("is not a v1 plugin"), std::string::npos) << msg;
@@ -285,6 +294,24 @@ TEST_F(RawThrowDeathTest, ExceptionEscapingTheCAbiTerminatesTheProcess) {  // PL
   EXPECT_EQ(decode_run(*mem, small_spec(), balloc, 0, 0, 3, 2), memory_status::success);
 }
 
+TEST_F(RawThrowDeathTest, ExceptionEscapingAnAttentionListTerminatesWithTheLog) {  // PL-08
+  // stream_tokens/slot_indices go through plugin_call like every other call
+  // into a plugin: the violation is logged before the process terminates
+  EXPECT_DEATH(
+      {
+        const auto mem = make_from(BABE_KV_PLUGIN_babe_kv_bad_raw_throw, "babe_test.raw_throw");
+        batch_allocr balloc;
+        batch_builder b;
+        b.add_run(0, 0, 3, true);
+        balloc.init(b.view(), mem.get(), 2, false);
+        auto ctx = mem->init_batch(balloc, 8, false);
+        if (ctx->get_status() == memory_status::success && ctx->apply()) {
+          static_cast<void>(ctx->attn()->stream_tokens(0));
+        }
+      },
+      "escaped through the C ABI");
+}
+
 TEST_F(RawThrowDeathTest, AbortInsideAPluginEndsTheProcess) {  // PL-08
   EXPECT_DEATH(
       {
@@ -361,6 +388,13 @@ TEST(HostCallbacks, ThrowingOrFailingHostCallbacksBecomeStatuses) {  // PL-15
   // alloc: the host allocator returns NULL for 2^62 bytes -> E_OOM
   p.options["babe_test.alloc_huge"] = "1";
   EXPECT_EQ(code_of([&] { static_cast<void>(reg->create(small_spec(), p)); }), errc::oom);
+  // alloc: absurd alignments -> NULL from the host -> E_OOM (no abort, also
+  // under ASan)
+  p.options.erase("babe_test.alloc_huge");
+  for (const char* v : {"62", "63"}) {
+    p.options["babe_test.alloc_align_huge"] = v;
+    EXPECT_EQ(code_of([&] { static_cast<void>(reg->create(small_spec(), p)); }), errc::oom) << v;
+  }
   mem->check_invariants();
 }
 

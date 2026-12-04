@@ -97,6 +97,17 @@ TEST_P(AllocatorTest, BadAlignmentIsInvalidArg) {
     EXPECT_EQ(e.code(), bk::errc::invalid_arg);
   }
   EXPECT_THROW((void)alloc().allocate(64, 0), bk::error);
+  // absurd powers of two: rejected before the size arithmetic can wrap
+  // (2 * 2^63 == 0); this used to reach operator new / mmap with a wrapped
+  // size and abort under ASan
+  for (const size_t align : {bk::max_alignment * 2, size_t{1} << 62, size_t{1} << 63}) {
+    try {
+      (void)alloc().allocate(16, align);
+      FAIL() << "expected error for alignment " << align;
+    } catch (const bk::error& e) {
+      EXPECT_EQ(e.code(), bk::errc::invalid_arg) << align;
+    }
+  }
 }
 
 TEST_P(AllocatorTest, DiscardZeroesIncludingUnalignedEdges) {

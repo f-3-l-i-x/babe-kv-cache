@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -612,6 +613,10 @@ TEST(AbiHostApi, VersionLogAndAllocation) {
   // PL-15 (alloc): failures are NULL, never an exception
   EXPECT_EQ(h->alloc(h->alloc_user, uint64_t{1} << 62, 64), nullptr);
   EXPECT_EQ(h->alloc(h->alloc_user, 64, 3), nullptr);  // bad alignment
+  // absurd alignments from a plugin: NULL, not an abort or a wrapped size
+  EXPECT_EQ(h->alloc(h->alloc_user, 16, uint64_t{1} << 62), nullptr);
+  EXPECT_EQ(h->alloc(h->alloc_user, 16, uint64_t{1} << 63), nullptr);
+  EXPECT_EQ(h->alloc(h->alloc_user, 16, uint64_t{max_alignment} * 2), nullptr);
 }
 
 TEST(AbiHostApi, ThrowingLogSinkDoesNotEscape) {  // PL-15 (log)
@@ -620,6 +625,42 @@ TEST(AbiHostApi, ThrowingLogSinkDoesNotEscape) {  // PL-15 (log)
   log(log_level::error, "direct");
   set_log_callback({});
   SUCCEED();
+}
+
+// A struct of a hypothetical newer minor version: v1.0 ends after `a`.
+struct grown_struct {
+  uint32_t struct_size;
+  uint32_t a;
+  uint64_t appended;  // a 1.1 field
+};
+
+TEST(AbiStructSize, ReadPrefixReadsOnlyUpToTheSendersStructSize) {  // PL-16
+  // an older sender: exactly the v1.0 bytes in an allocation of that size
+  // (ASan reports any read past them), followed by garbage in a larger
+  // buffer for the non-sanitized builds
+  const auto old_sender = std::make_unique<uint32_t[]>(2);
+  old_sender[0] = 8;
+  old_sender[1] = 7;
+  grown_struct out{};
+  ASSERT_TRUE(read_prefix(reinterpret_cast<const grown_struct*>(old_sender.get()), 8, out));
+  EXPECT_EQ(out.struct_size, 8u);  // the sender's size is kept
+  EXPECT_EQ(out.a, 7u);
+  EXPECT_EQ(out.appended, 0u);
+  alignas(grown_struct) unsigned char buf[sizeof(grown_struct)];
+  std::memset(buf, 0xFF, sizeof(buf));
+  const uint32_t eight = 8;
+  std::memcpy(buf, &eight, sizeof(eight));
+  ASSERT_TRUE(read_prefix(reinterpret_cast<const grown_struct*>(buf), 8, out));
+  EXPECT_EQ(out.appended, 0u);  // garbage past the sender's struct is not read
+  // a newer sender: the known prefix only
+  grown_struct full{sizeof(grown_struct), 1, 2};
+  ASSERT_TRUE(read_prefix(&full, 8, out));
+  EXPECT_EQ(out.appended, 2u);
+  // too short or NULL: false, zeroed
+  full.struct_size = 4;
+  EXPECT_FALSE(read_prefix(&full, 8, out));
+  EXPECT_EQ(out.a, 0u);
+  EXPECT_FALSE(read_prefix(static_cast<const grown_struct*>(nullptr), 8, out));
 }
 
 TEST(AbiHostApi, HostAllocatorOfThePluginSide) {

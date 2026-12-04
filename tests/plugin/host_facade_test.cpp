@@ -431,6 +431,15 @@ TEST(HostFacade, CreateFromPluginAndLifetimes) {
   EXPECT_EQ(babe_kv_create_from_plugin(BABE_KV_C_MINIMAL_PLUGIN, "babe.other", &s.spec, &s.params,
                                        &h, &err),
             BABE_KV_E_INVALID);
+  // a built-in name is not an implementation of the library: no silent
+  // built-in instead of the plugin
+  h = nullptr;
+  EXPECT_EQ(
+      babe_kv_create_from_plugin(BABE_KV_C_MINIMAL_PLUGIN, "kv", &s.spec, &s.params, &h, &err),
+      BABE_KV_E_INVALID);
+  EXPECT_EQ(h, nullptr);
+  EXPECT_NE(std::string(err.message).find("no implementation 'kv'"), std::string::npos)
+      << err.message;
   // an unsupported configuration names the reason (f16)
   s.params.type_k = BABE_KV_DTYPE_F16;
   s.params.type_v = BABE_KV_DTYPE_F16;

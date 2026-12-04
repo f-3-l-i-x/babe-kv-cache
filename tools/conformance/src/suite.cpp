@@ -174,7 +174,7 @@ void for_each_layout(ctx& c, const target& t, uint32_t n_seq_max, uint32_t kv_si
   std::vector<std::string> why;
   int ran = 0;
   for (const bool unified : {true, false}) {
-    if (unified == (n_seq_max == 1)) {
+    if (unified && n_seq_max == 1) {
       continue;  // n_seq_max == 1: one non-unified stream; otherwise both layouts
     }
     const config cfg = make_config(n_seq_max, unified, kv_size);
@@ -877,6 +877,30 @@ void c09(ctx& c, const target& t) {
     c.expect(m.seq_pos_max(0) == 5, "seq_div(0, 0, -1, 2) of 0..11: " + pos_str(m, 0));
     c.expect(e.update(c) == memory_status::success, "init_update after seq_div");
     check_inv(c, m, "seq_div");
+
+    // bounded ranges and a divisor other than 2: p0, p1 and d of seq_add /
+    // seq_div must reach the implementation unchanged
+    m.clear(true);
+    e.must_decode(c, 0, 0, 8);
+    c.require(m.seq_rm(0, 2, 4), "seq_rm(0, 2, 4) of 0..7 refused");
+    m.seq_add(0, 4, 6, -2);  // 0 1 4 5 6 7 -> 0 1 2 3 6 7
+    c.expect(m.seq_pos_min(0) == 0 && m.seq_pos_max(0) == 7,
+             "seq_add(0, 4, 6, -2) of 0 1 4..7: " + pos_str(m, 0) + " (expected 0..7)");
+    c.expect(e.update(c) == memory_status::success, "init_update after the bounded seq_add");
+    c.expect(m.seq_rm(0, 4, 6), "seq_rm(0, 4, 6) refused");
+    c.expect(m.get_breakdown().cells_used == 6,
+             "after seq_add(0, 4, 6, -2) of 0 1 4..7 a cell was left at 4 or 5 (" +
+                 std::to_string(m.get_breakdown().cells_used) +
+                 " cells used after seq_rm(0, 4, 6), "
+                 "expected 6)");
+    m.clear(true);
+    e.must_decode(c, 0, 0, 12);
+    c.require(m.seq_rm(0, 0, 9), "seq_rm(0, 0, 9) of 0..11 refused");
+    m.seq_div(0, 9, 11, 3);  // 9 10 11 -> 3 3 11
+    c.expect(m.seq_pos_min(0) == 3 && m.seq_pos_max(0) == 11,
+             "seq_div(0, 9, 11, 3) of 9..11: " + pos_str(m, 0) + " (expected 3..11)");
+    c.expect(e.update(c) == memory_status::success, "init_update after the bounded seq_div");
+    check_inv(c, m, "bounded seq_add / seq_div");
   });
 }
 

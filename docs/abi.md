@@ -207,9 +207,16 @@ prefix `"<vendor>.<name>"`, unique) and binding conflicts (PL-09).
 - Every load attempt is logged (`babe::kv::log`, level info / warn) with the
   canonical path, the requested path and the outcome; a cache hit is logged at
   debug level.
-- The process-wide cache is keyed by `(st_dev, st_ino)`: the same file, also
-  through a symlink or from a second registry, is opened once. A library whose
-  entry ran but failed the descriptor check stays in the cache with its error.
+- The process-wide cache is keyed by the `dlopen` handle (the mapped object),
+  with a `(st_dev, st_ino)` fast path: the same file, also through a symlink
+  or from a second registry, is opened once and its entry runs once. A file
+  replaced at a path that is already loaded (rebuild, `mv` over it) is not
+  loaded: `dlopen` returns the mapped object, and the loader returns the
+  cached library with a warning instead of running the entry again (S-43). A
+  library whose entry ran but failed the descriptor check stays in the cache
+  with its error.
+- The descriptor check reads nothing beyond `abi_minor` before `abi_major` is
+  known to be 1: another major has another layout (S-43).
 - Errors: `dlopen` failure (missing file, not an ELF, unresolved symbol) →
   `error(io)` with the `dlerror()` text (PL-06/07); missing entry symbol →
   `error(abi)` "not a v1 plugin"; entry returning NULL or 0 descriptors and

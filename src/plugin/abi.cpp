@@ -422,7 +422,10 @@ void host_log(void* /*user*/, int32_t level, const char* msg) noexcept {
 
 void* host_alloc(void* /*user*/, uint64_t bytes, uint64_t align) noexcept {
   try {
-    if (!fits_size(bytes) || !fits_size(align)) {
+    // the alignment comes from a plugin: reject what the allocator cannot
+    // honour before any size arithmetic (a NULL, never an abort)
+    if (!fits_size(bytes) || !fits_size(align) || align > max_alignment ||
+        (align & (align - 1)) != 0) {
       return nullptr;
     }
     return default_allocator().allocate(static_cast<size_t>(bytes), static_cast<size_t>(align));
@@ -730,8 +733,9 @@ shift_fn make_shift_fn(const babe_kv_shift_cb* cb) {
 }
 
 host_allocator::host_allocator(const babe_kv_host_api* host) noexcept {
-  if (host != nullptr && host->struct_size >= BABE_KV_HOST_API_V1_0_SIZE) {
-    std::memcpy(&host_, host, sizeof(host_));
+  // only up to the host's struct_size: a plugin built against a newer minor
+  // version must not read past the struct of an older host (docs/abi.md)
+  if (read_prefix(host, BABE_KV_HOST_API_V1_0_SIZE, host_)) {
     has_alloc_ = host_.alloc != nullptr && host_.free != nullptr;
   }
 }

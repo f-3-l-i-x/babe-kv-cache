@@ -320,6 +320,11 @@ babe_kv_status babe_kv_create_from_plugin(const char* path, const char* name,
     const std::vector<std::string> names = reg->load_plugin(path);
     std::string impl;
     if (name != nullptr) {
+      // only an implementation of this library: the private registry also
+      // holds the built-ins, which must not be created by this function
+      if (std::find(names.begin(), names.end(), name) == names.end()) {
+        throw error(errc::invalid_arg, std::string(path) + " has no implementation '" + name + "'");
+      }
       impl = name;
     } else if (names.size() == 1) {
       impl = names.front();

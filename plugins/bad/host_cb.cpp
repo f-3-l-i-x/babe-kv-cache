@@ -3,6 +3,8 @@
 //   log    create() logs through babe_kv_host_api::log;
 //   alloc  with option babe_test.alloc_huge=1, create() asks the host
 //          allocator for 2^62 bytes (the host returns NULL -> E_OOM);
+//          with babe_test.alloc_align_huge=1, for 16 bytes aligned to 2^62
+//          and 2^63 (likewise NULL -> E_OOM, never an abort);
 //   io     state_write / state_read move 3 chunks of bytes through the host
 //          stream ("host-cb-" + 8 + 4 bytes);
 //   shift  init_update calls the host's shift_fn (kv_cache with RoPE);
@@ -50,6 +52,11 @@ std::unique_ptr<memory_i> create(const model_memory_spec& spec, const memory_par
   const auto it = params.options.find("babe_test.alloc_huge");
   if (it != params.options.end() && it->second == "1") {
     static_cast<void>(params.alloc->allocate(size_t{1} << 62, 64));
+  }
+  const auto ia = params.options.find("babe_test.alloc_align_huge");
+  if (ia != params.options.end()) {
+    const size_t align = ia->second == "63" ? size_t{1} << 63 : size_t{1} << 62;
+    static_cast<void>(params.alloc->allocate(16, align));
   }
   return std::make_unique<host_cb_memory>(spec, params);
 }

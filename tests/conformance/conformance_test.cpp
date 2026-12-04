@@ -91,16 +91,57 @@ INSTANTIATE_TEST_SUITE_P(Matrix, Conformance,
 
 // The expected skips are exactly the ones the capabilities explain: the
 // built-in kv on every path runs everything but C-10; c_minimal_kv (no
-// CAP_SEQ_ADD / CAP_SHIFT) additionally skips C-14.
+// CAP_SEQ_ADD / CAP_SHIFT) additionally skips C-14. Every check id is
+// covered (C-01..C-14), so a check that starts skipping is caught.
 TEST(ConformanceCoverage, SkipsAreExplainedByCapabilities) {
   for (const std::string& key : target_keys()) {
     const target& t = targets().at(key);
-    for (const check_result& r : conformance::run_all(t, "C-1")) {
+    for (const check_result& r : conformance::run_all(t)) {
       const bool expected_skip = r.id == "C-10" || (key == "c_minimal_kv" && r.id == "C-14");
       EXPECT_EQ(r.result == verdict::skip, expected_skip)
           << key << " " << r.id << ": " << r.skip_reason;
     }
   }
+}
+
+// Both stream layouts run where the check uses more than one sequence: one
+// unified stream and one stream per sequence (S-42 (1)). A wrapper of the
+// built-in kv records the layouts it was created with; c_minimal_kv (no
+// CAP_MULTI_STREAM) reports the multi-stream layout as skipped.
+TEST(ConformanceCoverage, MultiStreamLayoutRuns) {
+  struct seen_layouts {
+    bool unified = false;
+    bool multi_stream = false;
+    bool single_stream = false;
+  };
+  const auto seen = std::make_shared<seen_layouts>();
+  const target& builtin = targets().at("kv_builtin");
+  auto f = std::make_shared<memory_factory>(*builtin.factory);
+  f->create = [inner = builtin.factory, seen](const model_memory_spec& spec,
+                                              const memory_params& p) {
+    if (p.unified) {
+      seen->unified = true;
+    } else if (p.n_seq_max > 1) {
+      seen->multi_stream = true;
+    } else {
+      seen->single_stream = true;
+    }
+    return inner->create(spec, p);
+  };
+  const target recording{"kv (recording)", f};
+  for (const char* id : {"C-03", "C-07", "C-13"}) {
+    *seen = seen_layouts{};
+    const check_result r = conformance::run_check(id, recording);
+    EXPECT_EQ(r.result, verdict::pass) << id;
+    EXPECT_TRUE(seen->unified) << id;
+    EXPECT_TRUE(seen->multi_stream) << id;
+  }
+  const check_result c07 = conformance::run_check("C-07", targets().at("c_minimal_kv"));
+  bool noted = false;
+  for (const std::string& n : c07.notes) {
+    noted = noted || n.find("layout skipped: multi-stream") != std::string::npos;
+  }
+  EXPECT_TRUE(noted) << "c_minimal_kv C-07 has no 'layout skipped: multi-stream' note";
 }
 
 }  // namespace

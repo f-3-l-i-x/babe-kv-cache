@@ -361,9 +361,10 @@ Registry, C ABI v1, SDK, loader and the loopback plugin. Interface details:
   `has_layer`). The adapter keeps the plugin library alive, checks L2 against
   the host's `batch_allocr` and maps statuses (abi.md).
 - **Loader** (`src/plugin/plugin_loader.cpp`, `dyn_lib_posix.cpp`): explicit
-  paths, process cache by `(st_dev, st_ino)`, `RTLD_NOW | RTLD_LOCAL |
-  RTLD_NODELETE`, every load logged (`include/babe_kv/log.hpp`, a process-wide
-  log sink with a default stderr sink for info and above).
+  paths, process cache by `dlopen` handle with a `(st_dev, st_ino)` fast path
+  (S-43), `RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE`, every load logged
+  (`include/babe_kv/log.hpp`, a process-wide log sink with a default stderr
+  sink for info and above).
 - **SDK** (`include/babe_kv/plugin_sdk.hpp`, target `babe_kv::plugin_sdk`):
   `plugin_def`, `sdk::descriptor<Def>()`, `BABE_KV_DEFINE_PLUGINS`; instances
   allocate through the host's allocator.

@@ -19,8 +19,9 @@ class BABE_KV_EXPORT allocator_i {
   allocator_i& operator=(const allocator_i&) = delete;
   virtual ~allocator_i();
 
-  /// Allocate `bytes` bytes aligned to `align` (a power of two). Never returns
-  /// nullptr: failure throws error(oom), a bad alignment error(invalid_arg).
+  /// Allocate `bytes` bytes aligned to `align` (a power of two, at most
+  /// max_alignment). Never returns nullptr: failure throws error(oom), a bad
+  /// alignment error(invalid_arg).
   /// A zero-byte request returns a valid, unique pointer.
   virtual void* allocate(size_t bytes, size_t align) = 0;
   /// Release memory from allocate(); `bytes` must be the requested size.
@@ -44,5 +45,10 @@ BABE_KV_EXPORT allocator_i& lazy_mmap_allocator() noexcept;
 
 /// Minimum alignment of every babe_kv buffer.
 inline constexpr size_t buffer_alignment = 64;
+
+/// Largest alignment allocate() accepts (1 GiB). Larger powers of two are
+/// rejected with error(invalid_arg) before any size arithmetic, which keeps
+/// the over-allocation of the aligned allocators free of wrap-around.
+inline constexpr size_t max_alignment = size_t{1} << 30;
 
 }  // namespace babe::kv

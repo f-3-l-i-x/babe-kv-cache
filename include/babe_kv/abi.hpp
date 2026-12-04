@@ -77,6 +77,23 @@ babe_kv_status guarded(babe_kv_error* err, F&& f) noexcept(false);
 // ---------------------------------------------------------------------------
 // struct_size handling
 
+/// Non-throwing variant for structs read once at setup (the host API on the
+/// plugin side): copies min(p->struct_size, sizeof(T)) bytes of *p into a
+/// zero-initialised out, so fields the sender does not have read as zero and
+/// nothing beyond the sender's struct_size is read. out.struct_size keeps the
+/// sender's value (for later field-presence checks). Returns false, with out
+/// zeroed, if p == nullptr or p->struct_size < min_size.
+template <class T>
+[[nodiscard]] bool read_prefix(const T* p, uint32_t min_size, T& out) noexcept {
+  static_assert(std::is_trivially_copyable_v<T> && std::is_standard_layout_v<T>);
+  out = T{};
+  if (p == nullptr || p->struct_size < min_size) {
+    return false;
+  }
+  std::memcpy(&out, p, std::min<size_t>(p->struct_size, sizeof(T)));
+  return true;
+}
+
 /// Copy of *p: reads only min(p->struct_size, sizeof(T)) bytes, the rest of
 /// the result is zero (fields of a newer minor version that the sender does
 /// not know). Throws error(abi) if p == nullptr or p->struct_size <
