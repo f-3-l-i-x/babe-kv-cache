@@ -284,4 +284,37 @@ INSTANTIATE_TEST_SUITE_P(AllTypes, CopyStreamTest,
                          ::testing::Values(bk::dtype::f32, bk::dtype::f16, bk::dtype::q8_0),
                          [](const auto& pinfo) { return type_name(pinfo.param); });
 
+// Review M1: hand-built views whose row/cell counts overflow int64 are
+// rejected instead of evaluating nrows()/nelements() (signed overflow).
+TEST(Ops, ViewsWithOverflowingCountsAreRejected) {
+  constexpr int64_t p40 = int64_t{1} << 40;
+  std::vector<float> storage(64, 1.0f);
+  bk::tensor_view huge;
+  huge.data = storage.data();
+  huge.type = bk::dtype::f32;
+  huge.ne = {1, p40, p40, 1};  // nrows() = 2^80
+  huge.nb = {4, 4, 4, 4};
+  const std::vector<uint32_t> rows{0};
+  std::vector<float> out(4, 0.0f);
+  EXPECT_FALSE(bk::ops::get_rows_f32(huge, rows, out.data()));
+  const src_tensor src(bk::dtype::f32, 1, 1);
+  EXPECT_FALSE(bk::ops::set_rows(huge, src.view, rows));
+  EXPECT_FALSE(bk::ops::copy_stream(huge, huge));
+
+  // set_cols: ne[1] == 0 hides kv_size * ne[2] * ne[3] = 2^80 from the
+  // element count; the cell count is checked separately.
+  bk::tensor_view vt;
+  vt.data = storage.data();
+  vt.type = bk::dtype::f32;
+  vt.ne = {p40, 0, p40, 1};
+  vt.nb = {4, 4, 4, 4};
+  bk::tensor_view empty_rows;
+  empty_rows.data = storage.data();
+  empty_rows.type = bk::dtype::f32;
+  empty_rows.ne = {0, 1, 1, 1};
+  empty_rows.nb = {4, 0, 0, 0};
+  EXPECT_FALSE(bk::ops::set_cols(vt, empty_rows, rows));
+  EXPECT_EQ(storage[0], 1.0f);
+}
+
 }  // namespace

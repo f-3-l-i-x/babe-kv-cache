@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstring>
+#include <limits>
 
 namespace babe::kv::ops {
 
@@ -14,8 +15,10 @@ namespace {
 
 bool valid_shape(const tensor_view& v) noexcept {
   const dtype_traits* tr = find_traits(v.type);
-  return tr != nullptr && v.data != nullptr && v.ne[0] >= 0 && v.ne[1] >= 0 && v.ne[2] >= 0 &&
-         v.ne[3] >= 0 && v.ne[0] % tr->block_elems == 0;
+  // element_counts_fit also rejects negative dimensions and makes nrows()
+  // and nelements() well defined.
+  return tr != nullptr && v.data != nullptr && detail::element_counts_fit(v.ne) &&
+         v.ne[0] % tr->block_elems == 0;
 }
 
 bool is_float_type(dtype t) noexcept {
@@ -122,7 +125,15 @@ bool set_cols(tensor_view dst_vtrans, const tensor_view& src,
     return false;
   }
   const int64_t kv_size = d.ne[0];
-  const int64_t n_cells = kv_size * d.ne[2] * d.ne[3];
+  // kv_size * ne2 * ne3 need not be covered by element_counts_fit if ne[1] == 0.
+  constexpr auto lim = static_cast<size_t>(std::numeric_limits<int64_t>::max());
+  size_t n_cells_u = 0;
+  if (!detail::checked_mul(static_cast<size_t>(kv_size), static_cast<size_t>(d.ne[2]), n_cells_u,
+                           lim) ||
+      !detail::checked_mul(n_cells_u, static_cast<size_t>(d.ne[3]), n_cells_u, lim)) {
+    return false;
+  }
+  const auto n_cells = static_cast<int64_t>(n_cells_u);
   for (const uint32_t c : dst_cells) {
     if (static_cast<int64_t>(c) >= n_cells) {
       return false;

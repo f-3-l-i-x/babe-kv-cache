@@ -6,35 +6,56 @@
 
 namespace babe::kv {
 
+namespace {
+
+// ggml's contiguous strides of ne (ne[0] a multiple of the block length,
+// all ne >= 0) and the total size nb[3]*ne[3]. Returns false if a stride or
+// the total exceeds PTRDIFF_MAX.
+bool contiguous_layout(const dtype_traits& tr, const std::array<int64_t, 4>& ne,
+                       std::array<size_t, 4>& nb, size_t& total) noexcept {
+  nb[0] = tr.block_bytes;
+  return detail::checked_mul(nb[0], static_cast<size_t>(ne[0] / tr.block_elems), nb[1]) &&
+         detail::checked_mul(nb[1], static_cast<size_t>(ne[1]), nb[2]) &&
+         detail::checked_mul(nb[2], static_cast<size_t>(ne[2]), nb[3]) &&
+         detail::checked_mul(nb[3], static_cast<size_t>(ne[3]), total);
+}
+
+}  // namespace
+
 tensor_view tensor_view::contiguous(void* data, dtype type, std::array<int64_t, 4> ne) noexcept {
   tensor_view v;
   v.type = type;
   v.ne = ne;
   const dtype_traits* tr = find_traits(type);
-  if (tr == nullptr || ne[0] < 0 || ne[1] < 0 || ne[2] < 0 || ne[3] < 0 ||
-      ne[0] % tr->block_elems != 0) {
+  if (tr == nullptr || !detail::element_counts_fit(ne) || ne[0] % tr->block_elems != 0) {
     return v;  // data == nullptr
   }
+  std::array<size_t, 4> nb{};
+  size_t total = 0;
+  if (!contiguous_layout(*tr, ne, nb, total)) {
+    return v;  // data == nullptr, nb all zero
+  }
   v.data = data;
-  v.nb[0] = tr->block_bytes;
-  v.nb[1] = v.nb[0] * static_cast<size_t>(ne[0] / tr->block_elems);
-  v.nb[2] = v.nb[1] * static_cast<size_t>(ne[1]);
-  v.nb[3] = v.nb[2] * static_cast<size_t>(ne[2]);
+  v.nb = nb;
   return v;
 }
 
 bool tensor_view::is_contiguous() const noexcept {
   const dtype_traits* tr = find_traits(type);
-  if (tr == nullptr || ne[0] % tr->block_elems != 0) {
+  if (tr == nullptr || !detail::element_counts_fit(ne) || ne[0] % tr->block_elems != 0) {
     return false;
   }
-  const size_t n0 = tr->block_bytes;
-  const size_t n1 = n0 * static_cast<size_t>(ne[0] / tr->block_elems);
-  const size_t n2 = n1 * static_cast<size_t>(ne[1]);
-  const size_t n3 = n2 * static_cast<size_t>(ne[2]);
-  // Like ggml_is_contiguous: strides of dimensions of size 1 do not matter.
-  return nb[0] == n0 && (ne[1] == 1 || nb[1] == n1) && (ne[2] == 1 || nb[2] == n2) &&
-         (ne[3] == 1 || nb[3] == n3);
+  std::array<size_t, 4> n{};
+  size_t total = 0;
+  if (!contiguous_layout(*tr, ne, n, total)) {
+    return false;
+  }
+  // Like ggml_is_contiguous_m_n(t, 0, 4) (ggml/src/ggml.c:1506-1524): nb[0]
+  // is irrelevant for a row of exactly one block, and strides of dimensions
+  // of size 1 do not matter.
+  return (ne[0] == static_cast<int64_t>(tr->block_elems) || nb[0] == n[0]) &&
+         (ne[1] == 1 || nb[1] == n[1]) && (ne[2] == 1 || nb[2] == n[2]) &&
+         (ne[3] == 1 || nb[3] == n[3]);
 }
 
 bool tensor_view::has_dense_rows() const noexcept {
@@ -66,8 +87,15 @@ tensor::tensor(std::string name, dtype type, std::array<int64_t, 4> ne, buffer& 
                                        " is not a multiple of the " + tr.name + " block size " +
                                        std::to_string(tr.block_elems));
   }
-  view_ = tensor_view::contiguous(nullptr, type, ne);
-  bytes_ = view_.nb[3] * static_cast<size_t>(ne[3]);
+  if (!detail::element_counts_fit(ne)) {
+    throw error(errc::invalid_arg, "tensor '" + name_ + "': element count overflows int64");
+  }
+  view_.type = type;
+  view_.ne = ne;
+  if (!contiguous_layout(tr, ne, view_.nb, bytes_)) {
+    throw error(errc::invalid_arg,
+                "tensor '" + name_ + "': size exceeds the maximum object size (PTRDIFF_MAX)");
+  }
   if (offset > buf.size() || bytes_ > buf.size() - offset) {
     throw error(errc::invalid_arg, "tensor '" + name_ + "' (" + std::to_string(bytes_) +
                                        " bytes at offset " + std::to_string(offset) +

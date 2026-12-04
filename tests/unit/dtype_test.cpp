@@ -78,6 +78,44 @@ TEST(Dtype, RowBytesRejectsPartialBlocksAndNegative) {
   static_assert(*bk::try_row_bytes(bk::dtype::q8_0, 64) == 68);
 }
 
+// Review M1: sizes used to wrap around in size_t (row_bytes(f32, 2^62) == 0).
+TEST(Dtype, RowBytesRejectsSizesAbovePtrdiffMax) {
+  constexpr int64_t big = int64_t{1} << 62;
+  try {
+    (void)bk::row_bytes(bk::dtype::f32, big);
+    FAIL() << "expected error";
+  } catch (const bk::error& e) {
+    EXPECT_EQ(e.code(), bk::errc::invalid_arg);
+  }
+  EXPECT_FALSE(bk::try_row_bytes(bk::dtype::f32, big).has_value());
+  EXPECT_FALSE(bk::try_row_bytes(bk::dtype::f16, INT64_MAX).has_value());
+  EXPECT_FALSE(bk::try_row_bytes(bk::dtype::q8_0, INT64_MAX / 32 * 32).has_value());
+  static_assert(!bk::try_row_bytes(bk::dtype::f32, big).has_value());
+  // the largest representable f32 row: (PTRDIFF_MAX / 4) elements
+  constexpr int64_t max_f32 = PTRDIFF_MAX / 4;
+  EXPECT_EQ(bk::row_bytes(bk::dtype::f32, max_f32), static_cast<size_t>(max_f32) * 4);
+  EXPECT_FALSE(bk::try_row_bytes(bk::dtype::f32, max_f32 + 1).has_value());
+  // f16: every int64 count up to 2^62 - 1 fits
+  EXPECT_EQ(bk::row_bytes(bk::dtype::f16, big - 1), static_cast<size_t>(big - 1) * 2);
+  EXPECT_FALSE(bk::try_row_bytes(bk::dtype::f16, big).has_value());
+}
+
+TEST(Dtype, CheckedMul) {
+  size_t out = 7;
+  EXPECT_TRUE(bk::detail::checked_mul(0, SIZE_MAX, out));
+  EXPECT_EQ(out, 0u);
+  EXPECT_TRUE(bk::detail::checked_mul(3, 5, out));
+  EXPECT_EQ(out, 15u);
+  out = 7;
+  EXPECT_FALSE(bk::detail::checked_mul(size_t{1} << 32, size_t{1} << 32, out));
+  EXPECT_EQ(out, 7u);  // untouched on overflow
+  EXPECT_FALSE(bk::detail::checked_mul(2, bk::detail::max_object_bytes / 2 + 1, out));
+  EXPECT_TRUE(bk::detail::checked_mul(1, bk::detail::max_object_bytes, out));
+  EXPECT_FALSE(bk::detail::checked_mul(size_t{1} << 32, size_t{1} << 32, out, SIZE_MAX));
+  EXPECT_TRUE(bk::detail::checked_mul(size_t{1} << 31, size_t{1} << 32, out, SIZE_MAX));
+  EXPECT_EQ(out, size_t{1} << 63);
+}
+
 TEST(Dtype, FromToF32) {
   std::vector<float> x(64);
   for (size_t i = 0; i < x.size(); ++i) {

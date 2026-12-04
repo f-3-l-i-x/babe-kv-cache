@@ -7,7 +7,8 @@
 #   - is compiled with hidden visibility (-fvisibility=hidden,
 #     -fvisibility-inlines-hidden),
 #   - exports only babe_kv_plugin_entry_v1 (version script plugin.version.map),
-#   - is linked with -Wl,--no-undefined and -Wl,--exclude-libs,ALL,
+#   - is linked with -Wl,--exclude-libs,ALL and, unless disabled (see below),
+#     -Wl,--no-undefined,
 #   - links babe_kv::plugin_sdk if that target exists. The SDK target (M6)
 #     carries babe_kv_static_pic and BABE_KV_STATIC_DEFINE.
 #
@@ -18,6 +19,36 @@
 # flags; the SDK target it links against is added in milestone M6.
 
 include_guard(GLOBAL)
+
+# -Wl,--no-undefined (plan 11.4) is skipped automatically when Clang builds
+# with sanitizers: Clang does not link the sanitizer runtimes into shared
+# objects (the __asan_*/__tsan_*/__ubsan_* symbols come from the executable),
+# so every plugin would fail to link. GCC links libasan.so/libtsan.so/
+# libubsan.so into shared objects and keeps the check. The option is an
+# escape hatch for other toolchains (docs/semantics.md S-05).
+option(BABE_KV_PLUGIN_NO_UNDEFINED
+  "Link babe_kv plugins with -Wl,--no-undefined (skipped for Clang with sanitizers)" ON)
+
+# _babe_kv_plugin_use_no_undefined(<out-var>): TRUE if --no-undefined applies
+# in the current directory.
+function(_babe_kv_plugin_use_no_undefined out)
+  set(result ${BABE_KV_PLUGIN_NO_UNDEFINED})
+  if(result AND (CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR CMAKE_C_COMPILER_ID MATCHES "Clang"))
+    set(flags "${CMAKE_C_FLAGS} ${CMAKE_CXX_FLAGS} ${CMAKE_MODULE_LINKER_FLAGS}")
+    if(CMAKE_BUILD_TYPE)
+      string(TOUPPER "${CMAKE_BUILD_TYPE}" bt)
+      string(APPEND flags " ${CMAKE_C_FLAGS_${bt}} ${CMAKE_CXX_FLAGS_${bt}}"
+                          " ${CMAKE_MODULE_LINKER_FLAGS_${bt}}")
+    endif()
+    get_directory_property(dir_compile COMPILE_OPTIONS)
+    get_directory_property(dir_link LINK_OPTIONS)
+    string(APPEND flags " ${dir_compile} ${dir_link}")
+    if(BABE_KV_SANITIZE OR flags MATCHES "-fsanitize=")
+      set(result OFF)
+    endif()
+  endif()
+  set(${out} ${result} PARENT_SCOPE)
+endfunction()
 
 set(BABE_KV_PLUGIN_VERSION_MAP "${CMAKE_CURRENT_LIST_DIR}/plugin.version.map"
   CACHE INTERNAL "Version script for babe_kv plugins")
@@ -45,8 +76,11 @@ function(babe_kv_add_plugin target)
   target_compile_features(${target} PRIVATE cxx_std_20 c_std_11)
   target_link_options(${target} PRIVATE
     "LINKER:--version-script=${BABE_KV_PLUGIN_VERSION_MAP}"
-    "LINKER:--no-undefined"
     "LINKER:--exclude-libs,ALL")
+  _babe_kv_plugin_use_no_undefined(no_undefined)
+  if(no_undefined)
+    target_link_options(${target} PRIVATE "LINKER:--no-undefined")
+  endif()
 
   if(TARGET babe_kv::plugin_sdk)
     target_link_libraries(${target} PRIVATE babe_kv::plugin_sdk)

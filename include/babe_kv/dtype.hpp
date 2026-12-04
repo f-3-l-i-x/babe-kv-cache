@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 namespace babe::kv {
@@ -44,6 +45,22 @@ constexpr std::optional<dtype_traits> traits_value(dtype t) noexcept {
   }
   return std::nullopt;
 }
+
+/// Largest object size in bytes: no object (and thus no tensor or row) can be
+/// larger than PTRDIFF_MAX, so every size computation is bounded by it.
+inline constexpr size_t max_object_bytes =
+    static_cast<size_t>(std::numeric_limits<std::ptrdiff_t>::max());
+
+/// out = a * b if the product is <= limit; returns false (out untouched) on
+/// overflow. Divide-before-multiply, so it is constexpr and portable.
+constexpr bool checked_mul(size_t a, size_t b, size_t& out,
+                           size_t limit = max_object_bytes) noexcept {
+  if (a != 0 && b > limit / a) {
+    return false;
+  }
+  out = a * b;
+  return true;
+}
 }  // namespace detail
 
 /// Traits of a dtype, or nullptr for a value outside the enumeration.
@@ -67,17 +84,23 @@ constexpr bool is_valid(dtype t) noexcept {
 BABE_KV_EXPORT const dtype_traits& traits(dtype t);
 
 /// Bytes of one row of n_elems elements, or nullopt if the dtype is unknown,
-/// n_elems is negative or not a multiple of the block size.
+/// n_elems is negative or not a multiple of the block size, or the size
+/// exceeds PTRDIFF_MAX (detail::max_object_bytes).
 constexpr std::optional<size_t> try_row_bytes(dtype t, int64_t n_elems) noexcept {
   const std::optional<dtype_traits> tr = detail::traits_value(t);
   if (!tr || n_elems < 0 || n_elems % tr->block_elems != 0) {
     return std::nullopt;
   }
-  return static_cast<size_t>(n_elems / tr->block_elems) * tr->block_bytes;
+  size_t bytes = 0;
+  if (!detail::checked_mul(static_cast<size_t>(n_elems / tr->block_elems), tr->block_bytes,
+                           bytes)) {
+    return std::nullopt;
+  }
+  return bytes;
 }
 
 /// Bytes of one row (ggml_row_size). q8_0 requires n_elems % 32 == 0;
-/// violations throw error(invalid_arg).
+/// violations and sizes above PTRDIFF_MAX throw error(invalid_arg).
 BABE_KV_EXPORT size_t row_bytes(dtype t, int64_t n_elems);
 
 /// Convert n f32 values into the representation of dtype t (f32 copy, f16 RNE,

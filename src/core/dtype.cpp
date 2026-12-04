@@ -34,7 +34,12 @@ size_t row_bytes(dtype t, int64_t n_elems) {
                                        std::to_string(tr.block_elems) + " elements, got " +
                                        std::to_string(n_elems));
   }
-  return static_cast<size_t>(n_elems / tr.block_elems) * tr.block_bytes;
+  size_t bytes = 0;
+  if (!detail::checked_mul(static_cast<size_t>(n_elems / tr.block_elems), tr.block_bytes, bytes)) {
+    throw error(errc::invalid_arg, std::string("row_bytes: ") + std::to_string(n_elems) + " " +
+                                       tr.name + " elements exceed the maximum object size");
+  }
+  return bytes;
 }
 
 void from_f32(dtype t, const float* src, void* dst, int64_t n) {
