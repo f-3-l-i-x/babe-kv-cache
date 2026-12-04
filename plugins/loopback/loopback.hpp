@@ -41,8 +41,9 @@ inline std::unique_ptr<memory_i> kv_create(const model_memory_spec& spec,
 /// Same capabilities as the built-in "kv" factory (register_builtins).
 inline constexpr uint64_t kv_caps =
     BABE_KV_CAP_ATTN_FULL | BABE_KV_CAP_ATTN_SWA | BABE_KV_CAP_SEQ_CP | BABE_KV_CAP_SHIFT |
-    BABE_KV_CAP_PARTIAL_SEQ_RM | BABE_KV_CAP_UNIFIED | BABE_KV_CAP_MULTI_STREAM | BABE_KV_CAP_F16 |
-    BABE_KV_CAP_Q8_0 | BABE_KV_CAP_SEQ_ADD | BABE_KV_CAP_COMPOSABLE;
+    BABE_KV_CAP_PARTIAL_SEQ_RM | BABE_KV_CAP_STATE_IO | BABE_KV_CAP_UNIFIED |
+    BABE_KV_CAP_MULTI_STREAM | BABE_KV_CAP_F16 | BABE_KV_CAP_Q8_0 | BABE_KV_CAP_SEQ_ADD |
+    BABE_KV_CAP_COMPOSABLE;
 
 inline constexpr sdk::plugin_def kv_def{
     .name = "babe.loopback.kv",

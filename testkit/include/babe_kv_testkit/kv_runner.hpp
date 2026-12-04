@@ -18,6 +18,12 @@
 //   can_seq_rm       can_seq_rm != seq_rm (V3)
 //   check_seq_op     the composite dry run disagrees with the operation
 //   pending_shift    V5: state_write / init_batch with a pending shift
+//   state            state I/O (state_rt / checkpoint ops through the host
+//                    envelope): outcome differs from the model, a refused
+//                    save wrote bytes, saved_state_size or state_size is
+//                    not exact, a refused load changed state_digest (S-44),
+//                    or state_write is not byte-identical after a
+//                    failed_prepare (V1)
 //   shift_fn         the K-shift callback got wrong layers, streams or deltas
 //   mask             KQ mask / n_kv / stream maps differ from the model
 //   capacity         P-RING: failed_prepare <=> not enough free cells
@@ -80,6 +86,9 @@ struct run_stats {
   uint64_t stream_copies = 0;     // successful seq_cp across streams
   uint64_t data_checks = 0;       // full data comparisons
   uint64_t isolation_checks = 0;  // P-ISO comparisons with at least one other sequence
+  uint64_t state_saves = 0;        // successful save_state (state_rt, checkpoint)
+  uint64_t state_loads = 0;        // successful load_state
+  uint64_t state_load_errors = 0;  // refused load_state (mismatch, no_slot, corrupt, bad id)
 
   void add(const run_stats& o);
   [[nodiscard]] std::string describe() const;

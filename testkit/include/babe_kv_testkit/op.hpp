@@ -66,6 +66,13 @@ struct op {
     seq_div,   // seq, p0, p1, arg = divisor
     update,    // init_update(with_fn ? fn : nullptr) + apply (if apply)
     clear,     // clear(data)
+    // state I/O through the host envelope (save_state / load_state, M7);
+    // flags = partial ? state_partial_only : state_all
+    state_rt,    // save seq (-1 = whole), load it into dst (-1 for a whole
+                 // state); arg = corruption of the saved blob before loading:
+                 // 0 none, 1 truncated (last byte missing), 2 damaged CRC
+    checkpoint,  // !restore: save seq into slot arg; restore: load slot arg
+                 // into dst (an empty slot is a no-op)
   };
 
   kind k = kind::decode;
@@ -85,6 +92,9 @@ struct op {
   bool with_fn = true;
   bool apply = true;  // update: apply the context
   bool data = false;  // clear(data)
+  // state_rt / checkpoint
+  bool partial = false;  // state_partial_only
+  bool restore = false;  // checkpoint: load instead of save
 
   // --- factories (also used by the generated reproducers)
   static op decode(std::vector<token> toks);
@@ -95,6 +105,9 @@ struct op {
   static op div(seq_id_t s, pos_t p0, pos_t p1, int32_t d);
   static op update_op(bool with_fn = true, bool apply = true);
   static op clear_op(bool data = false);
+  static op state_rt_op(seq_id_t seq, seq_id_t dst, bool partial = false, int32_t corrupt = 0);
+  static op ckpt_save(seq_id_t seq, int32_t slot, bool partial = false);
+  static op ckpt_load(int32_t slot, seq_id_t dst);
 
   // --- decode modifiers
   [[nodiscard]] op with_auto_pos() const;

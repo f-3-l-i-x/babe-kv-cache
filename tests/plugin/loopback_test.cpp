@@ -3,9 +3,12 @@
 // (sdk::descriptor, no dlopen) and from the loopback .so -- must behave
 // identically for the same operations: results, error codes, ubatches, slot
 // cells, n_kv, masks, K/V bytes (via state_digest), positions and
-// invariants. The ops come from the testkit generator (random
+// invariants, and the state_write payloads (PL-02 state part: byte-identical
+// across the three paths). The ops come from the testkit generator (random
 // configurations: unified / multi-stream, SWA, f16 / q8_0, v_trans, padding,
-// RoPE; invalid ops included).
+// RoPE; state roundtrips and checkpoints through the host envelope; invalid
+// ops included). A built-in state loads into the loopback memory and back
+// (same state_format_id).
 #include "loopback.hpp"
 
 #include <gtest/gtest.h>
@@ -16,6 +19,7 @@
 #include <babe_kv/plugin_loader.hpp>
 #include <babe_kv/plugin_sdk.hpp>
 #include <babe_kv/registry.hpp>
+#include <babe_kv/state.hpp>
 #include <babe_kv_testkit/op.hpp>
 #include <babe_kv_testkit/op_generator.hpp>
 #include <babe_kv_testkit/rng.hpp>
@@ -25,9 +29,11 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "plugin_util.hpp"
@@ -56,7 +62,8 @@ void test_shift(int32_t /*il*/, uint32_t /*stream*/, tensor_view k, std::span<co
 // Executes ops on one memory and records every observable outcome.
 class tracer {
  public:
-  tracer(memory_i& mem, const kv_case_config& cfg) : mem_(mem), cfg_(cfg), spec_(cfg.spec()) {}
+  tracer(memory_i& mem, const kv_case_config& cfg)
+      : mem_(mem), cfg_(cfg), spec_(cfg.spec()), params_(cfg.params()) {}
 
   std::vector<std::string> run(const std::vector<op>& ops) {
     for (size_t i = 0; i < ops.size(); ++i) {
@@ -109,7 +116,42 @@ class tracer {
       case op::kind::clear:
         mem_.clear(o.data);
         break;
+      case op::kind::state_rt:
+      case op::kind::checkpoint:
+        state_op(o);
+        break;
     }
+  }
+
+  void state_op(const op& o) {
+    const uint32_t flags = o.partial ? state_partial_only : state_all;
+    if (o.k == op::kind::checkpoint && o.restore) {
+      const auto it = slots_.find(o.arg);
+      if (it == slots_.end()) {
+        out_ << "empty slot";
+        return;
+      }
+      buffer_reader r(it->second.first);
+      load_state(mem_, spec_, params_, r, o.dst, it->second.second);
+      out_ << "loaded";
+      return;
+    }
+    buffer_writer w;
+    save_state(mem_, spec_, params_, w, o.seq, flags);
+    std::vector<std::byte> blob = w.take();
+    out_ << "saved " << blob.size() << " B:" << hash_bytes(blob.data(), blob.size());
+    if (o.k == op::kind::checkpoint) {
+      slots_[o.arg] = {std::move(blob), flags};
+      return;
+    }
+    if (o.arg == 1) {
+      blob.pop_back();
+    } else if (o.arg == 2) {
+      blob.back() ^= std::byte{0x10};
+    }
+    buffer_reader r(blob);
+    load_state(mem_, spec_, params_, r, o.dst, flags);
+    out_ << " loaded";
   }
 
   void decode(const op& o) {
@@ -198,6 +240,14 @@ class tracer {
   }
 
   void observe() {
+    // PL-02 state part: the same payload bytes on every path
+    try {
+      buffer_writer w;
+      mem_.state_write(w);
+      out_ << " || payload=" << w.n_bytes() << ":" << hash_bytes(w.data().data(), w.n_bytes());
+    } catch (const error& e) {
+      out_ << " || payload " << to_string(e.code());
+    }
     out_ << " || digest=" << mem_.state_digest() << " can_shift=" << mem_.get_can_shift()
          << " used=" << mem_.get_breakdown().cells_used << " pos";
     for (seq_id_t s = 0; s < static_cast<seq_id_t>(cfg_.n_seq_max); ++s) {
@@ -214,6 +264,8 @@ class tracer {
   memory_i& mem_;
   kv_case_config cfg_;
   model_memory_spec spec_;
+  memory_params params_;
+  std::map<int32_t, std::pair<std::vector<std::byte>, uint32_t>> slots_;  // checkpoints
   batch_allocr balloc_;
   std::ostringstream out_;
   std::vector<std::string> trace_;
@@ -247,6 +299,8 @@ TEST(Loopback, DirectInProcessAndDlopenAgree) {
   space.pct_v_trans = 20;
   testkit::gen_options gen;
   gen.n_ops = 60;
+  gen.w_state = 4;
+  gen.w_ckpt = 4;
   const char* env = std::getenv("BABE_KV_LOOPBACK_CASES");
   const uint32_t n_cases =
       env != nullptr ? static_cast<uint32_t>(std::strtoul(env, nullptr, 10)) : 100;
@@ -266,6 +320,74 @@ TEST(Loopback, DirectInProcessAndDlopenAgree) {
     }
   }
   EXPECT_GT(decodes_ok, n_cases * 5);  // the cases do real work
+}
+
+// PL-02 state part: built-in and loopback share state_format_id "babe.kv.1",
+// so a state of one loads into the other, in both directions and on both
+// ABI paths, and the payloads are byte-identical.
+TEST(Loopback, StatesMoveBetweenBuiltinAndLoopback) {
+  const auto reg = memory_registry::with_builtins();
+  static_cast<void>(reg->load_plugin(BABE_KV_LOOPBACK_PLUGIN));
+  const factory_ptr direct = reg->find("kv");
+  const factory_ptr so = reg->find("babe.loopback.kv");
+  ASSERT_NE(so, nullptr);
+  EXPECT_EQ(so->state_format_id, direct->state_format_id);
+  const memory_factory inproc =
+      make_plugin_factory(sdk::descriptor<loopback::kv_def>(), nullptr, "in-process");
+
+  kv_case_config cfg;
+  cfg.kv_size = 24;
+  cfg.n_seq_max = 2;
+  cfg.unified = false;
+  cfg.type_k = dtype::q8_0;
+  cfg.type_v = dtype::f16;
+  cfg.v_trans = true;
+  cfg.head_dim = 32;
+  const model_memory_spec spec = cfg.spec();
+  const memory_params params = cfg.params();
+  std::vector<op> ops;
+  ops.push_back(op::decode({{0, {0}}, {1, {0}}, {2, {0}}, {3, {0}, true}}));
+  ops.push_back(op::decode({{0, {1}}, {1, {1}}, {2, {1}, true}}));
+  ops.push_back(op::rm(0, 1, 2));
+
+  for (const memory_factory* from : {direct.get(), &inproc, so.get()}) {
+    for (const memory_factory* to : {direct.get(), &inproc, so.get()}) {
+      SCOPED_TRACE(from->name + " (" + from->origin + ") -> " + to->name + " (" + to->origin +
+                   ")");
+      const auto a = from->create(spec, params);
+      static_cast<void>(tracer(*a, cfg).run(ops));
+      buffer_writer whole;
+      save_state(*a, spec, params, whole);
+      buffer_writer one;
+      save_state(*a, spec, params, one, 1);
+      const auto b = to->create(spec, params);
+      buffer_reader rw(whole.data());
+      load_state(*b, spec, params, rw);
+      buffer_writer pa;
+      a->state_write(pa);
+      buffer_writer pb;
+      b->state_write(pb);
+      EXPECT_EQ(pa.data(), pb.data());  // byte- and cell-identical
+      const auto c = to->create(spec, params);
+      buffer_reader ro(one.data());
+      load_state(*c, spec, params, ro, 0);
+      EXPECT_EQ(c->seq_pos_min(0), a->seq_pos_min(1));
+      EXPECT_EQ(c->seq_pos_max(0), a->seq_pos_max(1));
+      c->check_invariants();
+      // a damaged state is refused on every path and changes nothing
+      std::vector<std::byte> bad = one.data();
+      bad[bad.size() / 2] ^= std::byte{0x01};
+      const uint64_t d0 = c->state_digest();
+      buffer_reader rb(bad);
+      try {
+        load_state(*c, spec, params, rb, 1);
+        ADD_FAILURE() << "a damaged state was loaded";
+      } catch (const error& e) {
+        EXPECT_EQ(e.code(), errc::state_format) << e.what();
+      }
+      EXPECT_EQ(c->state_digest(), d0);
+    }
+  }
 }
 
 }  // namespace

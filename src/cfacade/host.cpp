@@ -15,6 +15,7 @@
 #include <babe_kv/params.hpp>
 #include <babe_kv/q8_0.hpp>
 #include <babe_kv/registry.hpp>
+#include <babe_kv/state.hpp>
 #include <babe_kv/tensor.hpp>
 
 #include <algorithm>
@@ -48,6 +49,9 @@ struct babe_kv_registry {
 struct babe_kv_handle {
   std::shared_ptr<babe::kv::memory_i> mem;
   uint32_t n_seq_max = 1;
+  // what the memory was created from: the state envelope records both
+  babe::kv::model_memory_spec spec;
+  babe::kv::memory_params params;
 };
 
 struct babe_kv_decode {
@@ -302,8 +306,10 @@ babe_kv_status babe_kv_create(const babe_kv_registry* reg, const babe_kv_model_s
     require(out, "out");
     const memory_params p = params_with_impl(params, impl);
     auto h = std::make_unique<babe_kv_handle>();
-    h->mem = reg->reg->create(cabi::from_c(spec), p);
+    h->spec = cabi::from_c(spec);
+    h->mem = reg->reg->create(h->spec, p);
     h->n_seq_max = p.n_seq_max;
+    h->params = p;
     *out = h.release();
     return BABE_KV_OK;
   });
@@ -336,8 +342,10 @@ babe_kv_status babe_kv_create_from_plugin(const char* path, const char* name,
     memory_params p = cabi::from_c(params);
     p.impl = impl;
     auto h = std::make_unique<babe_kv_handle>();
-    h->mem = reg->create(cabi::from_c(spec), p);  // keeps the library alive
+    h->spec = cabi::from_c(spec);
+    h->mem = reg->create(h->spec, p);  // keeps the library alive
     h->n_seq_max = p.n_seq_max;
+    h->params = p;
     *out = h.release();
     return BABE_KV_OK;
   });
@@ -704,7 +712,7 @@ babe_kv_status babe_kv_state_write(const babe_kv_handle* h, const babe_kv_io* io
   return run(err, [&]() -> babe_kv_status {
     require(h, "handle");
     cabi::c_io_writer w(io);
-    h->mem->state_write(w, seq, flags);
+    save_state(*h->mem, h->spec, h->params, w, seq, flags);
     return BABE_KV_OK;
   });
 }
@@ -714,7 +722,7 @@ babe_kv_status babe_kv_state_read(babe_kv_handle* h, const babe_kv_io* io, babe_
   return run(err, [&]() -> babe_kv_status {
     require(h, "handle");
     cabi::c_io_reader r(io);
-    h->mem->state_read(r, seq, flags);
+    load_state(*h->mem, h->spec, h->params, r, seq, flags);
     return BABE_KV_OK;
   });
 }
@@ -724,7 +732,7 @@ babe_kv_status babe_kv_state_size(const babe_kv_handle* h, babe_kv_seq_id seq, u
   return run(err, [&]() -> babe_kv_status {
     require(h, "handle");
     require(out, "out");
-    *out = h->mem->state_size(seq, flags);
+    *out = saved_state_size(*h->mem, h->spec, h->params, seq, flags);
     return BABE_KV_OK;
   });
 }

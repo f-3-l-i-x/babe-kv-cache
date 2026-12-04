@@ -534,6 +534,144 @@ void shadow_kv::clear(bool data) {
   std::fill(has_shift_.begin(), has_shift_.end(), false);
 }
 
+// ---------------------------------------------------------------------------
+// shadow_kv: state I/O
+
+errc shadow_kv::save_state(seq_id_t seq, bool partial, shadow_state& out) const {
+  if (seq != -1 && !valid_seq(seq)) {
+    return errc::invalid_arg;
+  }
+  if (pending_shift()) {
+    return errc::pending_update;  // V5
+  }
+  out = shadow_state{};
+  out.seq = seq;
+  out.partial = partial;
+  if (partial && cfg_.swa == swa_type::none) {
+    out.empty = true;  // partial_only names the SWA part; a cache without one has none
+    return errc::ok;
+  }
+  if (seq == -1) {
+    for (uint32_t st = 0; st < n_stream(); ++st) {
+      std::vector<shadow_state::cell> cells;
+      for (uint32_t i = 0; i < size(); ++i) {
+        const shadow_cell& c = cells_[st][i];
+        if (!c.empty()) {
+          cells.push_back({c.pos, c.seqs, data_[st][i]});
+        }
+      }
+      out.streams.push_back(std::move(cells));
+    }
+    return errc::ok;
+  }
+  const uint32_t st = seq_to_stream(seq);
+  const pos_t last = seq_pos_max(seq);
+  std::vector<shadow_state::cell> cells;
+  for (uint32_t i = 0; i < size(); ++i) {
+    const shadow_cell& c = cells_[st][i];
+    // the window of the last position (no +1, unlike the reuse rule)
+    if (!c.empty() && c.has(seq) && !swa_masked(cfg_.swa, cfg_.n_swa, c.pos, last)) {
+      cells.push_back({c.pos, {seq}, data_[st][i]});
+    }
+  }
+  out.streams.push_back(std::move(cells));
+  return errc::ok;
+}
+
+errc shadow_kv::load_state(const shadow_state& st, seq_id_t dst) {
+  if ((st.seq == -1) != (dst == -1)) {
+    return errc::state_mismatch;  // checked on the envelope header
+  }
+  if (dst != -1 && !valid_seq(dst)) {
+    return errc::invalid_arg;
+  }
+  if (st.empty) {
+    return errc::ok;
+  }
+  if (dst == -1) {
+    // clear(true), then every stream's cells from index 0
+    clear(true);
+    for (uint32_t s = 0; s < n_stream() && s < st.streams.size(); ++s) {
+      for (size_t k = 0; k < st.streams[s].size(); ++k) {
+        const shadow_state::cell& sc = st.streams[s][k];
+        shadow_cell& c = cells_[s][k];
+        c.pos = sc.pos;
+        c.seqs = sc.seqs;
+        c.shift = 0;
+        c.payload = sc.data;
+        data_[s][k] = sc.data;
+      }
+    }
+    return errc::ok;
+  }
+  shadow_kv trial = *this;
+  trial.seq_rm(dst, -1, -1);
+  const std::vector<shadow_state::cell> cells = st.streams.empty()
+                                                    ? std::vector<shadow_state::cell>{}
+                                                    : st.streams.front();
+  if (!cells.empty()) {
+    shadow_ubatch ub;
+    for (size_t k = 0; k < cells.size(); ++k) {
+      ub.idx.push_back(static_cast<uint32_t>(k));
+      ub.output.push_back(false);
+      ub.pos.push_back(cells[k].pos);
+      ub.seqs.push_back({dst});
+    }
+    ub.n_seqs = 1;
+    ub.n_seqs_unq = 1;
+    ub.equal_seqs = true;
+    const shadow_slot slot = trial.find_slot(ub);
+    if (slot.empty()) {
+      return errc::no_slot;  // the model stays unchanged
+    }
+    trial.apply_ubatch(slot, ub);
+    for (size_t k = 0; k < cells.size(); ++k) {
+      const uint32_t i = slot.idxs[0][k];
+      trial.cells_[slot.strm[0]][i].payload = cells[k].data;
+      trial.data_[slot.strm[0]][i] = cells[k].data;
+    }
+  }
+  *this = std::move(trial);
+  return errc::ok;
+}
+
+errc shadow_kv::checkpoint_save(int32_t slot, seq_id_t seq, bool partial) {
+  shadow_state st;
+  const errc e = save_state(seq, partial, st);
+  if (e == errc::ok) {
+    slots_[slot] = std::move(st);
+  }
+  return e;
+}
+
+errc shadow_kv::checkpoint_load(int32_t slot, seq_id_t dst) {
+  const auto it = slots_.find(slot);
+  if (it == slots_.end()) {
+    return errc::ok;
+  }
+  const shadow_state st = it->second;  // load_state may replace *this
+  return load_state(st, dst);
+}
+
+const shadow_state* shadow_kv::checkpoint(int32_t slot) const {
+  const auto it = slots_.find(slot);
+  return it == slots_.end() ? nullptr : &it->second;
+}
+
+errc shadow_kv::state_roundtrip(seq_id_t seq, seq_id_t dst, bool partial, int32_t corrupt) {
+  shadow_state st;
+  const errc e = save_state(seq, partial, st);
+  if (e != errc::ok) {
+    return e;
+  }
+  if (corrupt == 0) {
+    return load_state(st, dst);
+  }
+  shadow_kv trial = *this;
+  const errc l = trial.load_state(st, dst);
+  return l != errc::ok ? l : errc::state_format;  // refused at the commit point
+}
+
 memory_status shadow_kv::init_update_status(bool with_fn) const {
   if (!pending_shift()) {
     return memory_status::no_update;

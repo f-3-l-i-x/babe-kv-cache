@@ -240,7 +240,9 @@ class BABE_KV_EXPORT host_io_writer {
   babe_kv_io c_{};
 };
 
-/// An io_read_i as babe_kv_io (read only; write returns E_UNSUPPORTED).
+/// An io_read_i as babe_kv_io (read only; write returns E_UNSUPPORTED). A
+/// read of 0 bytes with dst == NULL is the commit point of state_read
+/// (io_read_i::commit_point, docs/abi.md "State I/O").
 class BABE_KV_EXPORT host_io_reader {
  public:
   explicit host_io_reader(io_read_i& io) noexcept;
@@ -322,10 +324,13 @@ class BABE_KV_EXPORT c_io_writer final : public io_write_i {
 };
 
 /// babe_kv_io as io_read_i; a failing callback throws error(to_errc(status)).
+/// Reads of 0 bytes are not forwarded; commit_point() calls read(user, NULL,
+/// 0), the commit-point convention of the ABI.
 class BABE_KV_EXPORT c_io_reader final : public io_read_i {
  public:
   explicit c_io_reader(const babe_kv_io* io);
   void read_to(void* dst, size_t n) override;
+  void commit_point() override;
   [[nodiscard]] size_t n_bytes() const override { return n_; }
 
  private:

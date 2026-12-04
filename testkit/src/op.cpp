@@ -132,6 +132,10 @@ const char* to_string(op::kind k) noexcept {
       return "update";
     case op::kind::clear:
       return "clear";
+    case op::kind::state_rt:
+      return "state_rt";
+    case op::kind::checkpoint:
+      return "checkpoint";
   }
   return "unknown";
 }
@@ -204,6 +208,34 @@ op op::clear_op(bool d) {
   return o;
 }
 
+op op::state_rt_op(seq_id_t s, seq_id_t d, bool part, int32_t corrupt) {
+  op o;
+  o.k = kind::state_rt;
+  o.seq = s;
+  o.dst = d;
+  o.partial = part;
+  o.arg = corrupt;
+  return o;
+}
+
+op op::ckpt_save(seq_id_t s, int32_t slot, bool part) {
+  op o;
+  o.k = kind::checkpoint;
+  o.seq = s;
+  o.arg = slot;
+  o.partial = part;
+  return o;
+}
+
+op op::ckpt_load(int32_t slot, seq_id_t d) {
+  op o;
+  o.k = kind::checkpoint;
+  o.restore = true;
+  o.arg = slot;
+  o.dst = d;
+  return o;
+}
+
 op op::with_auto_pos() const {
   op o = *this;
   o.auto_pos = true;
@@ -272,6 +304,18 @@ std::string op::describe() const {
     case kind::clear:
       os << "clear(" << b(data) << ")";
       break;
+    case kind::state_rt:
+      os << "state_rt(" << seq << " -> " << dst << (partial ? ", partial" : "")
+         << (arg == 1 ? ", truncated" : arg == 2 ? ", damaged" : "") << ")";
+      break;
+    case kind::checkpoint:
+      if (restore) {
+        os << "checkpoint_load(slot " << arg << " -> " << dst << ")";
+      } else {
+        os << "checkpoint_save(" << seq << " -> slot " << arg << (partial ? ", partial" : "")
+           << ")";
+      }
+      break;
   }
   return os.str();
 }
@@ -325,6 +369,16 @@ std::string op::to_cpp() const {
       break;
     case kind::clear:
       os << ns << "clear_op(" << b(data) << ")";
+      break;
+    case kind::state_rt:
+      os << ns << "state_rt_op(" << seq << ", " << dst << ", " << b(partial) << ", " << arg << ")";
+      break;
+    case kind::checkpoint:
+      if (restore) {
+        os << ns << "ckpt_load(" << arg << ", " << dst << ")";
+      } else {
+        os << ns << "ckpt_save(" << seq << ", " << arg << ", " << b(partial) << ")";
+      }
       break;
   }
   return os.str();

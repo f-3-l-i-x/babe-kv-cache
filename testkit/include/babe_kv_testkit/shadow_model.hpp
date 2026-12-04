@@ -32,6 +32,14 @@
 //     with require_contiguous the first block of n usable cells that does
 //     not wrap. A cell is usable if it is empty or SWA-masked for every
 //     owner's next position.
+//   - state I/O (M7, docs/state-format.md): state_write refuses with a
+//     pending shift (V5); a sequence state holds the sequence's cells in
+//     cell order without the SWA-masked ones (window of its last position);
+//     partial_only without a window is empty; a whole state is read back
+//     into cells 0.. of every stream (heads 0, data of all other cells
+//     zeroed); a sequence state first clears the target, then is placed by
+//     the ring search like one ubatch (also SWA eviction and I7 purge); no
+//     room is no_slot and every failed read changes nothing (S-44).
 //
 // The model predicts the outcome of every operation (error code or status)
 // and the exact cell placement, so the kv_runner can compare the cache with
@@ -46,6 +54,7 @@
 #include <babe_kv_testkit/op.hpp>
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -79,6 +88,22 @@ struct shadow_cell {
   [[nodiscard]] bool empty() const noexcept { return pos < 0; }
   [[nodiscard]] bool has(seq_id_t s) const noexcept;
   friend bool operator==(const shadow_cell&, const shadow_cell&) = default;
+};
+
+/// A saved state as the model sees it (state_write of the whole memory or
+/// of one sequence).
+struct shadow_state {
+  struct cell {
+    pos_t pos = -1;
+    std::vector<seq_id_t> seqs;  // ascending; a sequence state: only that sequence
+    uint64_t data = 0;           // payload id of the K/V bytes
+    friend bool operator==(const cell&, const cell&) = default;
+  };
+  seq_id_t seq = -1;     // -1 = whole memory
+  bool partial = false;  // written with state_partial_only
+  bool empty = false;    // partial_only without a window: nothing was written
+  std::vector<std::vector<cell>> streams;  // whole: per stream; sequence: one list
+  friend bool operator==(const shadow_state&, const shadow_state&) = default;
 };
 
 /// Owned copy of a ubatch: per token its index in the batch, output flag,
@@ -157,6 +182,25 @@ class shadow_kv {
   errc seq_div(seq_id_t s, pos_t p0, pos_t p1, int32_t d);
   void clear(bool data = false);
 
+  // --- state I/O (M7)
+  /// Predicted state_write(seq, partial ? state_partial_only : state_all):
+  /// invalid_arg for a bad id, pending_update with a pending shift, else ok
+  /// and `out` holds the saved state.
+  errc save_state(seq_id_t seq, bool partial, shadow_state& out) const;
+  /// Predicted load_state of `st` into dst (-1 = whole memory): state_mismatch
+  /// if whole and dst disagree, invalid_arg for a bad dst, no_slot if the
+  /// cells do not fit, else ok. Changes the model only on ok.
+  errc load_state(const shadow_state& st, seq_id_t dst);
+  /// Checkpoint slots (kept outside the memory, like an engine's blobs):
+  /// save stores the state on ok; load of an empty slot is a no-op (ok).
+  errc checkpoint_save(int32_t slot, seq_id_t seq, bool partial);
+  errc checkpoint_load(int32_t slot, seq_id_t dst);
+  [[nodiscard]] const shadow_state* checkpoint(int32_t slot) const;
+  /// state_rt: save, then load into dst; a corrupted blob (corrupt != 0)
+  /// fails with state_format at the commit point unless the load fails
+  /// earlier.
+  errc state_roundtrip(seq_id_t seq, seq_id_t dst, bool partial, int32_t corrupt);
+
   /// Status of init_update(fn or nullptr): no_update without pending shift,
   /// failed_compute if the spec has RoPE but no fn is given, else success.
   [[nodiscard]] memory_status init_update_status(bool with_fn) const;
@@ -206,6 +250,7 @@ class shadow_kv {
   std::vector<uint32_t> heads_;
   std::vector<bool> has_shift_;
   std::vector<std::vector<uint64_t>> data_;  // per stream and cell, see data()
+  std::map<int32_t, shadow_state> slots_;     // checkpoints
   uint64_t next_payload_ = 1;
   shadow_fault fault_ = shadow_fault::none;
 };

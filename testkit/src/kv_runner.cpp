@@ -5,6 +5,7 @@
 #include <babe_kv/kv_cache.hpp>
 #include <babe_kv/kv_cells.hpp>
 #include <babe_kv/memory.hpp>
+#include <babe_kv/state.hpp>
 #include <babe_kv/tensor.hpp>
 #include <babe_kv_testkit/ggml_oracle.hpp>
 #include <babe_kv_testkit/kv_runner.hpp>
@@ -49,6 +50,9 @@ void run_stats::add(const run_stats& o) {
   stream_copies += o.stream_copies;
   data_checks += o.data_checks;
   isolation_checks += o.isolation_checks;
+  state_saves += o.state_saves;
+  state_loads += o.state_loads;
+  state_load_errors += o.state_load_errors;
 }
 
 std::string run_stats::describe() const {
@@ -61,7 +65,8 @@ std::string run_stats::describe() const {
      << ", head restarts " << head_restarts << ", updates " << updates_applied << ", seq ops ok "
      << seq_ops_ok << " (stream copies " << stream_copies << "), invalid_arg " << invalid_arg
      << ", unsupported " << unsupported << ", data checks " << data_checks << ", isolation checks "
-     << isolation_checks;
+     << isolation_checks << ", state saves " << state_saves << ", loads " << state_loads
+     << " (refused " << state_load_errors << ")";
   return os.str();
 }
 
@@ -95,7 +100,12 @@ std::string vec_str(std::span<const uint32_t> v) {
 class runner {
  public:
   runner(const kv_case_config& cfg, const run_options& opt)
-      : cfg_(cfg), opt_(opt), kv_(cfg.spec(), cfg.params()), sh_(cfg) {
+      : cfg_(cfg),
+        opt_(opt),
+        kv_(cfg.spec(), cfg.params()),
+        sh_(cfg),
+        spec_(cfg.spec()),
+        params_(cfg.params()) {
     sh_.set_fault(opt.fault);
     fn_ = [this](int32_t il, uint32_t stream, tensor_view k_rows, std::span<const pos_t> delta,
                  const rope_spec& /*rope*/) {
@@ -437,6 +447,13 @@ class runner {
         return sh_.valid_seq(o.seq) ? o.seq : -1;
       case op::kind::seq_cp:
         return sh_.valid_seq(o.seq) && sh_.valid_seq(o.dst) && o.seq != o.dst ? o.dst : -1;
+      case op::kind::state_rt:
+        // a sequence state changes only its target (a whole state everything)
+        return o.seq >= 0 && sh_.valid_seq(o.dst) ? o.dst : -1;
+      case op::kind::checkpoint: {
+        const shadow_state* st = sh_.checkpoint(o.arg);
+        return o.restore && st != nullptr && st->seq >= 0 && sh_.valid_seq(o.dst) ? o.dst : -1;
+      }
       default:
         return -1;
     }
@@ -535,27 +552,42 @@ class runner {
     if (!res_.ok) {
       return;
     }
-    // V5: state_write refuses while a shift is pending. Checked whenever the
-    // model's pending flag changes, on every 8th op while a shift is pending
-    // and on every 32nd op otherwise (state_write throws until M7, and many
-    // exceptions slow ASan's fake stack down considerably).
+    // V5: state_write refuses while a shift is pending (checked whenever the
+    // model's pending flag changes and on every 8th op while a shift is
+    // pending: exceptions slow ASan's fake stack down considerably);
+    // otherwise state_write runs after every op and state_size must match.
     const bool pending = sh_.pending_shift();
     const bool changed = pending != prev_pending_;
     prev_pending_ = pending;
-    if (!changed && index_ % (pending ? 8 : 32) != 0) {
+    if (pending && !changed && index_ % 8 != 0) {
       return;
     }
-    counting_writer w;
+    buffer_writer w;
     errc code = errc::ok;
     try {
       kv_.state_write(w);
     } catch (const error& e) {
       code = e.code();
     }
-    if (sh_.pending_shift() != (code == errc::pending_update)) {
+    if (pending != (code == errc::pending_update) || (!pending && code != errc::ok)) {
       fail("pending_shift", std::string("state_write gave ") + std::string(to_string(code)) +
-                                " with a pending shift = " + (sh_.pending_shift() ? "yes" : "no"));
+                                " with a pending shift = " + (pending ? "yes" : "no"));
+      return;
     }
+    if (code == errc::ok && kv_.state_size() != w.n_bytes()) {
+      fail("state", "state_size " + std::to_string(kv_.state_size()) + " != " +
+                        std::to_string(w.n_bytes()) + " bytes written");
+    }
+  }
+
+  // The payload state_write produces now (empty with a pending shift).
+  [[nodiscard]] std::vector<std::byte> payload() const {
+    if (kv_.has_pending_shift()) {
+      return {};
+    }
+    buffer_writer w;
+    kv_.state_write(w);
+    return w.take();
   }
 
   void expect_unchanged(uint64_t d0, const char* what) {
@@ -594,7 +626,120 @@ class runner {
         kv_.clear(o.data);
         sh_.clear(o.data);
         return;
+      case op::kind::state_rt:
+      case op::kind::checkpoint:
+        state_op(o);
+        return;
     }
+  }
+
+  // ---- state I/O through the host envelope (M7, P-STATE)
+  // save_state of (seq, flags); on a refusal nothing may be written (the
+  // envelope waits for the payload) and nothing may change.
+  errc save(seq_id_t seq, uint32_t flags, std::vector<std::byte>& blob) {
+    const uint64_t d0 = kv_.state_digest();
+    buffer_writer w;
+    errc code = errc::ok;
+    try {
+      save_state(kv_, spec_, params_, w, seq, flags);
+    } catch (const error& e) {
+      code = e.code();
+    }
+    expect_unchanged(d0, "save_state");
+    if (code != errc::ok) {
+      if (w.n_bytes() != 0) {
+        fail("state", "a refused save_state wrote " + std::to_string(w.n_bytes()) + " bytes");
+      }
+      return code;
+    }
+    blob = w.take();
+    const size_t want = saved_state_size(kv_, spec_, params_, seq, flags);
+    if (blob.size() != want) {
+      fail("state", "save_state wrote " + std::to_string(blob.size()) +
+                        " bytes, saved_state_size says " + std::to_string(want));
+    }
+    ++res_.stats.state_saves;
+    return code;
+  }
+
+  // load_state against the model's prediction (pred, model already updated
+  // in `next` on ok); a refused load must leave the cache unchanged (S-44)
+  void load(const std::vector<std::byte>& blob, seq_id_t dst, uint32_t flags, errc pred,
+            shadow_kv next) {
+    const uint64_t d0 = kv_.state_digest();
+    buffer_reader r(blob);
+    errc code = errc::ok;
+    try {
+      load_state(kv_, spec_, params_, r, dst, flags);
+    } catch (const error& e) {
+      code = e.code();
+    }
+    if (code != pred) {
+      fail("state", "load_state gave " + std::string(to_string(code)) + ", model " +
+                        std::string(to_string(pred)));
+      return;
+    }
+    if (code != errc::ok) {
+      count_error(code);
+      ++res_.stats.state_load_errors;
+      expect_unchanged(d0, "a refused load_state");
+      return;
+    }
+    if (r.n_remaining() != 0) {
+      fail("state", "load_state left " + std::to_string(r.n_remaining()) + " bytes unread");
+      return;
+    }
+    sh_ = std::move(next);
+    ++res_.stats.state_loads;
+  }
+
+  void state_op(const op& o) {
+    const uint32_t flags = o.partial ? state_partial_only : state_all;
+    if (o.k == op::kind::checkpoint && o.restore) {
+      const auto it = blobs_.find(o.arg);
+      const shadow_state* st = sh_.checkpoint(o.arg);
+      if ((it == blobs_.end()) != (st == nullptr)) {
+        fail("state", "checkpoint slot " + std::to_string(o.arg) + ": runner and model disagree");
+        return;
+      }
+      if (st == nullptr) {
+        return;  // nothing saved in the slot
+      }
+      shadow_kv next = sh_;
+      const errc pred = next.checkpoint_load(o.arg, o.dst);
+      load(it->second, o.dst, st->partial ? state_partial_only : state_all, pred, std::move(next));
+      return;
+    }
+    shadow_state st;
+    const errc pred_save = sh_.save_state(o.seq, o.partial, st);
+    std::vector<std::byte> blob;
+    const errc code = save(o.seq, flags, blob);
+    if (!res_.ok) {
+      return;
+    }
+    if (code != pred_save) {
+      fail("state", "save_state gave " + std::string(to_string(code)) + ", model " +
+                        std::string(to_string(pred_save)));
+      return;
+    }
+    if (code != errc::ok) {
+      count_error(code);
+      return;
+    }
+    if (o.k == op::kind::checkpoint) {
+      blobs_[o.arg] = std::move(blob);
+      static_cast<void>(sh_.checkpoint_save(o.arg, o.seq, o.partial));
+      return;
+    }
+    // state_rt: corrupt the blob, then load it
+    if (o.arg == 1) {
+      blob.pop_back();
+    } else if (o.arg == 2) {
+      blob.back() ^= std::byte{0x10};
+    }
+    shadow_kv next = sh_;
+    const errc pred = next.state_roundtrip(o.seq, o.dst, o.partial, o.arg);
+    load(blob, o.dst, flags, pred, std::move(next));
   }
 
   void seq_rm(const op& o) {
@@ -778,6 +923,7 @@ class runner {
     const shadow_decode_plan plan = sh_.plan_decode(o);
     const batch_storage storage(o);
     const uint64_t d0 = kv_.state_digest();
+    const std::vector<std::byte> p0 = payload();  // V1 from M7: byte-identical state_write
     try {
       balloc_.init(storage.view(), &kv_, cfg_.n_seq_max, false);
     } catch (const error& e) {
@@ -840,6 +986,9 @@ class runner {
         fail("apply", "a failed_prepare context could be applied");
       }
       expect_unchanged(d0, "a failed init_batch (V1, P-ATOM)");
+      if (res_.ok && payload() != p0) {
+        fail("state", "state_write after a failed_prepare is not byte-identical (V1)");
+      }
       return;
     }
     ++res_.stats.decode_ok;
@@ -1057,6 +1206,9 @@ class runner {
   run_options opt_;
   kv_cache kv_;
   shadow_kv sh_;
+  model_memory_spec spec_;
+  memory_params params_;
+  std::map<int32_t, std::vector<std::byte>> blobs_;  // checkpoint slots (saved states)
   batch_allocr balloc_;
   shift_fn fn_;
   std::vector<shift_call> calls_;

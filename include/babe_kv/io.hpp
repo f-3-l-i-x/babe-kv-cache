@@ -2,13 +2,16 @@
 // llama_io_read_i in src/llama-io.h).
 //
 // memory_i::state_write writes into an io_write_i, state_read reads from an
-// io_read_i. This header provides the interfaces and the in-memory
-// implementations; file streams join with the state format in M7.
+// io_read_i. This header provides the interfaces and the in-memory, file and
+// counting implementations. The host envelope around a payload (header,
+// trailer with length and CRC-32) is in state.hpp.
 #pragma once
 
 #include <babe_kv/export.h>
 
 #include <cstddef>
+#include <cstdio>
+#include <filesystem>
 #include <span>
 #include <vector>
 
@@ -38,6 +41,14 @@ class BABE_KV_EXPORT io_read_i {
   virtual void read_to(void* dst, size_t n) = 0;
   /// Bytes read so far.
   [[nodiscard]] virtual size_t n_bytes() const = 0;
+  /// Commit point of memory_i::state_read: the implementation has read and
+  /// validated its complete payload and is about to modify the memory. A
+  /// reader that can still reject the input throws here, and the memory then
+  /// stays unchanged; the envelope reader (state.hpp) checks the trailer
+  /// (length, CRC-32) at this point. Implementations call it exactly once on
+  /// every successful path of state_read (also when the payload changes
+  /// nothing), after the last read_to. The default does nothing.
+  virtual void commit_point() {}
 };
 
 /// Appends to a growing byte vector.
@@ -64,6 +75,44 @@ class BABE_KV_EXPORT buffer_reader final : public io_read_i {
  private:
   std::span<const std::byte> src_;
   size_t pos_ = 0;
+};
+
+/// Writes to a file (binary, truncated on open). Throws error(io) if the file
+/// cannot be opened or a write fails; close() reports a failed flush.
+class BABE_KV_EXPORT file_writer final : public io_write_i {
+ public:
+  explicit file_writer(const std::filesystem::path& path);
+  file_writer(const file_writer&) = delete;
+  file_writer& operator=(const file_writer&) = delete;
+  ~file_writer() override;
+  void write(const void* src, size_t n) override;
+  [[nodiscard]] size_t n_bytes() const override { return n_; }
+  /// Flushes and closes the file; throws error(io) on failure. Called by the
+  /// destructor if needed (errors are then ignored).
+  void close();
+
+ private:
+  std::FILE* f_ = nullptr;
+  size_t n_ = 0;
+};
+
+/// Reads from a file (binary). Throws error(io) if the file cannot be opened
+/// or fewer bytes are left than requested.
+class BABE_KV_EXPORT file_reader final : public io_read_i {
+ public:
+  explicit file_reader(const std::filesystem::path& path);
+  file_reader(const file_reader&) = delete;
+  file_reader& operator=(const file_reader&) = delete;
+  ~file_reader() override;
+  void read_to(void* dst, size_t n) override;
+  [[nodiscard]] size_t n_bytes() const override { return n_; }
+  /// Size of the file when it was opened.
+  [[nodiscard]] size_t file_size() const noexcept { return size_; }
+
+ private:
+  std::FILE* f_ = nullptr;
+  size_t n_ = 0;
+  size_t size_ = 0;
 };
 
 /// Discards the bytes and only counts them (memory_i::state_size).

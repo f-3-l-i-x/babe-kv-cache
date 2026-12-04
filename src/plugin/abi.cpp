@@ -580,7 +580,11 @@ babe_kv_status host_io_reader::tr_write(void* /*user*/, const void* /*src*/,
 babe_kv_status host_io_reader::tr_read(void* user, void* dst, uint64_t n) noexcept {
   auto* r = static_cast<host_io_reader*>(user);
   return callback(r->last_error_, [&]() -> babe_kv_status {
-    if (!fits_size(n) || (dst == nullptr && n > 0)) {
+    if (dst == nullptr && n == 0) {
+      r->io_->commit_point();  // the plugin's commit point (docs/abi.md "State I/O")
+      return BABE_KV_OK;
+    }
+    if (!fits_size(n) || dst == nullptr) {
       throw error(errc::invalid_arg, "io read: bad arguments");
     }
     r->io_->read_to(dst, static_cast<size_t>(n));
@@ -707,12 +711,23 @@ c_io_reader::c_io_reader(const babe_kv_io* io)
 }
 
 void c_io_reader::read_to(void* dst, size_t n) {
+  if (n == 0) {
+    return;  // a 0-byte read with dst == NULL would be the commit point
+  }
   const babe_kv_status st = io_.read(io_.user, dst, n);
   if (st < 0) {
     throw error(to_errc(st), "host io: read of " + std::to_string(n) + " bytes failed (" +
                                  std::string(status_name(st)) + ")");
   }
   n_ += n;
+}
+
+void c_io_reader::commit_point() {
+  const babe_kv_status st = io_.read(io_.user, nullptr, 0);
+  if (st < 0) {
+    throw error(to_errc(st), "host io: the commit point was refused (" +
+                                 std::string(status_name(st)) + ")");
+  }
 }
 
 shift_fn make_shift_fn(const babe_kv_shift_cb* cb) {

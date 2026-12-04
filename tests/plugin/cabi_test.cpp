@@ -202,7 +202,8 @@ TEST(CabiDescriptor, SdkDescriptorsPass) {
   EXPECT_EQ(f.lib, nullptr);
   // the SDK derives the cap-bound pointers from the caps
   const babe_kv_plugin* d = sdk::descriptor<loopback::kv_def>();
-  EXPECT_EQ(d->memory_vtbl->state_write, nullptr);  // no CAP_STATE_IO
+  EXPECT_NE(d->memory_vtbl->state_write, nullptr);  // CAP_STATE_IO (M7)
+  EXPECT_NE(d->memory_vtbl->state_size, nullptr);
   EXPECT_NE(d->memory_vtbl->init_ubatches, nullptr);
   EXPECT_EQ(d->mctx_vtbl->get_rs, nullptr);  // no CAP_RECURRENT
   EXPECT_NE(sdk::descriptor<probe_def>()->memory_vtbl->state_write, nullptr);
@@ -272,11 +273,15 @@ TEST(CabiDescriptor, RequiredPointersAndCapConsistency) {  // PL-05
   expect([](desc_copy& x) { x.m.seq_cp = nullptr; }, "capability SEQ_CP is set but seq_cp");
   expect([](desc_copy& x) { x.m.seq_div = nullptr; }, "SEQ_ADD is set but seq_div");
   expect([](desc_copy& x) { x.c.get_kv = nullptr; }, "is set but get_kv is NULL");
-  expect([](desc_copy& x) { x.d.caps |= BABE_KV_CAP_STATE_IO; },
+  expect([](desc_copy& x) { x.m.state_write = nullptr; },
          "capability STATE_IO is set but state_write is NULL");
+  expect([](desc_copy& x) { x.m.state_read = nullptr; },
+         "capability STATE_IO is set but state_read is NULL");
   expect([](desc_copy& x) { x.d.caps |= BABE_KV_CAP_RECURRENT; }, "RECURRENT is set but");
   // function without capability
   expect([](desc_copy& x) { x.d.caps &= ~BABE_KV_CAP_SHIFT; }, "init_update is set without");
+  expect([](desc_copy& x) { x.d.caps &= ~BABE_KV_CAP_STATE_IO; },
+         "state_write is set without capability STATE_IO");
   expect([](desc_copy& x) { x.d.caps &= ~BABE_KV_CAP_COMPOSABLE; },
          "init_ubatches is set without capability COMPOSABLE");
   expect([](desc_copy& x) { x.d.caps &= ~(BABE_KV_CAP_ATTN_FULL | BABE_KV_CAP_ATTN_SWA); },
@@ -471,11 +476,13 @@ TEST(CabiErrors, StateIoThroughTheAbi) {  // PL-15 (io); the state format itself
   const std::vector<std::byte> few(w.data().begin(), w.data().begin() + 5);
   buffer_reader short_r(few);
   EXPECT_EQ(code_of([&] { mem->state_read(short_r); }), errc::io);
-  // the loopback kv has no CAP_STATE_IO (M7): the host refuses
+  // the loopback kv has CAP_STATE_IO since M7 (the payload itself:
+  // loopback_test.cpp, PL-02)
   const auto lb = make_plugin_factory(sdk::descriptor<loopback::kv_def>(), nullptr, "in-process")
                       .create(model_memory_spec::transformer(1, 2, 4), f32_params());
-  EXPECT_EQ(code_of([&] { lb->state_write(w); }), errc::unsupported);
-  EXPECT_EQ(code_of([&] { static_cast<void>(lb->state_size(-1, state_all)); }), errc::unsupported);
+  buffer_writer lw;
+  lb->state_write(lw);
+  EXPECT_EQ(lb->state_size(-1, state_all), lw.n_bytes());
 }
 
 TEST(CabiErrors, ThrowingShiftFunction) {  // PL-15 (shift)
@@ -582,8 +589,17 @@ TEST(CabiErrors, MissingCapabilitiesAreUnsupportedOnTheHost) {
   x.m.init_update = nullptr;
   x.m.get_can_shift = nullptr;
   x.m.init_ubatches = nullptr;
+  x.m.state_write = nullptr;
+  x.m.state_read = nullptr;
+  x.m.state_size = nullptr;
   const auto mem = make_plugin_factory(&x.d, nullptr, "in-process")
                        .create(model_memory_spec::transformer(1, 2, 4), f32_params());
+  buffer_writer w;
+  EXPECT_EQ(code_of([&] { mem->state_write(w); }), errc::unsupported);
+  EXPECT_EQ(code_of([&] { static_cast<void>(mem->state_size(-1, state_all)); }), errc::unsupported);
+  const std::vector<std::byte> none;
+  buffer_reader r(none);
+  EXPECT_EQ(code_of([&] { mem->state_read(r); }), errc::unsupported);
   EXPECT_EQ(code_of([&] { mem->seq_cp(0, 0, 0, -1); }), errc::unsupported);
   EXPECT_EQ(code_of([&] { mem->seq_add(0, 0, -1, 1); }), errc::unsupported);  // C-09
   EXPECT_EQ(code_of([&] { mem->seq_div(0, 0, -1, 2); }), errc::unsupported);

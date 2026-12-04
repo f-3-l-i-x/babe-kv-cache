@@ -14,8 +14,13 @@
 // into its slot cells (cpy_k / cpy_v, converted to the cache dtype like
 // ggml_set_rows) and exposes the cells [0, n_kv) of a stream as views in
 // ggml's stride convention (get_k / get_v). Copies between streams
-// (seq_cp) happen immediately. The state I/O (M7) is declared but not
-// functional yet (error(unsupported)).
+// (seq_cp) happen immediately.
+//
+// State (M7, payload "babe.kv.1", docs/state-format.md): per stream the
+// cells (position, sequence ids) and per layer the K rows and V rows (or
+// transposed V elements) of those cells, like llama_kv_cache::state_write.
+// state_read reads and checks the complete payload before it changes
+// anything, so a failed read leaves the cache unchanged (S-44).
 #pragma once
 
 #include <babe_kv/batch_allocr.hpp>
@@ -28,6 +33,7 @@
 #include <babe_kv/tensor.hpp>
 #include <babe_kv/types.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <iosfwd>
@@ -190,6 +196,11 @@ class BABE_KV_EXPORT kv_cache final : public memory_i, public detail::composable
   void validate_ubatch(const ubatch& ub) const;
   void validate_positions(std::span<const ubatch> ubatches) const;  // S-29
   void seq_rm_impl(seq_id_t seq, pos_t p0, pos_t p1);
+  /// state_read: copies the staged K/V of a stream block into the cells idxs
+  /// of stream s (k: per layer rows; v: rows or [n_embd_v_gqa][n] elements).
+  void write_state_rows(uint32_t s, std::span<const uint32_t> idxs,
+                        const std::vector<std::vector<std::byte>>& k,
+                        const std::vector<std::vector<std::byte>>& v) noexcept;
   void move_head_back(uint32_t stream, uint32_t new_head) noexcept;
   void sync_swa_floors() noexcept;
   memory_context_ptr make_batch_context(std::span<const ubatch> ubatches,

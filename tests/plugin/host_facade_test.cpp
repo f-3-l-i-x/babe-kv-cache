@@ -332,11 +332,12 @@ TEST(HostFacade, ErrorsAreStatusesWithMessages) {
   babe_kv_decode_end(nullptr);
   babe_kv_destroy(nullptr);
   babe_kv_registry_destroy(nullptr);
-  // state I/O of the built-in kv arrives with M7
+  // a failing C sink is an E_IO status; a NULL io is E_INVALID or E_ABI
   babe_kv_io io{};
   io.struct_size = sizeof(io);
-  io.write = [](void*, const void*, uint64_t) -> babe_kv_status { return BABE_KV_OK; };
-  EXPECT_EQ(babe_kv_state_write(h, &io, -1, BABE_KV_STATE_ALL, &err), BABE_KV_E_UNSUPPORTED);
+  io.write = [](void*, const void*, uint64_t) -> babe_kv_status { return BABE_KV_E_IO; };
+  EXPECT_EQ(babe_kv_state_write(h, &io, -1, BABE_KV_STATE_ALL, &err), BABE_KV_E_IO);
+  EXPECT_NE(babe_kv_state_write(h, nullptr, -1, BABE_KV_STATE_ALL, &err), BABE_KV_OK);
   // an error buffer that is too small for a message stays untouched
   babe_kv_error tiny{};
   tiny.struct_size = 4;
@@ -468,10 +469,15 @@ TEST(HostFacade, StateIoThroughCStreams) {
     return BABE_KV_OK;
   };
   ASSERT_EQ(babe_kv_state_write(h, &w, -1, BABE_KV_STATE_ALL, &err), BABE_KV_OK) << err.message;
-  EXPECT_EQ(buf.size(), 20u);
+  // the host envelope around the plugin's 20 payload bytes: header, payload,
+  // trailer (docs/state-format.md)
+  ASSERT_GT(buf.size(), 20u + 12u);
+  EXPECT_EQ(std::memcmp(buf.data(), "BABEKV", 6), 0);
+  const std::string payload(reinterpret_cast<const char*>(buf.data()) + buf.size() - 32, 20);
+  EXPECT_EQ(payload, "host-cb-01234567abcd");
   uint64_t size = 0;
   ASSERT_EQ(babe_kv_state_size(h, -1, BABE_KV_STATE_ALL, &size, &err), BABE_KV_OK);
-  EXPECT_EQ(size, 20u);
+  EXPECT_EQ(size, buf.size());
   struct reader {
     std::vector<unsigned char>* buf;
     size_t at;
@@ -489,9 +495,20 @@ TEST(HostFacade, StateIoThroughCStreams) {
     return BABE_KV_OK;
   };
   ASSERT_EQ(babe_kv_state_read(h, &r, -1, BABE_KV_STATE_ALL, &err), BABE_KV_OK) << err.message;
-  EXPECT_EQ(rd.at, 20u);
-  // a failing C stream is an E_IO status
-  EXPECT_EQ(babe_kv_state_read(h, &r, -1, BABE_KV_STATE_ALL, &err), BABE_KV_E_IO);
+  EXPECT_EQ(rd.at, buf.size());
+  // an exhausted C stream: a truncated state (E_STATE)
+  EXPECT_EQ(babe_kv_state_read(h, &r, -1, BABE_KV_STATE_ALL, &err), BABE_KV_E_STATE);
+  EXPECT_NE(std::string(err.message).find("truncated"), std::string::npos) << err.message;
+  // a damaged trailer: this plugin never reaches a commit point, so the host
+  // checks the trailer afterwards and reports E_STATE
+  buf.back() ^= 0x01U;
+  rd.at = 0;
+  EXPECT_EQ(babe_kv_state_read(h, &r, -1, BABE_KV_STATE_ALL, &err), BABE_KV_E_STATE);
+  EXPECT_NE(std::string(err.message).find("CRC"), std::string::npos) << err.message;
+  // another sequence layout: a whole-memory state into sequence 0
+  buf.back() ^= 0x01U;
+  rd.at = 0;
+  EXPECT_EQ(babe_kv_state_read(h, &r, 0, BABE_KV_STATE_ALL, &err), BABE_KV_E_STATE_MISMATCH);
   babe_kv_destroy(h);
 }
 

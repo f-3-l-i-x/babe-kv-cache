@@ -290,7 +290,13 @@ BABE_KV_HOST_API babe_kv_status babe_kv_seq_pos_range(const babe_kv_handle* h, b
 /* ------------------------------------------------------------------------
  * state and diagnostics */
 
-/* seq -1 = all, flags BABE_KV_STATE_*; needs BABE_KV_CAP_STATE_IO (M7). */
+/* A saved state with the host envelope (docs/state-format.md): header,
+ * payload, trailer (length, CRC-32). seq -1 = the whole memory, flags
+ * BABE_KV_STATE_*; needs BABE_KV_CAP_STATE_IO. state_read may name another
+ * sequence than the one written (both >= 0) and is atomic: on an error
+ * (E_STATE_MISMATCH: other model, format or K/V layout; E_STATE: truncated or
+ * damaged; E_NO_SLOT: no room) the memory is unchanged. state_size is the
+ * exact size state_write produces. */
 BABE_KV_HOST_API babe_kv_status babe_kv_state_write(const babe_kv_handle* h, const babe_kv_io* io,
                                                     babe_kv_seq_id seq, uint32_t flags,
                                                     babe_kv_error* err);

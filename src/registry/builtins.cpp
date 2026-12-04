@@ -37,7 +37,8 @@ void register_builtins(memory_registry& reg) {
   // static capabilities of the implementation; an instance reports the
   // subset for its configuration (attn_full or attn_swa) in memory_info
   kv.caps = cap_attn_full | cap_attn_swa | cap_seq_cp | cap_shift | cap_partial_seq_rm |
-            cap_unified | cap_multi_stream | cap_f16 | cap_q8_0 | cap_seq_add | cap_composable;
+            cap_state_io | cap_unified | cap_multi_stream | cap_f16 | cap_q8_0 | cap_seq_add |
+            cap_composable;
   kv.origin = "builtin";
   kv.state_format_id = "babe.kv.1";
   kv.supports = &kv_supports;

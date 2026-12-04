@@ -1215,15 +1215,21 @@ TEST(KvCacheContext, FailedContextIsInert) {
   EXPECT_EQ(ctx.recr(), nullptr);
 }
 
-TEST(KvCacheContext, StateIoIsNotImplementedYet) {
-  // the data path (cpy_k/cpy_v/get_k/get_v) exists since M5: kv_data_test.cpp
+TEST(KvCacheContext, StateIoOfAnEmptyCache) {
+  // the payload in detail: tests/state (M7)
   kv_cache kv(small_spec(), small_params(16));
+  EXPECT_NE(kv.info().caps & cap_state_io, 0u);
   buffer_writer w;
-  EXPECT_EQ(code_of([&] { kv.state_write(w); }), errc::unsupported);
+  kv.state_write(w);
+  EXPECT_EQ(w.n_bytes(), 4u + 4u);  // n_stream, one empty stream
+  EXPECT_EQ(kv.state_size(), w.n_bytes());
+  buffer_reader r(w.data());
+  kv.state_read(r);
+  EXPECT_EQ(r.n_remaining(), 0u);
   const std::vector<std::byte> none;
-  buffer_reader r(none);
-  EXPECT_EQ(code_of([&] { kv.state_read(r); }), errc::unsupported);
-  EXPECT_EQ(code_of([&] { (void)kv.state_size(); }), errc::unsupported);
+  buffer_reader empty(none);
+  EXPECT_EQ(code_of([&] { kv.state_read(empty); }), errc::io);
+  EXPECT_EQ(code_of([&] { kv.state_write(w, 0, 2); }), errc::invalid_arg);  // unknown flag
 }
 
 // --- diagnostics ------------------------------------------------------------------

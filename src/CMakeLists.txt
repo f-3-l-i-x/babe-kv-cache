@@ -24,6 +24,7 @@ set(BABE_KV_CORE_SOURCES
   core/ops.cpp
   core/params.cpp
   core/q8_0.cpp
+  core/state.cpp
   core/tensor.cpp
   kv/kv_cache.cpp
   kv/kv_cells.cpp

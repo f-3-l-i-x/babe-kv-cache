@@ -9,11 +9,17 @@
 #include <babe_kv/ops.hpp>
 
 #include <algorithm>
+#include <array>
+#include <bit>
+#include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <ostream>
+#include <span>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "digest.hpp"
 
@@ -227,8 +233,8 @@ kv_cache::kv_cache(const model_memory_spec& spec, const memory_params& params,
   info_.origin = "builtin";
   info_.state_format_id = "babe.kv.1";
   info_.kind = memory_kind::attention;
-  info_.caps = cap_seq_cp | cap_shift | cap_partial_seq_rm | cap_unified | cap_multi_stream |
-               cap_f16 | cap_q8_0 | cap_seq_add | cap_composable;
+  info_.caps = cap_seq_cp | cap_shift | cap_partial_seq_rm | cap_state_io | cap_unified |
+               cap_multi_stream | cap_f16 | cap_q8_0 | cap_seq_add | cap_composable;
   info_.caps |= swa_ == swa_type::none ? cap_attn_full : cap_attn_swa;
   info_.n_stream = n_stream_;
   info_.unified = params_.unified;
@@ -1048,24 +1054,461 @@ pos_t kv_cache::seq_pos_max(seq_id_t seq) const {
 }
 
 // ---------------------------------------------------------------------------
-// state (M7)
+// state (payload "babe.kv.1", docs/state-format.md; llama_kv_cache::state_*
+// at 32da68d, verified part 1, 3.17)
 
-void kv_cache::state_write(io_write_i& /*io*/, seq_id_t seq, uint32_t /*flags*/) const {
+namespace {
+
+// Tensor rows are written as they are stored; the format is little-endian.
+static_assert(std::endian::native == std::endian::little,
+              "the state format assumes a little-endian host");
+
+void put_u32(io_write_i& io, uint32_t v) {
+  io.write(&v, sizeof v);
+}
+void put_i32(io_write_i& io, int32_t v) {
+  io.write(&v, sizeof v);
+}
+void put_u64(io_write_i& io, uint64_t v) {
+  io.write(&v, sizeof v);
+}
+uint32_t get_u32(io_read_i& io) {
+  uint32_t v = 0;
+  io.read_to(&v, sizeof v);
+  return v;
+}
+int32_t get_i32(io_read_i& io) {
+  int32_t v = 0;
+  io.read_to(&v, sizeof v);
+  return v;
+}
+uint64_t get_u64(io_read_i& io) {
+  uint64_t v = 0;
+  io.read_to(&v, sizeof v);
+  return v;
+}
+
+[[noreturn]] void state_fail(errc code, const std::string& msg) {
+  throw error(code, "kv_cache::state_read: " + msg);
+}
+
+void check_state_flags(uint32_t flags, const char* what) {
+  if ((flags & ~static_cast<uint32_t>(state_partial_only)) != 0) {
+    throw error(errc::invalid_arg, std::string("kv_cache::") + what + ": unknown state flags " +
+                                       std::to_string(flags));
+  }
+}
+
+// Half-open runs [first, second) of consecutive cell indices.
+using cell_runs = std::vector<std::pair<uint32_t, uint32_t>>;
+
+cell_runs make_runs(std::span<const uint32_t> idxs) {
+  cell_runs runs;
+  for (const uint32_t i : idxs) {
+    if (!runs.empty() && runs.back().second == i) {
+      ++runs.back().second;
+    } else {
+      runs.emplace_back(i, i + 1);
+    }
+  }
+  return runs;
+}
+
+// One stream block of a payload, read completely before anything changes.
+struct staged_block {
+  uint32_t n_cells = 0;
+  std::vector<pos_t> pos;
+  std::vector<std::vector<seq_id_t>> seqs;  // whole state: the cell's ids; sequence state: unused
+  std::vector<std::vector<std::byte>> k;    // per cache layer: n_cells rows
+  std::vector<std::vector<std::byte>> v;    // rows, or with v_trans [n_embd_v_gqa][n_cells] elements
+};
+
+// true if some sequence holds a position twice in the cells (merged by
+// seq_add / seq_div before the state was written, S-24)
+std::vector<seq_id_t> merged_seqs(const std::vector<pos_t>& pos,
+                                  const std::vector<std::vector<seq_id_t>>& seqs) {
+  std::vector<std::pair<seq_id_t, pos_t>> pairs;
+  for (size_t i = 0; i < pos.size(); ++i) {
+    for (const seq_id_t s : seqs[i]) {
+      pairs.emplace_back(s, pos[i]);
+    }
+  }
+  std::sort(pairs.begin(), pairs.end());
+  std::vector<seq_id_t> out;
+  for (size_t i = 1; i < pairs.size(); ++i) {
+    if (pairs[i] == pairs[i - 1] && (out.empty() || out.back() != pairs[i].first)) {
+      out.push_back(pairs[i].first);
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+void kv_cache::state_write(io_write_i& io, seq_id_t seq, uint32_t flags) const {
   if (seq != -1) {
     check_seq(seq, "state_write");
   }
+  check_state_flags(flags, "state_write");
   if (has_pending_shift()) {
     throw error(errc::pending_update,
                 "kv_cache::state_write: a K-shift is pending; run init_update().apply() first");
   }
-  throw error(errc::unsupported, "kv_cache::state_write: state I/O is not implemented yet (M7)");
+  // partial_only names the SWA part; a cache without a window has none and
+  // writes nothing (llama_kv_cache::state_write, verified part 1, 3.17)
+  if ((flags & state_partial_only) != 0 && swa_ == swa_type::none) {
+    return;
+  }
+  put_u32(io, n_stream_);
+  for (uint32_t s = 0; s < n_stream_; ++s) {
+    const kv_cells& cells = v_cells_[s];
+    std::vector<uint32_t> idxs;
+    const bool own = seq == -1 || seq_to_stream_[static_cast<size_t>(seq)] == s;
+    const pos_t p_max = seq == -1 || !own ? -1 : cells.seq_pos_max(seq);
+    const uint32_t end = own ? cells.used_max_p1() : 0;
+    for (uint32_t i = 0; i < end; ++i) {
+      if (cells.is_empty(i)) {
+        continue;
+      }
+      if (seq != -1) {
+        // a sequence state keeps only the cells inside the window of its
+        // last position (no +1, unlike find_slot; verified part 1, 3.15)
+        if (!cells.seq_has(i, seq) || is_masked_swa(n_swa_, swa_, cells.pos_get(i), p_max)) {
+          continue;
+        }
+      }
+      idxs.push_back(i);
+    }
+    put_u32(io, static_cast<uint32_t>(idxs.size()));
+    if (idxs.empty()) {
+      continue;
+    }
+    // meta: per cell pos, n_seq_id, seq ids (a sequence state: only seq)
+    std::vector<seq_id_t> ids;
+    for (const uint32_t i : idxs) {
+      ids.clear();
+      if (seq == -1) {
+        cells.seq_get_all(i).for_each([&](seq_id_t q) { ids.push_back(q); });
+      } else {
+        ids.push_back(seq);
+      }
+      put_i32(io, cells.pos_get(i));
+      put_u32(io, static_cast<uint32_t>(ids.size()));
+      for (const seq_id_t q : ids) {
+        put_i32(io, q);
+      }
+    }
+    // data: v_trans, n_layer, n_rot_k, n_rot_v (babe has no K/V rotation, S-34)
+    const cell_runs runs = make_runs(idxs);
+    put_u32(io, params_.v_trans ? 1U : 0U);
+    put_u32(io, static_cast<uint32_t>(layers_.size()));
+    put_u32(io, 0);
+    put_u32(io, 0);
+    for (const layer& l : layers_) {
+      const tensor_view t = l.k.stream(s);
+      const uint64_t row = row_bytes(params_.type_k, spec_.n_embd_k_gqa(l.il));
+      put_i32(io, static_cast<int32_t>(params_.type_k));
+      put_u64(io, row);
+      for (const auto& [a, b] : runs) {
+        io.write(static_cast<const std::byte*>(t.data) + a * t.nb[1], (b - a) * t.nb[1]);
+      }
+    }
+    for (const layer& l : layers_) {
+      const tensor_view t = l.v.stream(s);
+      const uint32_t n_embd_v = spec_.n_embd_v_gqa(l.il);
+      put_i32(io, static_cast<int32_t>(params_.type_v));
+      if (!params_.v_trans) {
+        put_u64(io, row_bytes(params_.type_v, n_embd_v));
+        for (const auto& [a, b] : runs) {
+          io.write(static_cast<const std::byte*>(t.data) + a * t.nb[1], (b - a) * t.nb[1]);
+        }
+        continue;
+      }
+      // transposed: element size, n_embd_v_gqa(il) (not the padded maximum,
+      // S-35), then per dimension the elements of every run
+      put_u32(io, static_cast<uint32_t>(t.nb[0]));
+      put_u32(io, n_embd_v);
+      for (uint32_t j = 0; j < n_embd_v; ++j) {
+        const std::byte* dim = static_cast<const std::byte*>(t.data) + j * t.nb[1];
+        for (const auto& [a, b] : runs) {
+          io.write(dim + a * t.nb[0], (b - a) * t.nb[0]);
+        }
+      }
+    }
+  }
 }
 
-void kv_cache::state_read(io_read_i& /*io*/, seq_id_t seq, uint32_t /*flags*/) {
+void kv_cache::state_read(io_read_i& io, seq_id_t seq, uint32_t flags) {
   if (seq != -1) {
     check_seq(seq, "state_read");
   }
-  throw error(errc::unsupported, "kv_cache::state_read: state I/O is not implemented yet (M7)");
+  check_state_flags(flags, "state_read");
+  if ((flags & state_partial_only) != 0 && swa_ == swa_type::none) {
+    io.commit_point();  // empty payload, nothing changes
+    return;
+  }
+
+  // 1. read and check the whole payload; nothing changes yet
+  const bool whole = seq == -1;
+  const uint32_t n_stream_saved = get_u32(io);
+  if (whole && n_stream_saved != n_stream_) {
+    state_fail(errc::state_mismatch, "the state has " + std::to_string(n_stream_saved) +
+                                         " streams, this cache " + std::to_string(n_stream_));
+  }
+  if (n_stream_saved == 0 || n_stream_saved > static_cast<uint32_t>(max_seq)) {
+    state_fail(errc::state_format, "stream count " + std::to_string(n_stream_saved));
+  }
+  std::vector<staged_block> blocks(whole ? n_stream_ : 1);
+  bool have_block = false;
+  for (uint32_t s = 0; s < n_stream_saved; ++s) {
+    const uint32_t n = get_u32(io);
+    if (n == 0) {
+      continue;
+    }
+    if (!whole && have_block) {
+      state_fail(errc::state_format, "a sequence state holds cells in several streams");
+    }
+    if (n > kv_size_) {
+      state_fail(errc::no_slot, std::to_string(n) + " cells do not fit into " +
+                                    std::to_string(kv_size_) + " cells per stream");
+    }
+    have_block = true;
+    staged_block& b = blocks[whole ? s : 0];
+    b.n_cells = n;
+    b.pos.resize(n);
+    if (whole) {
+      b.seqs.resize(n);
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+      const pos_t p = get_i32(io);
+      if (p < 0 || p > max_pos) {
+        state_fail(errc::state_format, "cell position " + std::to_string(p));
+      }
+      b.pos[i] = p;
+      const uint32_t n_seq = get_u32(io);
+      if (!whole) {
+        if (n_seq != 1) {
+          state_fail(errc::state_format,
+                     "a cell of a sequence state has " + std::to_string(n_seq) + " sequence ids");
+        }
+        const seq_id_t q = get_i32(io);  // the saved id; the target is seq
+        if (q < 0 || q >= max_seq) {
+          state_fail(errc::state_format, "sequence id " + std::to_string(q));
+        }
+        continue;
+      }
+      if (n_seq == 0 || n_seq > params_.n_seq_max) {
+        state_fail(errc::state_format,
+                   "a cell has " + std::to_string(n_seq) + " sequence ids (n_seq_max " +
+                       std::to_string(params_.n_seq_max) + ")");
+      }
+      auto& ids = b.seqs[i];
+      for (uint32_t k = 0; k < n_seq; ++k) {
+        const seq_id_t q = get_i32(io);
+        if (q < 0 || static_cast<uint32_t>(q) >= params_.n_seq_max) {
+          state_fail(errc::state_format, "sequence id " + std::to_string(q) + " outside [0, " +
+                                             std::to_string(params_.n_seq_max) + ")");
+        }
+        if (seq_to_stream_[static_cast<size_t>(q)] != s) {
+          state_fail(errc::state_format, "sequence " + std::to_string(q) +
+                                             " stored in stream " + std::to_string(s) +
+                                             " (I5)");
+        }
+        if (std::find(ids.begin(), ids.end(), q) != ids.end()) {
+          state_fail(errc::state_format, "a cell repeats sequence id " + std::to_string(q));
+        }
+        ids.push_back(q);
+      }
+    }
+    // data header
+    const uint32_t v_trans = get_u32(io);
+    const uint32_t n_layer = get_u32(io);
+    const uint32_t n_rot_k = get_u32(io);
+    const uint32_t n_rot_v = get_u32(io);
+    if (v_trans != (params_.v_trans ? 1U : 0U)) {
+      state_fail(errc::state_mismatch, "V layout differs (v_trans " + std::to_string(v_trans) +
+                                           ")");
+    }
+    if (n_layer != layers_.size()) {
+      state_fail(errc::state_mismatch, "the state has " + std::to_string(n_layer) +
+                                           " layers, this cache " +
+                                           std::to_string(layers_.size()));
+    }
+    if (n_rot_k != 0 || n_rot_v != 0) {
+      state_fail(errc::state_mismatch, "K/V rotation is not supported (S-34)");
+    }
+    b.k.resize(layers_.size());
+    b.v.resize(layers_.size());
+    for (size_t li = 0; li < layers_.size(); ++li) {
+      const int32_t il = layers_[li].il;
+      const int32_t type = get_i32(io);
+      const uint64_t row = get_u64(io);
+      const size_t want = row_bytes(params_.type_k, spec_.n_embd_k_gqa(il));
+      if (type != static_cast<int32_t>(params_.type_k) || row != want) {
+        state_fail(errc::state_mismatch, "layer " + std::to_string(il) + ": K type " +
+                                             std::to_string(type) + " row " + std::to_string(row) +
+                                             ", expected " +
+                                             std::to_string(static_cast<int32_t>(params_.type_k)) +
+                                             " row " + std::to_string(want));
+      }
+      b.k[li].resize(want * n);
+      io.read_to(b.k[li].data(), b.k[li].size());
+    }
+    for (size_t li = 0; li < layers_.size(); ++li) {
+      const int32_t il = layers_[li].il;
+      const uint32_t n_embd_v = spec_.n_embd_v_gqa(il);
+      const int32_t type = get_i32(io);
+      if (type != static_cast<int32_t>(params_.type_v)) {
+        state_fail(errc::state_mismatch, "layer " + std::to_string(il) + ": V type " +
+                                             std::to_string(type) + ", expected " +
+                                             std::to_string(static_cast<int32_t>(params_.type_v)));
+      }
+      size_t bytes = 0;
+      if (!params_.v_trans) {
+        const uint64_t row = get_u64(io);
+        const size_t want = row_bytes(params_.type_v, n_embd_v);
+        if (row != want) {
+          state_fail(errc::state_mismatch, "layer " + std::to_string(il) + ": V row " +
+                                               std::to_string(row) + ", expected " +
+                                               std::to_string(want));
+        }
+        bytes = want * n;
+      } else {
+        const uint32_t el = get_u32(io);
+        const uint32_t n_embd = get_u32(io);
+        const size_t want_el = layers_[li].v.view().nb[0];
+        if (el != want_el || n_embd != n_embd_v) {
+          state_fail(errc::state_mismatch, "layer " + std::to_string(il) + ": transposed V " +
+                                               std::to_string(n_embd) + " x " +
+                                               std::to_string(el) + " B, expected " +
+                                               std::to_string(n_embd_v) + " x " +
+                                               std::to_string(want_el) + " B");
+        }
+        bytes = static_cast<size_t>(n_embd_v) * n * want_el;
+      }
+      b.v[li].resize(bytes);
+      io.read_to(b.v[li].data(), b.v[li].size());
+    }
+  }
+
+  // 2. place the cells (on the live metadata, undone on any error), pass the
+  //    commit point, then write the data
+  if (whole) {
+    std::vector<kv_cells> next(n_stream_);
+    for (uint32_t s = 0; s < n_stream_; ++s) {
+      kv_cells& c = next[s];
+      c.resize(kv_size_);
+      const staged_block& b = blocks[s];
+      for (uint32_t i = 0; i < b.n_cells; ++i) {
+        c.pos_set(i, b.pos[i]);
+        for (const seq_id_t q : b.seqs[i]) {
+          c.seq_add(i, q);
+        }
+      }
+      for (const seq_id_t q : merged_seqs(b.pos, b.seqs)) {
+        c.seq_mark_merged(q);
+      }
+    }
+    io.commit_point();
+    // like llama.cpp: clear(true), then the cells from index 0 of every stream
+    clear(true);
+    v_cells_ = std::move(next);
+    for (uint32_t s = 0; s < n_stream_; ++s) {
+      if (blocks[s].n_cells == 0) {
+        continue;
+      }
+      std::vector<uint32_t> idxs(blocks[s].n_cells);
+      for (uint32_t i = 0; i < blocks[s].n_cells; ++i) {
+        idxs[i] = i;
+      }
+      write_state_rows(s, idxs, blocks[s].k, blocks[s].v);
+    }
+    ++gen_;
+    return;
+  }
+
+  const uint32_t strm = seq_to_stream_[static_cast<size_t>(seq)];
+  const kv_cells saved_cells = v_cells_[strm];
+  const std::vector<uint32_t> saved_heads = v_heads_;
+  const std::vector<pos_t> saved_floors = swa_floor_;
+  const uint64_t saved_gen = gen_;
+  std::vector<uint32_t> idxs;
+  try {
+    // the target sequence is cleared first, also for an empty state (S-44)
+    seq_rm_impl(seq, 0, pos_inf);
+    sync_swa_floors();
+    ++gen_;
+    const staged_block& b = blocks[0];
+    if (b.n_cells > 0) {
+      const std::vector<int32_t> n_seq_id(b.n_cells, 1);
+      const std::vector<const seq_id_t*> seq_ids(b.n_cells, &seq);
+      const std::array<seq_id_t, 1> unq{seq};
+      ubatch ub;
+      ub.n_tokens = b.n_cells;
+      ub.n_seq_tokens = b.n_cells;
+      ub.n_seqs = 1;
+      ub.n_seqs_unq = 1;
+      ub.equal_seqs = true;
+      ub.pos = b.pos;
+      ub.n_seq_id = n_seq_id;
+      ub.seq_id = seq_ids;
+      ub.seq_id_unq = unq;
+      const slot_info sinfo = find_slot(ub, false);
+      if (sinfo.empty()) {
+        state_fail(errc::no_slot, "no room for the " + std::to_string(b.n_cells) +
+                                      " cells of the state in stream " + std::to_string(strm));
+      }
+      apply_ubatch(sinfo, ub);
+      std::vector<std::vector<seq_id_t>> one(b.n_cells, std::vector<seq_id_t>{seq});
+      if (!merged_seqs(b.pos, one).empty()) {
+        v_cells_[strm].seq_mark_merged(seq);
+      }
+      idxs = sinfo.idxs[0];
+    }
+    io.commit_point();
+  } catch (...) {
+    v_cells_[strm] = saved_cells;
+    v_heads_ = saved_heads;
+    swa_floor_ = saved_floors;
+    gen_ = saved_gen;
+    throw;
+  }
+  if (!idxs.empty()) {
+    write_state_rows(strm, idxs, blocks[0].k, blocks[0].v);
+  }
+}
+
+void kv_cache::write_state_rows(uint32_t s, std::span<const uint32_t> idxs,
+                                const std::vector<std::vector<std::byte>>& k,
+                                const std::vector<std::vector<std::byte>>& v) noexcept {
+  const size_t n = idxs.size();
+  for (size_t li = 0; li < layers_.size(); ++li) {
+    const layer& l = layers_[li];
+    const tensor_view tk = l.k.stream(s);
+    const size_t k_row = tk.nb[1];
+    for (size_t c = 0; c < n; ++c) {
+      std::memcpy(static_cast<std::byte*>(tk.data) + idxs[c] * k_row, k[li].data() + c * k_row,
+                  k_row);
+    }
+    const tensor_view tv = l.v.stream(s);
+    if (!params_.v_trans) {
+      const size_t v_row = tv.nb[1];
+      for (size_t c = 0; c < n; ++c) {
+        std::memcpy(static_cast<std::byte*>(tv.data) + idxs[c] * v_row, v[li].data() + c * v_row,
+                    v_row);
+      }
+      continue;
+    }
+    const size_t es = tv.nb[0];
+    const uint32_t n_embd_v = spec_.n_embd_v_gqa(l.il);
+    for (uint32_t j = 0; j < n_embd_v; ++j) {
+      std::byte* dim = static_cast<std::byte*>(tv.data) + j * tv.nb[1];
+      const std::byte* src = v[li].data() + static_cast<size_t>(j) * n * es;
+      for (size_t c = 0; c < n; ++c) {
+        std::memcpy(dim + idxs[c] * es, src + c * es, es);
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

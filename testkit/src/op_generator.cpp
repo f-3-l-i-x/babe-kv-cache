@@ -91,6 +91,16 @@ void apply_to_model(shadow_kv& m, const op& o) {
     case op::kind::clear:
       m.clear(o.data);
       return;
+    case op::kind::state_rt:
+      m.state_roundtrip(o.seq, o.dst, o.partial, o.arg);
+      return;
+    case op::kind::checkpoint:
+      if (o.restore) {
+        m.checkpoint_load(o.arg, o.dst);
+      } else {
+        m.checkpoint_save(o.arg, o.seq, o.partial);
+      }
+      return;
   }
 }
 
@@ -417,9 +427,45 @@ class generator {
     }
   }
 
+  // state_rt: whole (dst -1) or a sequence into itself or another one;
+  // invalid: a bad id, or whole and sequence mixed up; some blobs corrupted
+  op make_state_rt() {
+    const bool partial = r_.percent(25);
+    const int32_t corrupt = r_.percent(10) ? static_cast<int32_t>(1 + r_.below(2)) : 0;
+    if (r_.percent(opt_.pct_invalid)) {
+      if (r_.percent(50)) {
+        return op::state_rt_op(invalid_seq(), any_seq(), partial, corrupt);
+      }
+      return op::state_rt_op(busy_seq(), r_.percent(50) ? invalid_seq() : -1, partial, corrupt);
+    }
+    if (r_.percent(30)) {
+      return op::state_rt_op(-1, -1, partial, corrupt);
+    }
+    const seq_id_t s = busy_seq();
+    return op::state_rt_op(s, r_.percent(50) ? s : any_seq(), partial, corrupt);
+  }
+
+  // checkpoint: save into one of 3 slots, or restore a slot
+  op make_ckpt() {
+    const auto slot = static_cast<int32_t>(r_.below(3));
+    const shadow_state* st = m_.checkpoint(slot);
+    if (st == nullptr || r_.percent(50)) {
+      const bool partial = r_.percent(25);
+      if (r_.percent(opt_.pct_invalid)) {
+        return op::ckpt_save(invalid_seq(), slot, partial);
+      }
+      return op::ckpt_save(r_.percent(20) ? -1 : busy_seq(), slot, partial);
+    }
+    if (r_.percent(opt_.pct_invalid)) {
+      return op::ckpt_load(slot, st->seq == -1 ? any_seq() : (r_.percent(50) ? -1 : invalid_seq()));
+    }
+    return op::ckpt_load(slot, st->seq == -1 ? -1 : (r_.percent(60) ? st->seq : any_seq()));
+  }
+
   void random_step() {
-    std::array<uint32_t, 8> w{opt_.w_decode, opt_.w_rm,  opt_.w_cp,     opt_.w_keep,
-                              opt_.w_add,    opt_.w_div, opt_.w_update, opt_.w_clear};
+    std::array<uint32_t, 10> w{opt_.w_decode, opt_.w_rm,     opt_.w_cp,    opt_.w_keep,
+                               opt_.w_add,    opt_.w_div,    opt_.w_update, opt_.w_clear,
+                               opt_.w_state,  opt_.w_ckpt};
     if (fill() > 0.75) {
       w[1] *= 3;  // keep the cache from staying full
     }
@@ -455,8 +501,14 @@ class generator {
         emit(op::update_op(with_fn, apply));
         return;
       }
-      default:
+      case 7:
         emit(op::clear_op(r_.percent(50)));
+        return;
+      case 8:
+        emit(make_state_rt());
+        return;
+      default:
+        emit(make_ckpt());
         return;
     }
   }
