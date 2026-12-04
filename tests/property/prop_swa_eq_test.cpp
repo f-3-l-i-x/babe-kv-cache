@@ -5,6 +5,10 @@
 // of a sequence than it has, its invariants (I7) hold after every decode,
 // and the SWA child really reuses cells (its size is far below the history).
 //
+// Random sessions also give two sequences a common history (seq_cp, then
+// tokens that belong to both) in unified caches, so that the SWA child reuses
+// cells that several sequences share; the test counts such reuses.
+//
 // Sessions continue a sequence only while policies::can_reuse_prefix holds;
 // otherwise the window lost what the next token needs and the sequence is
 // re-processed from the start (what prompt_cache_reuse does without a
@@ -13,6 +17,8 @@
 
 #include <babe_kv/kv_cache.hpp>
 #include <babe_kv/kv_cache_iswa.hpp>
+#include <babe_kv/kv_cells.hpp>
+#include <babe_kv/types.hpp>
 #include <babe_kv_ref/toy_transformer.hpp>
 #include <babe_kv_testkit/env.hpp>
 #include <babe_kv_testkit/rng.hpp>
@@ -21,6 +27,7 @@
 #include <cstdint>
 #include <iostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "eq_session.hpp"
@@ -127,11 +134,26 @@ TEST(PSwa2, PromptCacheReusesOrReprocesses) {
   }
 }
 
+/// (cell, position) of every SWA cell of stream 0 that both a and b hold.
+std::vector<std::pair<uint32_t, pos_t>> shared_swa_cells(eq_session& s, seq_id_t a, seq_id_t b) {
+  const kv_cache& w = *dynamic_cast<kv_cache_iswa&>(s.mem()).get_swa();
+  const kv_cells& c = w.cells(0);
+  std::vector<std::pair<uint32_t, pos_t>> out;
+  for (uint32_t i = 0; i < c.size(); ++i) {
+    if (!c.is_empty(i) && c.seq_has(i, a) && c.seq_has(i, b)) {
+      out.emplace_back(i, c.pos_get(i));
+    }
+  }
+  return out;
+}
+
 TEST(PSwa2, RandomSessionsEqualForwardFull) {
   const uint32_t n_cases = std::max<uint32_t>(1, testkit::env_iters() / 8);
   const uint64_t base = testkit::env_seed();
   uint64_t decodes = 0;
   uint64_t reprocessed = 0;
+  uint64_t shared_decodes = 0;
+  uint64_t shared_swa_reuse = 0;  // shared SWA cells that took a new token
   for (uint32_t ci = 0; ci < n_cases; ++ci) {
     const uint64_t seed = base + ci;
     testkit::rng r(seed ^ 0x51DE5A5A51DE5A5AULL);
@@ -156,7 +178,7 @@ TEST(PSwa2, RandomSessionsEqualForwardFull) {
     eq_session s(m, cs);
     const auto n = static_cast<seq_id_t>(cs.n_seq_max);
     for (uint32_t step = 0; step < 16; ++step) {
-      const uint32_t what = r.below(10);
+      const uint32_t what = r.below(14);
       const auto a = static_cast<seq_id_t>(r.below(cs.n_seq_max));
       const auto b = static_cast<seq_id_t>(r.below(cs.n_seq_max));
       if (what < 6) {
@@ -186,16 +208,43 @@ TEST(PSwa2, RandomSessionsEqualForwardFull) {
         if (a != b) {
           s.cp(a, b);
         }
-      } else {
+      } else if (what < 10) {
         s.keep(a);
+      } else if (cs.unified && n >= 2) {
+        // a common history: c becomes a copy of a, then tokens of both
+        const auto c = static_cast<seq_id_t>(
+            (static_cast<uint32_t>(a) + 1 + r.below(cs.n_seq_max - 1)) % cs.n_seq_max);
+        if (!s.continuable(a)) {
+          s.rm_tail(a, 0);
+          ++reprocessed;
+        }
+        const auto room = static_cast<uint32_t>(max_hist - s.history(a).size());
+        if (room == 0) {
+          s.rm_tail(a, 0);
+          continue;
+        }
+        s.cp(a, c);
+        const std::vector<std::pair<uint32_t, pos_t>> before = shared_swa_cells(s, a, c);
+        s.decode_shared(
+            {a, c},
+            tokens(1 + r.below(std::min<uint32_t>(room, 12)), static_cast<uint32_t>(r.next())),
+            1 + r.below(cs.n_ubatch));
+        ++shared_decodes;
+        const kv_cells& cells = dynamic_cast<kv_cache_iswa&>(s.mem()).get_swa()->cells(0);
+        for (const auto& [i, p] : before) {
+          shared_swa_reuse += !cells.is_empty(i) && cells.pos_get(i) != p ? 1U : 0U;
+        }
+        check_swa_child(s, cs);
       }
       ASSERT_LE(s.error(), cs.layout.tol()) << "step " << step;
     }
   }
   std::cout << "[ property ] PSwa2: " << n_cases << " cases, " << decodes << " compared decodes, "
-            << reprocessed << " sequences re-processed\n";
+            << shared_decodes << " shared decodes, " << shared_swa_reuse
+            << " shared SWA cells reused, " << reprocessed << " sequences re-processed\n";
   if (n_cases >= 20) {
     EXPECT_GT(reprocessed, 0U);
+    EXPECT_GT(shared_swa_reuse, 0U);  // the equivalence covers reused shared SWA cells
   }
 }
 

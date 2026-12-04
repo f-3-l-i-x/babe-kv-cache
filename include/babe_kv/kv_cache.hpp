@@ -123,6 +123,8 @@ class BABE_KV_EXPORT kv_cache final : public memory_i, public detail::composable
                                                         uint32_t flags) override;
   /// Applies a stage of this cache (state_read after its commit point).
   [[nodiscard]] bool commit_state_read(detail::state_stage& stage) noexcept override;
+  /// Every occupied cell has shift 0.
+  [[nodiscard]] bool pending_shift_is_noop() const noexcept override;
 
   // --- llama-like internals (public for contexts, composites, white-box tests)
   /// Simulates placing every ubatch (find_slot + apply_ubatch), then restores

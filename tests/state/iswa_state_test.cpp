@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <set>
 #include <span>
 #include <string>
@@ -259,6 +260,48 @@ TEST(IswaState, PartialReadRestoresTheWindowAndTruncatesTheBase) {
   }
 }
 
+TEST(IswaState, PartialReadNeedsTheBaseChildUpToTheRestoredPosition) {  // S-63
+  for (const bool unified : {true, false}) {
+    SCOPED_TRACE(unified ? "unified" : "streams");
+    const memory_params p = iswa_state_params(64, 2, unified);
+    kv_cache_iswa m(iswa_state_spec(), p);
+    decode_iswa(m, 0, 0, 12);
+    const std::vector<std::byte> ckpt = write_payload(m, 0, state_partial_only);  // 8..11
+    const std::vector<std::byte> all = write_payload(m, -1, state_partial_only);
+    const auto refused = [&](seq_id_t dst, const std::vector<std::byte>& payload,
+                             const std::string& what) {
+      const uint64_t d0 = m.state_digest();
+      const uint64_t db = m.get_base()->state_digest();
+      const uint64_t ds = m.get_swa()->state_digest();
+      buffer_reader r(payload);
+      EXPECT_EQ(code_of([&] { m.state_read(r, dst, state_partial_only); }), errc::state_mismatch)
+          << what;
+      EXPECT_EQ(m.state_digest(), d0) << what;
+      EXPECT_EQ(m.get_base()->state_digest(), db) << what;
+      EXPECT_EQ(m.get_swa()->state_digest(), ds) << what;
+    };
+    refused(1, ckpt, "into an empty sequence");
+    decode_iswa(m, 1, 0, 6);
+    refused(1, ckpt, "into a shorter sequence (0..5)");
+    // the base child of sequence 0 lost 9..11 behind the composite's back
+    ASSERT_TRUE(m.get_base()->seq_rm(0, 9, -1));
+    refused(0, ckpt, "into its own sequence with a shortened base child");
+    refused(-1, all, "every sequence, one of them shortened");
+    // base children that cover the restored position: the reads succeed
+    ASSERT_TRUE(m.seq_rm(0, -1, -1));
+    decode_iswa(m, 0, 0, 16);
+    decode_iswa(m, 1, 6, 8);  // 0..13
+    for (const seq_id_t dst : {0, 1}) {
+      buffer_reader r(ckpt);
+      m.state_read(r, dst, state_partial_only);
+      m.check_invariants();
+      EXPECT_EQ(m.get_base()->seq_pos_max(dst), 11);
+      EXPECT_EQ(positions(*m.get_swa(), dst), (std::set<pos_t>{8, 9, 10, 11}));
+      decode_iswa(m, dst, 12, 2);
+    }
+  }
+}
+
 TEST(IswaState, EmptyPartialStateClearsTheSequence) {  // S-44 across children
   kv_cache_iswa a(iswa_state_spec(), iswa_state_params(32, 2, false));
   decode_iswa(a, 1, 0, 3);
@@ -297,7 +340,7 @@ TEST(IswaState, EveryFailedReadLeavesBothChildrenUnchanged) {  // P-STATE, S-44,
   decode_iswa(a, 1, 0, 4);
   kv_cache_iswa b(iswa_state_spec(), p);
   decode_iswa(b, 0, 0, 20);
-  decode_iswa(b, 1, 0, 2);
+  decode_iswa(b, 1, 0, 5);  // the base child covers every restored position (S-63)
   const uint64_t d0 = b.state_digest();
   const uint64_t db = b.get_base()->state_digest();
   const uint64_t ds = b.get_swa()->state_digest();
@@ -362,6 +405,46 @@ TEST(IswaState, EveryFailedReadLeavesBothChildrenUnchanged) {  // P-STATE, S-44,
   EXPECT_EQ(write_payload(b), w0);
 }
 
+TEST(IswaState, CommitRefusesAStaleStage) {  // composable_i::commit_state_read
+  for (const uint32_t flags : {uint32_t{state_all}, uint32_t{state_partial_only}}) {
+    SCOPED_TRACE(flags);
+    kv_cache_iswa m(iswa_state_spec(), iswa_state_params(32));
+    decode_iswa(m, 0, 0, 8);
+    const std::vector<std::byte> payload = write_payload(m, -1, flags);
+    decode_iswa(m, 0, 8, 4);
+    buffer_reader r(payload);
+    const std::unique_ptr<detail::state_stage> st = m.stage_state_read(r, -1, flags);
+    ASSERT_NE(st, nullptr);
+    // one child changes behind the composite's back after staging
+    ASSERT_TRUE(m.get_swa()->seq_rm(0, 11, -1));
+    const uint64_t db = m.get_base()->state_digest();
+    const uint64_t ds = m.get_swa()->state_digest();
+    EXPECT_FALSE(m.commit_state_read(*st));
+    EXPECT_EQ(m.get_base()->state_digest(), db);  // not half restored
+    EXPECT_EQ(m.get_swa()->state_digest(), ds);
+    m.check_invariants();
+    // a fresh stage commits once
+    buffer_reader r2(payload);
+    const std::unique_ptr<detail::state_stage> st2 = m.stage_state_read(r2, -1, flags);
+    EXPECT_TRUE(m.commit_state_read(*st2));
+    EXPECT_FALSE(m.commit_state_read(*st2));
+    EXPECT_EQ(m.seq_pos_max(0), 7);
+    m.check_invariants();
+  }
+  // the same contract for a plain kv_cache
+  kv_cache kv(state_spec(), state_params(32));
+  decode_run_data(kv, 0, 0, 6);
+  const std::vector<std::byte> payload = write_payload(kv);
+  decode_run_data(kv, 0, 6, 2);
+  buffer_reader r(payload);
+  const std::unique_ptr<detail::state_stage> st = kv.stage_state_read(r, -1, state_all);
+  ASSERT_TRUE(kv.seq_rm(0, 7, -1));
+  const uint64_t d0 = kv.state_digest();
+  EXPECT_FALSE(kv.commit_state_read(*st));
+  EXPECT_EQ(kv.state_digest(), d0);
+  EXPECT_EQ(kv.seq_pos_max(0), 6);
+}
+
 TEST(IswaState, SectionErrorsAreStateFormat) {
   kv_cache_iswa a(iswa_state_spec(), iswa_state_params(32));
   decode_iswa(a, 0, 0, 9);
@@ -389,6 +472,24 @@ TEST(IswaState, SectionErrorsAreStateFormat) {
   put_u64_at(p, 8, len0 + 4);
   p.insert(p.begin() + static_cast<ptrdiff_t>(16 + len0), 4, std::byte{0});
   refused(p, -1, state_all, errc::state_format, "trailing bytes in the base section");
+  // trailing bytes in the last section: everything else of the payload is
+  // well-formed, only the section length gives them away
+  p = good;
+  const size_t s1 = 16 + len0;
+  ASSERT_EQ(u32_at(p, s1), kv_cache_iswa::tag_swa);
+  put_u64_at(p, s1 + 4, u64_at(p, s1 + 4) + 4);
+  p.insert(p.end(), 4, std::byte{0});
+  refused(p, -1, state_all, errc::state_format, "trailing bytes in the SWA section");
+  {
+    buffer_reader r(p);
+    std::string msg;
+    try {
+      b.state_read(r);
+    } catch (const error& e) {
+      msg = e.what();
+    }
+    EXPECT_NE(msg.find("'swa' has 4 bytes after its payload"), std::string::npos) << msg;
+  }
   refused(write_payload(a, -1, state_partial_only), -1, state_all, errc::state_format,
           "a partial state read as a whole state");
   refused(good, -1, state_partial_only, errc::state_format, "a whole state read as partial");

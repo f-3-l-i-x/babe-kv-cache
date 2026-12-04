@@ -18,7 +18,8 @@
 //   positions      seq_pos_min = max over the children, seq_pos_max = min
 //                  (overridable, kv_cache_iswa follows llama.cpp);
 //   init_update    the pending K-shift of every child that has one, only
-//                  if get_can_shift() (otherwise failed_compute, V5);
+//                  if get_can_shift() or no occupied cell moves (otherwise
+//                  failed_compute, V5);
 //   state          tagged sections, one per child (docs/state-format.md,
 //                  "Composite payload"); state_read stages every child and
 //                  commits only after all of them were read and checked;
@@ -67,9 +68,11 @@ class BABE_KV_EXPORT composite_memory : public memory_i, public detail::composab
   memory_context_ptr init_batch(batch_allocr& balloc, uint32_t n_ubatch, bool embd_all) override;
   /// Reservation context over the children's init_full contexts.
   memory_context_ptr init_full() override;
-  /// no_update if no child has a pending shift; failed_compute if one has
-  /// and !get_can_shift() or a child cannot shift; otherwise apply() shifts
-  /// every child that has a pending shift.
+  /// no_update if no child has a pending shift; failed_compute if one has,
+  /// it moves an occupied cell and !get_can_shift(), or a child cannot
+  /// shift; otherwise apply() shifts every child that has a pending shift
+  /// (a shift that moves no cell is performed also without get_can_shift(),
+  /// semantics.md S-63).
   memory_context_ptr init_update(const shift_fn* fn, bool optimize) override;
   /// Default: every child can shift.
   [[nodiscard]] bool get_can_shift() const override;
@@ -110,6 +113,8 @@ class BABE_KV_EXPORT composite_memory : public memory_i, public detail::composab
   std::unique_ptr<detail::state_stage> stage_state_read(io_read_i& io, seq_id_t seq,
                                                         uint32_t flags) override;
   [[nodiscard]] bool commit_state_read(detail::state_stage& stage) noexcept override;
+  /// Every child's pending shift is a no-op.
+  [[nodiscard]] bool pending_shift_is_noop() const noexcept override;
 
   // --- children
   [[nodiscard]] size_t n_children() const noexcept { return children_.size(); }
@@ -187,10 +192,12 @@ class BABE_KV_EXPORT composite_context final : public memory_context_i, public a
   // --- memory_context_i
   [[nodiscard]] memory_status get_status() const override { return status_; }
   /// batch: applies the current ubatch in every child; update: performs the
-  /// pending shift of every child whose update context is success; full:
-  /// false. false without a change if the context is stale (any child
-  /// changed since it was created or last applied; the allocator of
-  /// init_batch was re-initialised).
+  /// pending shift of every child whose update context is success and that
+  /// has not completed it in an earlier apply() of this context (a retry
+  /// after a failed rotation resumes the failed children only, S-47; false
+  /// once nothing is left); full: false. false without a change if the
+  /// context is stale (any child changed since it was created or last
+  /// applied; the allocator of init_batch was re-initialised).
   [[nodiscard]] bool apply() noexcept override;
   bool next() override;
   [[nodiscard]] const ubatch& get_ubatch() const override;
@@ -214,10 +221,13 @@ class BABE_KV_EXPORT composite_context final : public memory_context_i, public a
 
   [[nodiscard]] kind_t kind() const noexcept { return kind_; }
   [[nodiscard]] size_t n_children() const noexcept { return children_.size(); }
-  /// Context of child i (nullptr if out of range).
-  [[nodiscard]] memory_context_i* child_context(size_t i) const noexcept;
-  /// L2: ties the ubatches to the allocator of init_batch.
-  void set_epoch(batch_allocr::epoch_token epoch) noexcept { epoch_ = std::move(epoch); }
+  /// Context of child i (nullptr if out of range), for inspection only: a
+  /// child context must not apply alone (S-52). It shares the composite's
+  /// epoch, so its views are refused once the allocator was re-initialised.
+  [[nodiscard]] const memory_context_i* child_context(size_t i) const noexcept;
+  /// L2: ties the ubatches to the allocator of init_batch, also in the child
+  /// contexts of built-in children (kv_cache, composites).
+  void set_epoch(batch_allocr::epoch_token epoch) noexcept;
   /// true if no child changed since the context was created or last applied
   /// and the allocator still holds the ubatches.
   [[nodiscard]] bool valid() const noexcept;
@@ -236,6 +246,7 @@ class BABE_KV_EXPORT composite_context final : public memory_context_i, public a
   bool applied_ = false;
   bool broken_ = false;  // a child failed to apply after another one applied
   std::vector<uint64_t> gens_;
+  std::vector<bool> done_;  // update: child contexts that completed their shift
   batch_allocr::epoch_token epoch_;
   ubatch empty_ubatch_;
 };

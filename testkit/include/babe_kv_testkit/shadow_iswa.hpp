@@ -26,12 +26,14 @@
 //     splits are verified on their own (BatchAllocrSplit.*);
 //   - init_update: the children's statuses combined in child order; a
 //     success that the composite cannot perform (sizes differ, A4) is
-//     failed_compute and the shift stays pending (S-53);
+//     failed_compute and the shift stays pending (S-53), unless no occupied
+//     cell carries a non-zero shift any more (S-63);
 //   - state (S-55): a full state holds both children's states, a
 //     state_partial_only state only the SWA child's; a read stages both
 //     (base first) and changes nothing on any error; a partial read
-//     truncates the base child behind the restored last position of every
-//     affected sequence.
+//     requires that the base child holds every restored sequence up to its
+//     restored last position (state_mismatch otherwise, S-63) and truncates
+//     the base child behind that position.
 #pragma once
 
 #include <babe_kv/error.hpp>

@@ -528,7 +528,7 @@ corrected expectations: `semantics.md` S-52 to S-57; the payload:
 
 Verification and integration of `kv_iswa` (plan 13.3 G-16/G-17, 13.4
 P-SWA-1/2, P-SWA-ATOM, P-ATOM for composites, 13.5, 10.2). Deviations and
-corrected expectations: `semantics.md` S-58 to S-62.
+corrected expectations: `semantics.md` S-58 to S-63.
 
 - **Testkit for composites.** `kv_case_config::iswa` (layers alternate
   `attn_full` / `attn_swa`, `swa_full`) and `iswa_child()` describe a

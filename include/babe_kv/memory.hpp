@@ -338,6 +338,11 @@ class BABE_KV_EXPORT composable_i {
   /// a context once any child changed (contract L1/L2 across children).
   /// 0 = not tracked (the default).
   [[nodiscard]] virtual uint64_t generation() const noexcept { return 0; }
+  /// true if no occupied cell carries a non-zero K-shift, so that a pending
+  /// shift would rotate nothing (e.g. after seq_add the shifted cells were
+  /// removed). Composites that cannot shift perform such an update instead
+  /// of refusing it (semantics.md S-63). The default: false (unknown).
+  [[nodiscard]] virtual bool pending_shift_is_noop() const noexcept { return false; }
   /// First half of memory_i::state_read: reads and checks the complete
   /// payload of (seq, flags) and everything the placement needs, without
   /// changing the memory and without calling io.commit_point(). Throws the

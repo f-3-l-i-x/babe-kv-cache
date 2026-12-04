@@ -4,6 +4,7 @@
 #include <babe_kv/composite_memory.hpp>
 #include <babe_kv/error.hpp>
 #include <babe_kv/io.hpp>
+#include <babe_kv/kv_cache.hpp>
 #include <babe_kv/memory.hpp>
 
 #include <algorithm>
@@ -282,13 +283,19 @@ memory_context_ptr composite_memory::init_update(const shift_fn* fn, bool optimi
     ctxs.push_back(c.mem->init_update(fn, optimize));
     st = ctxs.size() == 1 ? ctxs.back()->get_status() : combine(st, ctxs.back()->get_status());
   }
-  if (st == memory_status::success && !get_can_shift()) {
+  if (st == memory_status::success && !get_can_shift() && !pending_shift_is_noop()) {
     // a pending shift that this composite cannot perform (V5: it stays
-    // pending, init_batch keeps failing; semantics.md S-53)
+    // pending, init_batch keeps failing; semantics.md S-53); a shift that
+    // moves no occupied cell any more is performed (S-63)
     return std::make_unique<composite_context>(memory_status::failed_compute);
   }
   return std::make_unique<composite_context>(this, std::move(ctxs), std::vector<ubatch>{},
                                              composite_context::kind_t::update, st);
+}
+
+bool composite_memory::pending_shift_is_noop() const noexcept {
+  return std::all_of(children_.begin(), children_.end(),
+                     [](const child& c) { return c.comp->pending_shift_is_noop(); });
 }
 
 bool composite_memory::get_can_shift() const {
@@ -491,6 +498,15 @@ std::unique_ptr<detail::state_stage> composite_memory::stage_state_read(io_read_
       }
       for (const seq_id_t s : seqs) {
         const pos_t p0 = st->seq_pos_max(s) + 1;
+        if (p0 > 0 && children_[i].mem->seq_pos_max(s) < p0 - 1) {
+          // the child does not hold the sequence up to the restored position
+          // (e.g. a checkpoint read into an emptied or shorter sequence): the
+          // children would disagree about the history (semantics.md S-63)
+          fail(errc::state_mismatch,
+               "state_read: child '" + children_[i].name + "' holds sequence " + std::to_string(s) +
+                   " only up to position " + std::to_string(children_[i].mem->seq_pos_max(s)) +
+                   ", before the restored position " + std::to_string(p0 - 1));
+        }
         if (!children_[i].mem->can_seq_rm(s, p0, -1)) {
           fail(errc::state_mismatch, "state_read: child '" + children_[i].name +
                                          "' cannot be truncated to the restored position " +
@@ -609,7 +625,8 @@ composite_context::composite_context(composite_memory* mem,
       children_(std::move(children)),
       ubatches_(std::move(ubatches)),
       kind_(kind),
-      gens_(mem->children_.size(), 0) {
+      gens_(mem->children_.size(), 0),
+      done_(children_.size(), false) {
   record_generations();
 }
 
@@ -633,8 +650,21 @@ bool composite_context::valid() const noexcept {
   return true;
 }
 
-memory_context_i* composite_context::child_context(size_t i) const noexcept {
+const memory_context_i* composite_context::child_context(size_t i) const noexcept {
   return i < children_.size() ? children_[i].get() : nullptr;
+}
+
+void composite_context::set_epoch(batch_allocr::epoch_token epoch) noexcept {
+  // the child contexts of init_ubatches observe no allocator of their own:
+  // they share this one, so that none of them outlives its ubatches (L2)
+  for (const memory_context_ptr& c : children_) {
+    if (auto* kc = dynamic_cast<kv_cache_context*>(c.get()); kc != nullptr) {
+      kc->set_epoch(epoch);
+    } else if (auto* cc = dynamic_cast<composite_context*>(c.get()); cc != nullptr) {
+      cc->set_epoch(epoch);
+    }
+  }
+  epoch_ = std::move(epoch);
 }
 
 bool composite_context::apply() noexcept {
@@ -643,14 +673,23 @@ bool composite_context::apply() noexcept {
     return false;
   }
   if (kind_ == kind_t::update) {
+    // a child that failed resumes on a retry of this context or on the next
+    // update (S-47); a child that completed its shift is not asked again
+    bool any = false;
     bool ok = true;
-    for (const memory_context_ptr& c : children_) {
-      if (c->get_status() == memory_status::success) {
-        ok = c->apply() && ok;  // a failed child resumes on the next update (S-47)
+    for (size_t i = 0; i < children_.size(); ++i) {
+      if (children_[i]->get_status() != memory_status::success || done_[i]) {
+        continue;
+      }
+      any = true;
+      if (children_[i]->apply()) {
+        done_[i] = true;
+      } else {
+        ok = false;
       }
     }
     record_generations();
-    return ok;
+    return any && ok;
   }
   if (applied_ || i_cur_ >= ubatches_.size()) {
     return false;

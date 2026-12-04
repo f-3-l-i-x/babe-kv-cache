@@ -2,6 +2,8 @@
 #include <babe_kv_testkit/shadow_iswa.hpp>
 
 #include <algorithm>
+#include <cstdint>
+#include <initializer_list>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -124,7 +126,17 @@ memory_status shadow_iswa::init_update_status(bool with_fn) const {
   const memory_status st =
       combine(base_.init_update_status(with_fn), swa_.init_update_status(with_fn));
   if (st == memory_status::success && !can_shift()) {
-    return memory_status::failed_compute;  // S-53: the shift stays pending
+    // S-53: the shift stays pending, unless it moves no occupied cell any
+    // more (S-63: then the update runs like on a memory that can shift)
+    for (const shadow_kv* c : {&base_, &swa_}) {
+      for (uint32_t s = 0; s < c->n_stream(); ++s) {
+        for (uint32_t i = 0; i < c->size(); ++i) {
+          if (c->update_delta(s, i) != 0) {
+            return memory_status::failed_compute;
+          }
+        }
+      }
+    }
   }
   return st;
 }
@@ -176,6 +188,15 @@ errc shadow_iswa::load_state(const shadow_iswa_state& st, seq_id_t dst, bool cor
   const errc e = s.load_state(st.swa, dst);
   if (e != errc::ok) {
     return e;
+  }
+  if (st.partial) {
+    // the base child must hold every restored sequence up to its restored
+    // last position (semantics.md S-63)
+    for (seq_id_t q = 0; q < static_cast<seq_id_t>(cfg_.n_seq_max); ++q) {
+      if ((dst == -1 || q == dst) && s.seq_pos_max(q) >= 0 && b.seq_pos_max(q) < s.seq_pos_max(q)) {
+        return errc::state_mismatch;
+      }
+    }
   }
   if (corrupt) {
     return errc::state_format;  // refused at the commit point

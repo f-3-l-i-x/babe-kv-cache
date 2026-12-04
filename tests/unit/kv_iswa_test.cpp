@@ -16,7 +16,9 @@
 #include <babe_kv/params.hpp>
 #include <babe_kv/tensor.hpp>
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -27,6 +29,7 @@
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -193,20 +196,53 @@ class test_composite final : public composite_memory {
   }
 };
 
+/// A child context whose apply() fails once *fail is set (like an
+/// allocation failure); everything else is forwarded.
+class failing_context final : public memory_context_i {
+ public:
+  failing_context(memory_context_ptr inner, std::shared_ptr<bool> fail)
+      : inner_(std::move(inner)), fail_(std::move(fail)) {}
+  [[nodiscard]] memory_status get_status() const override { return inner_->get_status(); }
+  [[nodiscard]] bool apply() noexcept override {
+    if (*fail_) {
+      *fail_ = false;
+      return false;
+    }
+    return inner_->apply();
+  }
+  bool next() override { return inner_->next(); }
+  [[nodiscard]] const ubatch& get_ubatch() const override { return inner_->get_ubatch(); }
+  [[nodiscard]] attn_context_i* attn() override { return inner_->attn(); }
+
+ private:
+  memory_context_ptr inner_;
+  std::shared_ptr<bool> fail_;
+};
+
 /// A kv_cache child that refuses a seq_rm starting inside a sequence (like
-/// the recurrent memory) and whose stage_state_read can be made to fail.
+/// the recurrent memory) and whose stage_state_read, init_full, the apply()
+/// of its batch contexts and state_size can be made to fail or lie.
 class refusing_kv final : public memory_i, public detail::composable_i {
  public:
   refusing_kv(const model_memory_spec& spec, const memory_params& params,
-              const kv_cache::layer_filter& layers)
-      : kv_(spec, params, layers) {}
+              const kv_cache::layer_filter& layers, uint32_t kv_size = 0, uint32_t n_swa = 0,
+              swa_type swa = swa_type::none)
+      : kv_(spec, params, layers, kv_size, n_swa, swa) {}
   bool fail_stage = false;
+  bool fail_init_full = false;
+  size_t state_size_extra = 0;
+  std::shared_ptr<bool> fail_apply = std::make_shared<bool>(false);
 
   [[nodiscard]] const memory_info& info() const override { return kv_.info(); }
   memory_context_ptr init_batch(batch_allocr& b, uint32_t n, bool e) override {
     return kv_.init_batch(b, n, e);
   }
-  memory_context_ptr init_full() override { return kv_.init_full(); }
+  memory_context_ptr init_full() override {
+    if (fail_init_full) {
+      return std::make_unique<kv_cache_context>(memory_status::failed_prepare);
+    }
+    return kv_.init_full();
+  }
   memory_context_ptr init_update(const shift_fn* fn, bool o) override {
     return kv_.init_update(fn, o);
   }
@@ -224,6 +260,9 @@ class refusing_kv final : public memory_i, public detail::composable_i {
   void seq_div(seq_id_t s, pos_t p0, pos_t p1, int d) override { kv_.seq_div(s, p0, p1, d); }
   [[nodiscard]] pos_t seq_pos_min(seq_id_t s) const override { return kv_.seq_pos_min(s); }
   [[nodiscard]] pos_t seq_pos_max(seq_id_t s) const override { return kv_.seq_pos_max(s); }
+  [[nodiscard]] size_t state_size(seq_id_t s, uint32_t f) const override {
+    return kv_.state_size(s, f) + state_size_extra;
+  }
   void state_write(io_write_i& io, seq_id_t s, uint32_t f) const override {
     kv_.state_write(io, s, f);
   }
@@ -233,7 +272,11 @@ class refusing_kv final : public memory_i, public detail::composable_i {
   void check_invariants() const override { kv_.check_invariants(); }
   void dump(std::ostream& os) const override { kv_.dump(os); }
   memory_context_ptr init_ubatches(std::span<const ubatch> u) override {
-    return kv_.init_ubatches(u);
+    memory_context_ptr ctx = kv_.init_ubatches(u);
+    if (ctx->get_status() != memory_status::success) {
+      return ctx;
+    }
+    return std::make_unique<failing_context>(std::move(ctx), fail_apply);
   }
   [[nodiscard]] errc check_seq_op(const detail::seq_op& op) const override {
     return kv_.check_seq_op(op);
@@ -784,6 +827,139 @@ TEST(Composite, SeqRmIsCheckedOnEveryChildFirst) {  // V2, V3
   EXPECT_EQ(m.child_memory(1).seq_pos_max(0), -1);
 }
 
+TEST(Composite, SeqRmRefusedByTheFirstChildChangesNoChild) {  // V2, V3
+  const model_memory_spec spec = model_memory_spec::transformer(2, 2, 4);
+  const memory_params p = iswa_params(32);
+  std::vector<test_composite::part> parts;
+  parts.push_back(make_part(
+      std::make_unique<refusing_kv>(spec, p, [](int32_t il) { return il == 0; }), 0, "c0", 1));
+  parts.push_back(make_part(std::make_unique<kv_cache>(spec, p, [](int32_t il) { return il == 1; }),
+                            1, "c1", 2));
+  test_composite m(spec, p, std::move(parts), equal_split());
+  ASSERT_EQ(decode_run(m, spec, p, 0, 0, 8), memory_status::success);
+  const digests d0 = digest_of(m);
+  EXPECT_FALSE(m.can_seq_rm(0, 3, -1));
+  EXPECT_FALSE(m.seq_rm(0, 3, -1));
+  EXPECT_EQ(digest_of(m), d0);  // child 1 would have removed, but nothing changed
+  EXPECT_EQ(m.child_memory(1).seq_pos_max(0), 7);
+}
+
+TEST(Composite, ValidationNamesTheFirstChild) {  // P-ATOM
+  // cross-stream partial seq_cp: child 0 (one stream per sequence) refuses,
+  // child 1 (unified) would copy
+  const model_memory_spec spec = model_memory_spec::transformer(2, 2, 4);
+  const memory_params p = iswa_params(32, 2, false);
+  auto m = mixed_layouts(spec, false, true);
+  ASSERT_EQ(decode_run(*m, spec, p, 0, 0, 6), memory_status::success);
+  const digests d0 = digest_of(*m);
+  const std::string msg = what_of([&] { m->seq_cp(0, 1, 2, 4); });
+  EXPECT_NE(msg.find("child 'c0'"), std::string::npos) << msg;
+  EXPECT_EQ(digest_of(*m), d0);
+}
+
+TEST(Composite, PositionsAggregateOverTheChildren) {
+  // seq_pos_min is the largest, seq_pos_max the smallest of the children
+  const model_memory_spec spec = model_memory_spec::transformer(2, 2, 4);
+  const memory_params p = iswa_params(32, 2, false);
+  auto m = mixed_layouts(spec, false, false);
+  ASSERT_EQ(decode_run(*m, spec, p, 0, 0, 6), memory_status::success);
+  ASSERT_TRUE(m->child_memory(1).seq_rm(0, 4, -1));  // c1: 0..3
+  ASSERT_TRUE(m->child_memory(0).seq_rm(0, 0, 1));   // c0: 1..5
+  EXPECT_EQ(m->seq_pos_min(0), 1);
+  EXPECT_EQ(m->seq_pos_max(0), 3);
+  EXPECT_EQ(m->seq_pos_min(1), -1);
+  EXPECT_EQ(m->seq_pos_max(1), -1);
+}
+
+/// Child 0 holds layer 0 (full, not partial); children 1.. hold one layer
+/// each with a standard window of 4 and form the state_partial_only part.
+template <class Full>
+std::unique_ptr<test_composite> windowed_composite(const model_memory_spec& spec,
+                                                   const memory_params& p, uint32_t n_windowed) {
+  std::vector<test_composite::part> parts;
+  parts.push_back(
+      make_part(std::make_unique<Full>(spec, p, [](int32_t il) { return il == 0; }), 0, "c0", 1));
+  for (uint32_t k = 1; k <= n_windowed; ++k) {
+    const auto il = static_cast<int32_t>(k);
+    parts.push_back(
+        make_part(std::make_unique<kv_cache>(
+                      spec, p, [il](int32_t l) { return l == il; }, 0, 4, swa_type::standard),
+                  il, "c" + std::to_string(k), k + 1, true));
+  }
+  return std::make_unique<test_composite>(spec, p, std::move(parts), equal_split());
+}
+
+std::vector<std::byte> write_state(const memory_i& m, seq_id_t seq, uint32_t flags) {
+  buffer_writer w;
+  m.state_write(w, seq, flags);
+  return w.take();
+}
+
+TEST(Composite, PartialReadTruncatesBehindTheSmallestRestoredPosition) {  // S-55
+  const model_memory_spec spec = iswa_spec(
+      swa_type::standard, 4, {layer_kind::attn_full, layer_kind::attn_swa, layer_kind::attn_swa});
+  const memory_params p = iswa_params(32);
+  auto m = windowed_composite<kv_cache>(spec, p, 2);
+  ASSERT_EQ(decode_run(*m, spec, p, 0, 0, 10), memory_status::success);
+  ASSERT_TRUE(m->child_memory(2).seq_rm(0, 8, -1));  // c1: ..9, c2: ..7
+  const std::vector<std::byte> ckpt = write_state(*m, 0, state_partial_only);
+  buffer_reader r(ckpt);
+  m->state_read(r, 0, state_partial_only);
+  EXPECT_EQ(m->child_memory(0).seq_pos_max(0), 7);
+  EXPECT_EQ(m->child_memory(1).seq_pos_max(0), 9);
+  EXPECT_EQ(m->child_memory(2).seq_pos_max(0), 7);
+  m->check_invariants();
+}
+
+TEST(Composite, PartialReadRefusedWhenTheOtherChildCannotBeTruncated) {  // S-55
+  const model_memory_spec spec = iswa_spec();
+  const memory_params p = iswa_params(32, 2);
+  auto m = windowed_composite<refusing_kv>(spec, p, 1);
+  ASSERT_EQ(decode_run(*m, spec, p, 0, 0, 6), memory_status::success);
+  const std::vector<std::byte> ckpt = write_state(*m, 0, state_partial_only);
+  ASSERT_EQ(decode_run(*m, spec, p, 0, 6, 4), memory_status::success);
+  const digests d0 = digest_of(*m);
+  buffer_reader r(ckpt);
+  EXPECT_EQ(code_of([&] { m->state_read(r, 0, state_partial_only); }), errc::state_mismatch);
+  EXPECT_EQ(digest_of(*m), d0);
+  // the whole sequence can be removed from c0: an empty checkpoint loads
+  const std::vector<std::byte> empty = write_state(*m, 1, state_partial_only);
+  buffer_reader r2(empty);
+  m->state_read(r2, 0, state_partial_only);
+  EXPECT_EQ(m->child_memory(0).seq_pos_max(0), -1);
+  EXPECT_EQ(m->child_memory(1).seq_pos_max(0), -1);
+}
+
+TEST(Composite, InitFullCombinesEveryChildStatus) {
+  const model_memory_spec spec = model_memory_spec::transformer(2, 2, 4);
+  const memory_params p = iswa_params(32);
+  auto refusing = std::make_unique<refusing_kv>(spec, p, [](int32_t il) { return il == 0; });
+  refusing->fail_init_full = true;
+  std::vector<test_composite::part> parts;
+  parts.push_back(make_part(std::move(refusing), 0, "c0", 1));
+  parts.push_back(make_part(std::make_unique<kv_cache>(spec, p, [](int32_t il) { return il == 1; }),
+                            1, "c1", 2));
+  test_composite m(spec, p, std::move(parts), equal_split());
+  EXPECT_EQ(m.init_full()->get_status(), memory_status::failed_prepare);
+}
+
+TEST(Composite, StateWriteChecksTheSizeOfEverySection) {
+  const model_memory_spec spec = model_memory_spec::transformer(2, 2, 4);
+  const memory_params p = iswa_params(32);
+  auto lying = std::make_unique<refusing_kv>(spec, p, [](int32_t il) { return il == 1; });
+  lying->state_size_extra = 1;
+  std::vector<test_composite::part> parts;
+  parts.push_back(make_part(std::make_unique<kv_cache>(spec, p, [](int32_t il) { return il == 0; }),
+                            0, "c0", 1));
+  parts.push_back(make_part(std::move(lying), 1, "c1", 2));
+  test_composite m(spec, p, std::move(parts), equal_split());
+  ASSERT_EQ(decode_run(m, spec, p, 0, 0, 3), memory_status::success);
+  buffer_writer w;
+  const std::string msg = what_of([&] { m.state_write(w); });
+  EXPECT_NE(msg.find("child 'c1' wrote"), std::string::npos) << msg;
+  EXPECT_EQ(code_of([&] { m.state_write(w); }), errc::internal);
+}
+
 TEST(KvIswa, SeqRmAlwaysSucceeds) {  // A5
   const model_memory_spec spec = iswa_spec();
   const memory_params p = iswa_params(32, 2, true);
@@ -835,8 +1011,8 @@ TEST(KvIswa, ContextForwardsByLayer) {
   EXPECT_EQ(a->get_n_kv(1), 12u);
   EXPECT_EQ(a->get_n_kv(3), 0u);
   // slot indices and stream tokens are those of the base child
-  auto* base_ctx = dynamic_cast<kv_cache_context*>(cc->child_context(0));
-  auto* swa_ctx = dynamic_cast<kv_cache_context*>(cc->child_context(1));
+  const auto* base_ctx = dynamic_cast<const kv_cache_context*>(cc->child_context(0));
+  const auto* swa_ctx = dynamic_cast<const kv_cache_context*>(cc->child_context(1));
   ASSERT_NE(base_ctx, nullptr);
   ASSERT_NE(swa_ctx, nullptr);
   EXPECT_EQ(std::vector<uint32_t>(a->slot_indices(0).begin(), a->slot_indices(0).end()),
@@ -926,6 +1102,85 @@ TEST(KvIswa, ContextsAreRefusedAfterAnyChildChanged) {  // L1/L2 across children
   EXPECT_EQ(m.get_swa()->seq_pos_max(0), 3);
   EXPECT_FALSE(ctx->next());
   m.check_invariants();
+}
+
+TEST(KvIswa, ViewsAreRefusedAfterTheAllocatorWasReinitialised) {  // L2
+  const model_memory_spec spec = iswa_spec();
+  const memory_params p = iswa_params(32);
+  kv_cache_iswa m(spec, p);
+  batch_builder b;
+  b.add_run(0, 0, 4, true);
+  batch_allocr balloc;
+  balloc.init(b.view(), &m, 1, false);
+  memory_context_ptr ctx = m.init_batch(balloc, 8, false);
+  ASSERT_EQ(ctx->get_status(), memory_status::success);
+  ASSERT_TRUE(ctx->apply());
+  attn_context_i* a = ctx->attn();
+  ASSERT_NE(a, nullptr);
+  auto* cc = dynamic_cast<composite_context*>(ctx.get());
+  ASSERT_NE(cc, nullptr);
+  // child contexts are for inspection only: they cannot apply alone (S-52)
+  static_assert(std::is_same_v<decltype(cc->child_context(0)), const memory_context_i*>);
+  std::vector<float> rows(size_t{4} * 8, 1.0F);
+  const tensor_view cur = tensor_view::contiguous(rows.data(), dtype::f32, {8, 4, 1, 1});
+  std::vector<float> mask(size_t{4} * 64);
+  for (const int32_t il : {0, 1}) {
+    EXPECT_TRUE(a->cpy_k(il, cur));
+    EXPECT_TRUE(a->cpy_v(il, cur));
+    EXPECT_NE(a->get_k(il, 0).data, nullptr);
+    EXPECT_NE(a->get_v(il, 0).data, nullptr);
+    EXPECT_TRUE(a->set_input_kq_mask(il, 0, mask.data(), 64, mask_flags{}));
+  }
+  {
+    batch_builder other;
+    other.add_run(0, 4, 2, true);
+    balloc.init(other.view(), &m, 1, false);
+  }
+  const uint64_t d0 = m.state_digest();
+  for (const int32_t il : {0, 1}) {
+    EXPECT_FALSE(a->cpy_k(il, cur)) << il;
+    EXPECT_FALSE(a->cpy_v(il, cur)) << il;
+    EXPECT_EQ(a->get_k(il, 0).data, nullptr) << il;
+    EXPECT_EQ(a->get_v(il, 0).data, nullptr) << il;
+    EXPECT_FALSE(a->set_input_kq_mask(il, 0, mask.data(), 64, mask_flags{})) << il;
+  }
+  EXPECT_EQ(m.state_digest(), d0);
+  // the child contexts share the composite's epoch
+  for (size_t i = 0; i < 2; ++i) {
+    const auto* kc = dynamic_cast<const kv_cache_context*>(cc->child_context(i));
+    ASSERT_NE(kc, nullptr);
+    EXPECT_TRUE(kc->batch_expired()) << i;
+    EXPECT_EQ(kc->get_ubatch().n_tokens, 0u) << i;
+  }
+}
+
+TEST(Composite, ChildApplyFailureBreaksTheContext) {
+  // child 1 fails to apply after child 0 applied: the context stays unusable,
+  // so no later ubatch reaches child 0 alone
+  const model_memory_spec spec = model_memory_spec::transformer(2, 2, 4);
+  const memory_params p = iswa_params(32);
+  auto failing = std::make_unique<refusing_kv>(spec, p, [](int32_t il) { return il == 1; });
+  const std::shared_ptr<bool> fail = failing->fail_apply;
+  std::vector<test_composite::part> parts;
+  parts.push_back(make_part(std::make_unique<kv_cache>(spec, p, [](int32_t il) { return il == 0; }),
+                            0, "c0", 1));
+  parts.push_back(make_part(std::move(failing), 1, "c1", 2));
+  test_composite m(spec, p, std::move(parts), equal_split());
+  batch_builder b;
+  b.add_run(0, 0, 4, true);
+  batch_allocr balloc;
+  balloc.init(b.view(), &m, 1, false);
+  memory_context_ptr ctx = m.init_batch(balloc, 2, false);
+  ASSERT_EQ(ctx->get_status(), memory_status::success);
+  *fail = true;
+  EXPECT_FALSE(ctx->apply());
+  EXPECT_EQ(m.child_memory(0).seq_pos_max(0), 1);
+  EXPECT_EQ(m.child_memory(1).seq_pos_max(0), -1);
+  EXPECT_FALSE(ctx->apply());  // also a retry of the same ubatch
+  EXPECT_TRUE(ctx->next());
+  EXPECT_FALSE(ctx->apply());
+  EXPECT_EQ(m.child_memory(0).seq_pos_max(0), 1);
+  EXPECT_EQ(m.child_memory(1).seq_pos_max(0), -1);
 }
 
 TEST(KvIswa, FailedContextsAreInert) {
@@ -1025,6 +1280,107 @@ TEST(KvIswa, ShiftRunsOnEveryChildWithAPendingShift) {
   EXPECT_EQ(m.seq_pos_max(0), 5);
   EXPECT_EQ(decode_run(m, spec, p, 0, 6, 1), memory_status::success);
   m.check_invariants();
+}
+
+TEST(KvIswa, RetryOfTheSameUpdateContextResumes) {  // S-47 across children
+  const model_memory_spec spec = iswa_spec();
+  memory_params p = iswa_params(32);
+  p.swa_full = true;
+  for (const int32_t fail_il : {0, 1}) {
+    SCOPED_TRACE(fail_il);
+    kv_cache_iswa m(spec, p);
+    ASSERT_EQ(decode_run(m, spec, p, 0, 0, 8), memory_status::success);
+    m.seq_add(0, 4, -1, -2);
+    std::vector<int32_t> calls;
+    bool fail = true;
+    const shift_fn fn = [&](int32_t il, uint32_t, tensor_view, std::span<const pos_t>,
+                            const rope_spec&) {
+      if (il == fail_il && fail) {
+        fail = false;
+        throw error(errc::internal, "injected shift failure");
+      }
+      calls.push_back(il);
+    };
+    memory_context_ptr u = m.init_update(&fn, false);
+    ASSERT_EQ(u->get_status(), memory_status::success);
+    EXPECT_FALSE(u->apply());
+    EXPECT_TRUE(m.get_base()->has_pending_shift() || m.get_swa()->has_pending_shift());
+    EXPECT_TRUE(u->apply());  // like a kv_cache update context (S-47)
+    EXPECT_FALSE(m.get_base()->has_pending_shift());
+    EXPECT_FALSE(m.get_swa()->has_pending_shift());
+    std::sort(calls.begin(), calls.end());
+    EXPECT_EQ(calls, (std::vector<int32_t>{0, 1}));  // every layer rotated exactly once
+    EXPECT_FALSE(u->apply());                        // nothing left
+    EXPECT_EQ(calls.size(), 2u);
+    EXPECT_EQ(decode_run(m, spec, p, 0, 6, 1), memory_status::success);
+    m.check_invariants();
+  }
+  // the same retry on a plain kv_cache
+  const model_memory_spec full =
+      iswa_spec(swa_type::none, 0, {layer_kind::attn_full, layer_kind::attn_full});
+  kv_cache kv(full, p);
+  ASSERT_EQ(decode_run(kv, full, p, 0, 0, 8), memory_status::success);
+  kv.seq_add(0, 4, -1, -2);
+  bool fail = true;
+  const shift_fn fn = [&](int32_t, uint32_t, tensor_view, std::span<const pos_t>,
+                          const rope_spec&) {
+    if (fail) {
+      fail = false;
+      throw error(errc::internal, "injected shift failure");
+    }
+  };
+  memory_context_ptr u = kv.init_update(&fn, false);
+  EXPECT_FALSE(u->apply());
+  EXPECT_TRUE(u->apply());
+  EXPECT_FALSE(kv.has_pending_shift());
+}
+
+TEST(KvIswa, RemovingTheShiftedCellsUnblocksAMemoryThatCannotShift) {  // S-53, S-63
+  const model_memory_spec spec = iswa_spec();
+  const memory_params p = iswa_params(32, 2, true);
+  const shift_fn fn = [](int32_t, uint32_t, tensor_view, std::span<const pos_t> delta,
+                         const rope_spec&) {
+    for (const pos_t d : delta) {
+      EXPECT_EQ(d, 0);
+    }
+  };
+  struct removal {
+    seq_id_t seq;
+    pos_t p0;
+    pos_t p1;
+    bool unblocks;
+  };
+  for (const removal rm : {removal{0, -1, -1, true}, removal{0, 6, -1, true},
+                           removal{-1, -1, -1, true}, removal{0, 7, -1, false}}) {
+    SCOPED_TRACE(std::to_string(rm.seq) + " " + std::to_string(rm.p0));
+    kv_cache_iswa m(spec, p);
+    ASSERT_FALSE(m.get_can_shift());
+    ASSERT_EQ(decode_run(m, spec, p, 0, 0, 8), memory_status::success);
+    ASSERT_EQ(decode_run(m, spec, p, 1, 0, 8), memory_status::success);
+    m.seq_add(0, 4, -1, 2);  // 4..7 -> 6..9
+    EXPECT_EQ(m.init_update(&fn, false)->get_status(), memory_status::failed_compute);
+    ASSERT_TRUE(m.seq_rm(rm.seq, rm.p0, rm.p1));
+    EXPECT_TRUE(m.get_base()->has_pending_shift());  // like llama.cpp: the flag stays
+    memory_context_ptr u = m.init_update(&fn, false);
+    if (!rm.unblocks) {
+      // a moved cell is left (position 6, shift 2): the shift stays pending
+      EXPECT_EQ(u->get_status(), memory_status::failed_compute);
+      EXPECT_EQ(decode_run(m, spec, p, 1, 8, 1), memory_status::failed_prepare);
+      continue;
+    }
+    ASSERT_EQ(u->get_status(), memory_status::success);
+    EXPECT_TRUE(u->apply());
+    EXPECT_FALSE(m.get_base()->has_pending_shift());
+    EXPECT_FALSE(m.get_swa()->has_pending_shift());
+    EXPECT_EQ(m.init_update(&fn, false)->get_status(), memory_status::no_update);
+    if (rm.seq == 0) {
+      EXPECT_EQ(decode_run(m, spec, p, 1, 8, 1), memory_status::success);  // untouched sequence
+    }
+    buffer_writer w;
+    m.state_write(w);
+    EXPECT_GT(w.n_bytes(), 0u);
+    m.check_invariants();
+  }
 }
 
 TEST(Composite, ConstructionRulesAreChecked) {

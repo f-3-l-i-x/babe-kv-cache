@@ -173,7 +173,10 @@ point once and commits all children; any error leaves every child unchanged
 call, removes from the base cache every position behind the restored last
 position of each affected sequence (`seq_rm(seq, p_ckpt + 1, -1)`; a
 sequence without cells is removed from the base cache too), so a checkpoint
-restore leaves both children consistent.
+restore leaves both children consistent. The base cache must hold every
+restored sequence at least up to its restored last position; otherwise (a
+checkpoint read into an empty, another or a shortened sequence) the read
+fails with `state_mismatch` and changes nothing (S-63).
 
 Golden files: `tests/data/state_v1_iswa.bin` (whole memory, both sections,
 SWA cells out of position order) and `state_v1_iswa_partial.bin` (a

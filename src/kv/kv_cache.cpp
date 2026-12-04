@@ -331,6 +331,20 @@ bool kv_cache::has_pending_shift() const noexcept {
                      [](const kv_cells& c) { return c.get_has_shift(); });
 }
 
+bool kv_cache::pending_shift_is_noop() const noexcept {
+  for (const kv_cells& c : v_cells_) {
+    if (!c.get_has_shift()) {
+      continue;  // every shift of the stream is 0
+    }
+    for (uint32_t i = 0; i < c.size(); ++i) {
+      if (!c.is_empty(i) && c.get_shift(i) != 0) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 bool kv_cache::get_can_shift() const {
   // llama_kv_cache::get_can_shift: false only for M-RoPE (n_pos_per_embd > 1);
   // no RoPE requirement (verified part 1, 3.13)
