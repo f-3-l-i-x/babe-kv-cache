@@ -94,6 +94,9 @@ class toy_recurrent {
                         const toy_rec_options& opt = {}) const;
 
  private:
+  // toy_hybrid runs the recurrent layers of this model (embed / step)
+  friend class toy_hybrid;
+
   struct layer_weights {
     std::vector<float> w_in;    // [d_inner][n_embd]
     std::vector<float> w_conv;  // [d_conv][d_inner]

@@ -112,6 +112,10 @@ std::vector<composite_memory::child> memory_hybrid::make_children(const model_me
   // every attention layer is attn_swa (C1, plan 4.3)
   auto attn = std::make_unique<kv_cache>(spec, params, attn_layers);
   const bool windowed = attn->swa() != swa_type::none;
+  // the window's reuse never takes a sequence's last position, so the
+  // attention child keeps the position the recurrent state is at (H1) also
+  // where the window masks it for the next token (S-82)
+  attn->set_keep_last_position(true);
   c[0].comp = attn.get();
   c[0].mem = std::move(attn);
   c[0].layers = attn_layers;

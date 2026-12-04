@@ -629,14 +629,18 @@ kv_cache::slot_info kv_cache::find_slot(const ubatch& ub, bool cont) const {
         bool can_use = cells.is_empty(idx);
         if (!can_use && cells.seq_count(idx) == 1) {
           // SWA: reuse a cell that is masked for its sequence's next token
-          can_use = is_masked_swa(n_swa_, swa_, cells.pos_get(idx),
-                                  cells.seq_pos_max(cells.seq_get(idx)) + 1);
+          // (and, with keep_last_, not its sequence's last position, S-82)
+          const pos_t p_last = cells.seq_pos_max(cells.seq_get(idx));
+          can_use = is_masked_swa(n_swa_, swa_, cells.pos_get(idx), p_last + 1) &&
+                    !(keep_last_ && cells.pos_get(idx) == p_last);
         } else if (!can_use && n_swa_ > 0 && swa_ != swa_type::none) {
           // shared cell: must be masked for every owner (verified part 1, 3.2)
           const pos_t p_cell = cells.pos_get(idx);
           can_use = true;
           cells.seq_get_all(idx).for_each([&](seq_id_t s) {
-            if (can_use && !is_masked_swa(n_swa_, swa_, p_cell, cells.seq_pos_max(s) + 1)) {
+            const pos_t p_last = cells.seq_pos_max(s);
+            if (can_use && (!is_masked_swa(n_swa_, swa_, p_cell, p_last + 1) ||
+                            (keep_last_ && p_cell == p_last))) {
               can_use = false;
             }
           });

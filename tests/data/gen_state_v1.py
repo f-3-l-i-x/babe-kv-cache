@@ -71,6 +71,21 @@ state_v1_recurrent.bin / state_v1_recurrent_seq.bin (M9, "babe.recurrent.1"):
   flags 1 (state_partial_only, a checkpoint: the full state), one cell
   without ids.
 
+state_v1_hybrid.bin / state_v1_hybrid_partial.bin (M10, "babe.hybrid.1"):
+  layers [attn_full (1 KV head of 4), recurrent (3, 5), attn_full (1 KV head
+  of 4), recurrent (2, 4)], arch "golden-hybrid", RoPE {4, 0, 10000, 1},
+  memory kind 3, kv_size 8, n_seq_max 3, unified, K f16, V f32. Sequence 0
+  decoded at positions 0..4, sequence 1 at 0..2, then seq_cp(1, 2): the
+  attention child holds cells 0..4 = pos 0..4 {0}, 5..7 = pos 0..2 {1,2};
+  the recurrent child cells 0: pos 4 {0}   1: pos 2 {1,2}. The attention rows
+  are K[il][c][d] = k_val(il, c, d), V[il][c][d] = v_val(il, c, d) (il = the
+  global layer index 0 or 2, c = the cell), the recurrent rows as in
+  state_v1_recurrent.bin (il = 1 or 3). The whole file is the composite
+  payload with the sections attn (tag 1: a "babe.kv.1" payload of the two
+  attention layers) and recr (tag 2: a "babe.recurrent.1" payload with
+  n_layer 4); the partial file is sequence 1 with flags 1 (a checkpoint):
+  the recurrent section only, one cell without ids.
+
 Usage: python3 -I tests/data/gen_state_v1.py [output directory]
 Regenerate only for a deliberate format change (new state_format_id or
 envelope version), together with docs/state-format.md.
@@ -330,11 +345,36 @@ def configs() -> dict:
                      v_trans=False, n_seq_max=3, unified=False, n_stream=1,
                      cells=[(0, 6, [0]), (1, 3, [1, 2])])
     recurrent_seq = dict(recurrent, flags=1, seq=1, cells=[(1, 3, [1, 2])])
+
+    # hybrid: the attention child holds the global layers 0 and 2, the
+    # recurrent child writes n_layer = 4 and the rows of layers 1 and 3
+    hyb_layers = [(ATTN_FULL, 1, 4, 4, 0, 0), (RECURRENT, 0, 0, 0, 3, 5),
+                  (ATTN_FULL, 1, 4, 4, 0, 0), (RECURRENT, 0, 0, 0, 2, 4)]
+    attn_global = [0, 2]
+
+    def hyb_attn_row(is_v: bool, child_il: int, s: int, c: int, n: int) -> bytes:
+        del s
+        f = v_val if is_v else k_val
+        return encode_row(F32 if is_v else F16, [f(attn_global[child_il], c, d) for d in range(n)])
+
+    hyb_attn = {"heads": [1, 1], "head_dim": 4, "type_k": F16, "type_v": F32, "v_trans": False,
+                "row": hyb_attn_row,
+                "streams": [[(0, 0, [0]), (1, 1, [0]), (2, 2, [0]), (3, 3, [0]), (4, 4, [0]),
+                             (5, 0, [1, 2]), (6, 1, [1, 2]), (7, 2, [1, 2])]]}
+    hyb_recr = {"layers": hyb_layers, "seq": -1, "cells": [(0, 4, [0]), (1, 2, [1, 2])]}
+    hybrid = dict(base, arch="golden-hybrid", heads=[1, 1],
+                  fingerprint=fingerprint_layers("golden-hybrid", hyb_layers, rope_n_rot=4),
+                  kind=3, format_id=b"babe.hybrid.1", type_k=F16, type_v=F32, v_trans=False,
+                  n_seq_max=3, unified=True, sections=[(1, hyb_attn), (2, hyb_recr)])
+    hybrid_partial = dict(hybrid, flags=1, seq=1,
+                          sections=[(2, dict(hyb_recr, seq=1, cells=[(1, 2, [1, 2])]))])
     return {"state_v1.bin": plain, "state_v1_vtrans.bin": vtrans, "state_v1_seq.bin": seq,
             "state_v1_streams.bin": streams, "state_v1_iswa.bin": iswa,
             "state_v1_iswa_partial.bin": iswa_partial,
             "state_v1_recurrent.bin": recurrent,
-            "state_v1_recurrent_seq.bin": recurrent_seq}
+            "state_v1_recurrent_seq.bin": recurrent_seq,
+            "state_v1_hybrid.bin": hybrid,
+            "state_v1_hybrid_partial.bin": hybrid_partial}
 
 
 def main() -> None:

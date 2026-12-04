@@ -5,6 +5,7 @@
 add_library(babe_kv_testkit STATIC
   src/engine_sim.cpp
   src/env.cpp
+  src/hybr_runner.cpp
   src/iswa_runner.cpp
   src/kv_check.cpp
   src/kv_runner.cpp
@@ -13,6 +14,7 @@ add_library(babe_kv_testkit STATIC
   src/poison_allocator.cpp
   src/property.cpp
   src/recr_runner.cpp
+  src/shadow_hybrid.cpp
   src/shadow_iswa.cpp
   src/shadow_model.cpp
   src/shadow_recurrent.cpp

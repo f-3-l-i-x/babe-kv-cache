@@ -20,7 +20,7 @@ through a stable C ABI v1.
 
 ## Status
 
-Milestones **M0 to M9** and the implementation part of **M10** are done:
+Milestones **M0 to M10** are done:
 scaffold and CI, core types and numerics, batch allocator, the standard KV cache
 (metadata and tensor data), the testkit with the property tests, a toy
 transformer that checks decoding through the cache against a cache-free
@@ -86,12 +86,17 @@ of M8, the recurrent memory of M9 and the hybrid memory of M10:
   parts always end every sequence at the same position (H1), checkpoints of
   the recurrent part whose restore truncates the attention part in the same
   call, atomic state reads; selected for models that mix attention and
-  recurrent layers, also through the loopback plugin and the C facade. The
-  verification part of M10 (toy hybrid model, G-15, P-HYB, G-17, conformance)
-  follows.
+  recurrent layers, also through the loopback plugin and the C facade;
+  verified with a toy hybrid model (layers of the toy transformer and the
+  toy recurrent model) against its cache-free reference, a model of the
+  memory in the testkit (P-HYB with H1 after every operation, P-ATOM,
+  P-STATE), the board statement G-15, G-17 with and without checkpoints,
+  golden state files, the engine policies (checkpoints of the recurrent
+  part, the context shift of the attention part, rollbacks reported as
+  refused) and the conformance suite on every path.
 
-The order of the remaining milestones (rest of M10 and M11, v0.1 scope) is
-described in [`docs/plan.md`](docs/plan.md), section 15.
+The remaining milestone (M11: crosscheck, benchmarks, ABI freeze, release
+v0.1.0) is described in [`docs/plan.md`](docs/plan.md), section 15.
 
 ## Build
 

@@ -59,6 +59,7 @@ babe_kv_add_test(babe_kv_unit_policies
   LABEL unit
   SOURCES
     policies_iswa_test.cpp
+    policies_hybrid_test.cpp
     policies_recurrent_test.cpp
     policies_sizing_test.cpp
     policies_test.cpp

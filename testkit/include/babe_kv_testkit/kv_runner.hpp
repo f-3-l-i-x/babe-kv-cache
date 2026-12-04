@@ -44,6 +44,8 @@
 //   window           iSWA, P-SWA-1 (run_options::check_window): the SWA
 //                    layers of a token see other positions than a full cache
 //                    with the window
+//   h1               hybrid (run_hybr_case): a sequence ends at different
+//                    positions in the attention and the recurrent child
 //
 // Data: after every applied ubatch the runner writes, for every layer, the
 // K/V rows h(payload) = payload_value(payload, il, K/V, d) of each token
@@ -108,15 +110,22 @@ struct run_stats {
   uint64_t stale_refused = 0;      // stale contexts whose apply() was refused (L1 / L2)
   uint64_t attempt1_decodes = 0;   // unified batches placed only by split attempt 1
   uint64_t partial_reads = 0;      // state_partial_only reads (checkpoint restores)
-  uint64_t base_truncations = 0;   // partial reads that truncated the base child
-  uint64_t swa_scattered = 0;      // ubatches placed in non-contiguous SWA cells
-  uint64_t window_checks = 0;      // tokens compared for P-SWA-1
+  uint64_t base_truncations = 0;  // partial reads that truncated the base (hybrid: attention) child
+  uint64_t swa_scattered = 0;     // ubatches placed in non-contiguous SWA cells
+  uint64_t window_checks = 0;     // tokens compared for P-SWA-1
   // recurrent (M9)
   uint64_t rec_zeroed = 0;      // new states (zeroed in apply)
   uint64_t rec_copies = 0;      // copy-on-write of a shared state
   uint64_t rec_moved = 0;       // states moved by the reorder into a block
   uint64_t rec_rm_refused = 0;  // seq_rm refused (suffix cut, bad id, partial seq < 0)
   uint64_t rec_rm_dropped = 0;  // seq_rm calls that dropped at least one state
+  // hybrid (M10)
+  uint64_t hyb_rm_cut_refused = 0;  // seq_rm(s >= 0) refused: a suffix cut through the state
+  uint64_t hyb_rm_attn_only = 0;    // accepted seq_rm that changed the attention child only
+  uint64_t hyb_rm_neg = 0;          // seq_rm with a negative id (accepted or refused, D3)
+  uint64_t hyb_h1_refused = 0;      // seq ops that both children accept and H1 refuses
+  uint64_t hyb_keep_streams = 0;    // seq_keep that removed other streams' attention cells
+  uint64_t h1_checks = 0;           // H1 comparisons of the children (after ops and ubatches)
 
   void add(const run_stats& o);
   [[nodiscard]] std::string describe() const;
@@ -159,6 +168,20 @@ struct run_result {
 /// that a context is refused once any child changed (L1) or the allocator
 /// was re-initialised (L2). P-ISO is not checked for composites.
 [[nodiscard]] run_result run_iswa_case(const kv_case_config& cfg, std::span<const op> ops,
+                                       const run_options& opt = {});
+
+/// The same against a memory_hybrid and shadow_hybrid (cfg.hybrid; run_kv_case
+/// dispatches to it): the attention child cell by cell (state, data, the
+/// mask of layer 0 through the composite context) and the recurrent child
+/// state by state (presence, position, sharing, data, the block and s_copy
+/// of every ubatch), the composite positions, H1 after every operation and
+/// every applied ubatch (also after a partial restore), seq_rm in C3's order
+/// with V2 (byte-identical refusals) and V3, the hybrid rules of seq_cp /
+/// seq_keep / seq_add / seq_div (P-ATOM: refusals of one child or of H1
+/// change no child), V1, V5, the K-shift callbacks, state I/O (sections,
+/// the atomic checkpoint restore that truncates the attention child), and
+/// L1 / L2 with kept contexts.
+[[nodiscard]] run_result run_hybr_case(const kv_case_config& cfg, std::span<const op> ops,
                                        const run_options& opt = {});
 
 }  // namespace babe::kv::testkit

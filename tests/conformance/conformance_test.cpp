@@ -10,6 +10,9 @@
 //   recurrent.*     the built-in memory_recurrent on the same three paths
 //                   (registry "recurrent", in-process ABI,
 //                   babe.loopback.recurrent; expectations: semantics.md S-72)
+//   hybrid.*        the built-in memory_hybrid on the same three paths
+//                   (registry "hybrid", in-process ABI, babe.loopback.hybrid;
+//                   expectations: semantics.md S-84)
 // A check whose capability the target lacks is skipped with the reason
 // (C-10 and C-14 for c_minimal_kv: no CAP_STATE_IO, CAP_SEQ_ADD, CAP_SHIFT).
 #include <gtest/gtest.h>
@@ -60,6 +63,12 @@ const std::map<std::string, target>& targets() {
                    sdk::descriptor<loopback::recurrent_def>(), nullptr, "in-process"))};
     m["recurrent_dlopen"] =
         target{"babe.loopback.recurrent (dlopen)", reg->find("babe.loopback.recurrent")};
+    m["hybrid_builtin"] = target{"hybrid (builtin)", reg->find("hybrid")};
+    m["hybrid_inprocess"] =
+        target{"hybrid (in-process ABI)",
+               std::make_shared<const memory_factory>(make_plugin_factory(
+                   sdk::descriptor<loopback::hybrid_def>(), nullptr, "in-process"))};
+    m["hybrid_dlopen"] = target{"babe.loopback.hybrid (dlopen)", reg->find("babe.loopback.hybrid")};
     return m;
   }();
   return all;
@@ -68,7 +77,8 @@ const std::map<std::string, target>& targets() {
 std::vector<std::string> target_keys() {
   return {"kv_builtin",          "kv_inprocess",      "kv_dlopen",      "c_minimal_kv",
           "kv_iswa_builtin",     "kv_iswa_inprocess", "kv_iswa_dlopen", "recurrent_builtin",
-          "recurrent_inprocess", "recurrent_dlopen"};
+          "recurrent_inprocess", "recurrent_dlopen",  "hybrid_builtin", "hybrid_inprocess",
+          "hybrid_dlopen"};
 }
 
 std::vector<std::string> check_ids() {
@@ -111,8 +121,8 @@ INSTANTIATE_TEST_SUITE_P(Matrix, Conformance,
                          param_name);
 
 // The expected skips are exactly the ones the capabilities explain: the
-// built-in kv, kv_iswa and recurrent on every path run everything (C-10
-// since M7);
+// built-in kv, kv_iswa, recurrent and hybrid on every path run everything
+// (C-10 since M7);
 // c_minimal_kv
 // (no CAP_STATE_IO, CAP_SEQ_ADD, CAP_SHIFT) skips C-10 and C-14. Every check
 // id is covered (C-01..C-15), so a check that starts skipping is caught.

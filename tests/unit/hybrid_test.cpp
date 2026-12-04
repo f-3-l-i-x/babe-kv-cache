@@ -178,6 +178,59 @@ TEST(Hybrid, PureSwaAttentionGetsTheWindow) {  // C1 / A7, S-13
   expect_h1(m);
 }
 
+TEST(Hybrid, TheWindowNeverTakesASequencesLastPosition) {  // H1, S-82
+  // a chunked window masks every cell of a sequence for its next token at a
+  // chunk boundary; a window of 1 masks the last cell itself. The SWA reuse
+  // of the attention child keeps the last position, so the sequence keeps
+  // the position its recurrent state is at (H1); a kv_cache alone reuses it
+  // (llama.cpp)
+  for (const swa_type type : {swa_type::chunked, swa_type::standard}) {
+    SCOPED_TRACE(type == swa_type::chunked ? "chunked 4" : "standard 1");
+    model_memory_spec spec = hyb_spec(type == swa_type::chunked ? 4 : 1);
+    spec.swa = type;
+    memory_params p = hyb_params(8, 2, true);
+    p.n_ubatch = 8;
+    memory_hybrid m(spec, p);
+    EXPECT_TRUE(m.get_mem_attn()->keeps_last_position());
+    hyb_engine e(m);
+    ASSERT_EQ(e.run(0, 0, 4), memory_status::success);  // 0..3: masked for 4
+    // seq 1 needs 7 cells: the 4 empty ones and 3 reused cells of seq 0
+    ASSERT_EQ(e.run(1, 0, 7), memory_status::success);
+    EXPECT_EQ(m.get_mem_attn()->seq_pos_max(0), 3);
+    EXPECT_EQ(m.get_mem_attn()->seq_pos_min(0), 3);
+    expect_h1(m);
+    // seq 1 goes on in the cells it no longer needs; the last cell of seq 0
+    // is never reused
+    for (pos_t q = 7; q < 16; ++q) {
+      ASSERT_EQ(e.run(1, q, 1), memory_status::success) << q;
+    }
+    EXPECT_EQ(m.get_mem_attn()->seq_pos_max(0), 3);
+    expect_h1(m);
+    // seq 0 continues behind its state
+    ASSERT_TRUE(m.seq_rm(1, -1, -1));
+    ASSERT_EQ(e.run(0, 4, 2), memory_status::success);
+    expect_h1(m);
+    // the same cache alone (llama.cpp): the last cell is reused too
+    kv_cache alone(spec, p, [](int32_t il) { return il == 0 || il == 3; });
+    EXPECT_FALSE(alone.keeps_last_position());
+    hyb_engine ea(alone, spec, p);
+    batch_builder b0;
+    b0.add_run(0, 0, 4, true);
+    batch_allocr balloc;
+    balloc.init(b0.view(), &alone, 2, false);
+    memory_context_ptr c0 = alone.init_batch(balloc, 8, false);
+    ASSERT_EQ(c0->get_status(), memory_status::success);
+    ASSERT_TRUE(c0->apply());
+    batch_builder b1;
+    b1.add_run(1, 0, 8, true);
+    balloc.init(b1.view(), &alone, 2, false);
+    memory_context_ptr c1 = alone.init_batch(balloc, 8, false);
+    ASSERT_EQ(c1->get_status(), memory_status::success);
+    ASSERT_TRUE(c1->apply());
+    EXPECT_EQ(alone.seq_pos_max(0), -1);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // split (C2) and context
 

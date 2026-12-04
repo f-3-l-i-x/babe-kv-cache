@@ -48,11 +48,19 @@ struct kv_case_config {
   // do not apply.
   bool recurrent = false;
   uint32_t rs_size = 0;
+  // hybrid (M10): a memory_hybrid instead of a kv_cache. Its n_layer layers
+  // (n_layer >= 2) alternate attention (even il: 2 KV heads of head_dim,
+  // attn_swa with the window swa / n_swa if swa != none, so the attention
+  // child is one kv_cache with the window) and recurrent (odd il: r / s
+  // widths 3 + il / 5 + il, f32). The attention knobs (kv_size, unified,
+  // n_kv_pad, require_contiguous, the data layout, rope) describe the
+  // attention child, rs_size the recurrent child.
+  bool hybrid = false;
 
   [[nodiscard]] uint32_t n_stream() const noexcept { return unified ? 1 : n_seq_max; }
   /// Spec: n_layer layers with 2 KV heads of dim head_dim (attn_swa if swa !=
   /// none; with iswa only the odd layers); with recurrent n_layer recurrent
-  /// layers.
+  /// layers; with hybrid attention (even il) and recurrent (odd il) layers.
   [[nodiscard]] model_memory_spec spec() const;
   /// iSWA: the configuration a child of the kv_cache_iswa behaves like (the
   /// shadow model of that child): base = kv_size cells without a window,

@@ -8,6 +8,7 @@ babe_kv_add_test(babe_kv_property
     prop_atom_test.cpp
     prop_eq_test.cpp
     prop_harness_test.cpp
+    prop_hyb_test.cpp
     prop_iso_test.cpp
     prop_mb_test.cpp
     prop_rec_test.cpp

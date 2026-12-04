@@ -15,7 +15,7 @@ target_compile_definitions(babe_kv_conformance_tests PRIVATE
 
 # The tool on the same targets (exit code 0 = no failure).
 add_test(NAME ConformanceTool.builtin_and_plugins
-  COMMAND babe-kv-conformance --quiet kv kv_iswa recurrent $<TARGET_FILE:babe_kv_loopback>
+  COMMAND babe-kv-conformance --quiet kv kv_iswa recurrent hybrid $<TARGET_FILE:babe_kv_loopback>
           $<TARGET_FILE:babe_kv_c_minimal_kv>)
 set_tests_properties(ConformanceTool.builtin_and_plugins PROPERTIES LABELS conformance)
 add_test(NAME ConformanceTool.unknown_target_is_an_error
@@ -57,3 +57,9 @@ add_test(NAME InspectTool.RecurrentStateFile
 set_tests_properties(InspectTool.RecurrentStateFile PROPERTIES
   LABELS conformance
   PASS_REGULAR_EXPRESSION "payload 200 B, CRC-32 0x[0-9a-f]+ \\(ok\\).*format +babe.recurrent.1.*memory kind +recurrent.*content +whole memory")
+# the golden state file of the hybrid memory (G-17, "babe.hybrid.1")
+add_test(NAME InspectTool.HybridStateFile
+  COMMAND babe-kv-inspect --quiet --state "${PROJECT_SOURCE_DIR}/tests/data/state_v1_hybrid.bin")
+set_tests_properties(InspectTool.HybridStateFile PROPERTIES
+  LABELS conformance
+  PASS_REGULAR_EXPRESSION "payload 792 B, CRC-32 0x[0-9a-f]+ \\(ok\\).*format +babe.hybrid.1.*memory kind +hybrid.*content +whole memory")

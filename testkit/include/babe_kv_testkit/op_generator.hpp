@@ -42,6 +42,8 @@ struct config_space {
   uint32_t pct_swa_full = 0;  // of those: swa_full (the children can shift)
   // recurrent (M9); 0 keeps the configurations above unchanged
   uint32_t pct_recurrent = 0;  // memory_recurrent (1 or 2 layers, rs_size 0 or larger)
+  // hybrid (M10); 0 keeps the configurations above unchanged
+  uint32_t pct_hybrid = 0;  // memory_hybrid (2 or 3 layers, the attention knobs drawn above)
 };
 
 /// Mix of the generated ops.
@@ -79,7 +81,11 @@ struct gen_options {
 /// shadow_iswa (positions of the composite) instead of a shadow_kv, with
 /// cfg.recurrent a shadow_recurrent: shared tokens for sequences in sync
 /// (mostly with embd_all, which they need), seq_rm ranges around the state
-/// position (the matrix of S-66), and context shifts that keep a prefix.
+/// position (the matrix of S-66), and context shifts that keep a prefix;
+/// with cfg.hybrid a shadow_hybrid: ranges around the attention child's
+/// positions (suffix cuts that the recurrent child refuses, prefix and
+/// middle ranges that only the attention child loses), whole and partial
+/// seq_cp, and mostly partial checkpoints.
 [[nodiscard]] std::vector<op> generate_ops(const kv_case_config& cfg, uint64_t seed,
                                            const gen_options& opt);
 

@@ -115,6 +115,9 @@ class toy_transformer {
                            const toy_run_options& opt = {}) const;
 
  private:
+  // toy_hybrid runs the attention layers of this model (its per-token pieces)
+  friend class toy_hybrid;
+
   struct layer_weights {
     std::vector<float> wq, wk, wv, wo, w1, w2;
   };

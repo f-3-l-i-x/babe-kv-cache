@@ -60,6 +60,12 @@ void run_stats::add(const run_stats& o) {
   rec_moved += o.rec_moved;
   rec_rm_refused += o.rec_rm_refused;
   rec_rm_dropped += o.rec_rm_dropped;
+  hyb_rm_cut_refused += o.hyb_rm_cut_refused;
+  hyb_rm_attn_only += o.hyb_rm_attn_only;
+  hyb_rm_neg += o.hyb_rm_neg;
+  hyb_h1_refused += o.hyb_h1_refused;
+  hyb_keep_streams += o.hyb_keep_streams;
+  h1_checks += o.h1_checks;
 }
 
 std::string run_stats::describe() const {
@@ -86,6 +92,13 @@ std::string run_stats::describe() const {
     os << ", recurrent: zeroed " << rec_zeroed << ", copied on write " << rec_copies << ", moved "
        << rec_moved << ", seq_rm refused " << rec_rm_refused << ", dropped " << rec_rm_dropped
        << ", stale contexts refused " << stale_refused;
+  }
+  if (hyb_rm_cut_refused + hyb_rm_attn_only + hyb_rm_neg + hyb_h1_refused + h1_checks != 0) {
+    os << ", hybrid: seq_rm cuts refused " << hyb_rm_cut_refused << ", attention-only removals "
+       << hyb_rm_attn_only << ", negative ids " << hyb_rm_neg << ", H1 refusals " << hyb_h1_refused
+       << ", seq_keep across streams " << hyb_keep_streams << ", H1 checks " << h1_checks
+       << ", partial reads " << partial_reads << " (attention truncated " << base_truncations
+       << ")";
   }
   return os.str();
 }
@@ -978,6 +991,9 @@ class runner {
 }  // namespace
 
 run_result run_kv_case(const kv_case_config& cfg, std::span<const op> ops, const run_options& opt) {
+  if (cfg.hybrid) {
+    return run_hybr_case(cfg, ops, opt);
+  }
   if (cfg.recurrent) {
     return run_recr_case(cfg, ops, opt);
   }

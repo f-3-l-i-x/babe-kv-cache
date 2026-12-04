@@ -250,9 +250,11 @@ bool shadow_kv::usable(uint32_t stream, uint32_t i) const {
   if (cfg_.swa == swa_type::none) {
     return false;
   }
-  // SWA reuse: masked for the next token of every owner
+  // SWA reuse: masked for the next token of every owner (and, with
+  // keep_last_, the last position of none of them, S-82)
   return std::all_of(c.seqs.begin(), c.seqs.end(), [&](seq_id_t t) {
-    return swa_masked(cfg_.swa, cfg_.n_swa, c.pos, seq_pos_max(t) + 1);
+    const pos_t last = seq_pos_max(t);
+    return swa_masked(cfg_.swa, cfg_.n_swa, c.pos, last + 1) && !(keep_last_ && c.pos == last);
   });
 }
 

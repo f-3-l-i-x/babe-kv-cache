@@ -264,6 +264,14 @@ with `state_mismatch` and changes nothing (S-63, S-78). A whole or sequence
 state whose two sections end a sequence at different positions fails the
 same way.
 
+Golden files (M10): `tests/data/state_v1_hybrid.bin` (whole memory: the
+attention section with the cells of sequence 0 and the cells shared by
+sequences 1 and 2, the recurrent section with `n_layer` 4, the shared state
+once) and `state_v1_hybrid_partial.bin` (a `state_partial_only` sequence
+state: the recurrent section of a checkpoint), from the same independent
+encoder `tests/data/gen_state_v1.py`; `save_state` must reproduce them byte
+for byte (`G17StateHybrid.*`).
+
 ## Trailer
 
 `u64` payload length and `u32` CRC-32 over header and payload (see

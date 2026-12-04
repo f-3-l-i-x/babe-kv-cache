@@ -18,6 +18,7 @@
 #include <babe_kv/state.hpp>
 #include <babe_kv/tensor.hpp>
 #include <babe_kv/types.hpp>
+#include <babe_kv_ref/toy_hybrid.hpp>
 #include <babe_kv_ref/toy_recurrent.hpp>
 #include <babe_kv_ref/toy_transformer.hpp>
 
@@ -142,9 +143,31 @@ constexpr uint32_t conformance_n_swa = 4;
 /// cls attention: a transformer with two attn_full layers; attention_swa:
 /// layer 0 attn_full, layer 1 attn_swa with a standard window of
 /// conformance_n_swa (the iSWA model); recurrent: two recurrent layers with
-/// r / s widths 3 / 5 and 2 / 4 (kv_size and unified do not apply).
+/// r / s widths 3 / 5 and 2 / 4 (kv_size and unified do not apply); hybrid:
+/// attn_full (2 KV heads of 8), recurrent (3 / 5), attn_full, recurrent
+/// (2 / 4), the attention layers with RoPE.
 config make_config(memory_kind cls, uint32_t n_seq_max, bool unified, uint32_t kv_size) {
   config cfg;
+  if (cls == memory_kind::hybrid) {
+    cfg.spec = model_memory_spec::transformer(4, 2, 8);
+    cfg.spec.arch = "conformance-hybrid";
+    for (const size_t il : {size_t{1}, size_t{3}}) {
+      layer_spec r;
+      r.kind = layer_kind::recurrent;
+      r.n_embd_r = il == 1 ? 3 : 2;
+      r.n_embd_s = il == 1 ? 5 : 4;
+      cfg.spec.layers[il] = r;
+    }
+    cfg.spec.rope = rope_spec{8, 0, 10000.0F, 1.0F};
+    cfg.params.kv_size = kv_size;
+    cfg.params.n_seq_max = n_seq_max;
+    cfg.params.n_ubatch = 8;
+    cfg.params.type_k = dtype::f32;
+    cfg.params.type_v = dtype::f32;
+    cfg.params.unified = unified;
+    cfg.name = unified ? "unified" : (n_seq_max > 1 ? "multi-stream" : "single stream");
+    return cfg;
+  }
   if (cls == memory_kind::recurrent) {
     cfg.spec.arch = "conformance-recurrent";
     layer_spec a;
@@ -201,12 +224,13 @@ std::unique_ptr<memory_i> create(const target& t, const config& cfg, std::string
 
 /// The memory class a target is tested with: attention if it takes the
 /// transformer, otherwise attention_swa if it takes the iSWA model,
-/// otherwise recurrent if it takes the recurrent model (else attention,
-/// whose refusal the checks then report as their skip reason).
+/// otherwise recurrent if it takes the recurrent model, otherwise hybrid if
+/// it takes the hybrid model (else attention, whose refusal the checks then
+/// report as their skip reason).
 memory_kind target_class(const target& t) {
   std::string why;
-  for (const memory_kind k :
-       {memory_kind::attention, memory_kind::attention_swa, memory_kind::recurrent}) {
+  for (const memory_kind k : {memory_kind::attention, memory_kind::attention_swa,
+                              memory_kind::recurrent, memory_kind::hybrid}) {
     if (create(t, make_config(k, 1, false, 32), &why)) {
       return k;
     }
@@ -218,6 +242,17 @@ bool is_recurrent(const memory_i& m) {
   return m.info().kind == memory_kind::recurrent;
 }
 
+bool is_hybrid(const memory_i& m) {
+  return m.info().kind == memory_kind::hybrid;
+}
+
+/// A memory whose sequences hold a recurrent state (recurrent, hybrid): its
+/// seq_rm follows the recurrent rule (S-66, D3) and its pos_min is the
+/// state's position.
+bool has_state(const memory_i& m) {
+  return is_recurrent(m) || is_hybrid(m);
+}
+
 /// Cells a decoded token occupies: one in every child that holds attention
 /// layers (two for an iSWA memory, as long as its SWA child evicts nothing,
 /// which the checks that use this ensure).
@@ -226,9 +261,13 @@ uint32_t cells_per_token(const memory_i& m) {
 }
 
 /// Cells used by n_seqs sequences of n_tokens tokens in all (unshared): one
-/// state per sequence in a recurrent memory, cells_per_token per token
+/// state per sequence in a recurrent memory, one attention cell per token
+/// and one state per sequence in a hybrid memory, cells_per_token per token
 /// otherwise.
 uint32_t cells_of(const memory_i& m, uint32_t n_tokens, uint32_t n_seqs) {
+  if (is_hybrid(m)) {
+    return n_tokens + n_seqs;
+  }
   return is_recurrent(m) ? n_seqs : n_tokens * cells_per_token(m);
 }
 
@@ -383,17 +422,18 @@ class engine {
 
   /// Decodes one token of s at seq_pos_max(s) + 1, reads what it can see
   /// (mask row, K/V rows of the visible cells) and removes it again. A
-  /// recurrent memory cannot remove a decoded token: its probe is the
-  /// sequence state itself (state_write(s): position and r / s rows; visible
-  /// = 1 with a state, 0 without), read without a change.
+  /// recurrent or hybrid memory cannot remove a decoded token (the state
+  /// refuses the cut): its probe is the sequence state itself (state_write(s):
+  /// the attention cells with their K/V rows, the state's position and r / s
+  /// rows; visible = 1 with a state, 0 without), read without a change.
   probe_result probe(ctx& c, seq_id_t s) {
     probe_result r;
-    if (is_recurrent(m_)) {
+    if (has_state(m_)) {
       buffer_writer w;
       try {
         m_.state_write(w, s, state_all);
       } catch (const error& e) {
-        c.require(false, std::string("probe: state_write of a recurrent state: ") + e.what());
+        c.require(false, std::string("probe: state_write of a sequence state: ") + e.what());
       }
       r.hash = 0xCBF29CE484222325ULL;
       for (const std::byte b : w.data()) {
@@ -825,9 +865,10 @@ void c05(ctx& c, const target& t) {
                    what + ": seq 1 is " + pos_str(m, 1));
         }
       }
-      if (is_recurrent(m)) {
+      if (has_state(m)) {
         // the seq_rm rule of plan 8 as verified (S-66 / S-69; D3, S-07): the
-        // states are at 7 (seq 0) and 5 (seq 1)
+        // states are at 7 (seq 0) and 5 (seq 1); a hybrid memory follows its
+        // recurrent part (C3, S-76) and its pos_min is the state's position
         const pos_t a = rc.p0 < 0 ? 0 : rc.p0;
         const pos_t b = rc.p1 < 0 ? INT32_MAX : rc.p1;
         bool want = true;
@@ -898,7 +939,7 @@ void c06(ctx& c, const target& t) {
     engine e(m, cfg);
     e.must_decode(c, 0, 0, 4);
     const auto n = static_cast<seq_id_t>(cfg.params.n_seq_max);
-    const bool rec = is_recurrent(m);
+    const bool rec = has_state(m);  // hybrid: the recurrent part decides (C3)
     for (const seq_id_t s : {n, n + 5, seq_id_t{-2}, seq_id_t{BABE_KV_MAX_SEQ}}) {
       const std::string id = "(" + std::to_string(s) + ")";
       if (!rec) {
@@ -950,10 +991,12 @@ void c07(ctx& c, const target& t) {
     e.must_decode(c, 2, 0, 2);
     m.seq_keep(0);
     check_inv(c, m, "seq_keep(0)");
-    c.expect(m.seq_pos_min(0) == (is_recurrent(m) ? 3 : 0) && m.seq_pos_max(0) == 3,
+    c.expect(m.seq_pos_min(0) == (has_state(m) ? 3 : 0) && m.seq_pos_max(0) == 3,
              "seq_keep(0) changed seq 0");
-    // a recurrent memory drops every other state (B7), like a unified stream
-    if (cfg.params.unified || is_recurrent(m)) {
+    // a recurrent memory drops every other state (B7), like a unified
+    // stream; a hybrid memory drops the other sequences from every stream of
+    // its attention part too (H1, S-77)
+    if (cfg.params.unified || has_state(m)) {
       c.expect(m.seq_pos_max(1) == -1 && m.seq_pos_max(2) == -1,
                "unified: seq_keep(0) kept other sequences: seq 1 " + pos_str(m, 1) + ", seq 2 " +
                    pos_str(m, 2));
@@ -964,7 +1007,7 @@ void c07(ctx& c, const target& t) {
         m.seq_keep(1);
         check_inv(c, m, "seq_cp(0, 1) + seq_keep(1)");
         c.expect(m.seq_pos_max(0) == -1, "seq_keep(1) kept seq 0 of shared cells");
-        c.expect(m.seq_pos_min(1) == (is_recurrent(m) ? 3 : 0) && m.seq_pos_max(1) == 3,
+        c.expect(m.seq_pos_min(1) == (has_state(m) ? 3 : 0) && m.seq_pos_max(1) == 3,
                  "seq_keep(1) lost shared cells: " + pos_str(m, 1));
         c.expect(m.get_breakdown().cells_used == cells_of(m, 4, 1),
                  "seq_keep(1) freed shared cells");
@@ -1097,9 +1140,162 @@ void c08_recurrent(ctx& c, const target& t) {
   c.note("K-shift part not applicable: a recurrent memory has nothing to rotate (B9)");
 }
 
+/// The toy hybrid model of C-08 / C-15 (attention, recurrent, attention,
+/// recurrent).
+ref::toy_hybrid_config toy_hybrid_for(uint64_t seed) {
+  ref::toy_hybrid_config tc;
+  tc.n_embd = 32;
+  tc.n_head = 2;
+  tc.n_head_kv = 2;
+  tc.head_dim = 16;
+  tc.rope.n_rot = 16;
+  tc.n_ff = 32;
+  tc.seed = seed;
+  return tc;
+}
+
+/// C-08 for a hybrid target: toy_hybrid against forward_full, with two
+/// sequences in one equal split, single-token decodes, a seq_cp branch (the
+/// attention part copied, the state copied on write), a checkpoint restore
+/// that truncates the attention part (CAP_STATE_IO), the re-processing of a
+/// prompt cache that the state cannot keep, and the built-in K-shift of the
+/// attention part (rope_shift_fn).
+void c08_hybrid(ctx& c, const target& t) {
+  const ref::toy_hybrid_config tc = toy_hybrid_for(7);
+  const ref::toy_hybrid toy(tc);
+  config cfg;
+  cfg.spec = toy.spec();
+  cfg.params.kv_size = 64;
+  cfg.params.n_seq_max = 2;
+  cfg.params.n_ubatch = 8;
+  cfg.params.type_k = dtype::f32;
+  cfg.params.type_v = dtype::f32;
+  cfg.name = "toy hybrid";
+  std::string why;
+  auto mem = create(t, cfg, &why);
+  if (!mem) {
+    c.skip(why);
+  }
+  memory_i& m = *mem;
+  constexpr int n = 24;
+  std::vector<int32_t> a;
+  std::vector<int32_t> b;
+  for (int i = 0; i < n; ++i) {
+    a.push_back((i * 7 + 3) % static_cast<int32_t>(tc.n_vocab));
+    b.push_back((i * 5 + 11) % static_cast<int32_t>(tc.n_vocab));
+  }
+  const float tol = 1e-5F;
+  batch_allocr balloc;
+  ref::toy_hybrid_options opt;
+  opt.n_seq_max = 2;
+  opt.n_ubatch = 8;
+  // the outputs of a decoded batch against forward_full of each token's
+  // history (hist[seq]); offset != 0: decoded at shifted positions, not compared
+  const auto check = [&](const std::vector<ref::toy_hybrid_token>& batch,
+                         const std::vector<std::vector<int32_t>>& hist, const std::string& what,
+                         pos_t offset = 0) {
+    const ref::toy_hybrid_result r = toy.decode(m, balloc, batch, opt);
+    c.require(r.status == memory_status::success,
+              what + ": decode returned " + std::string(to_string(r.status)));
+    for (size_t i = 0; i < batch.size() && offset == 0; ++i) {
+      const auto& h = hist[static_cast<size_t>(batch[i].seqs[0])];
+      const auto full = toy.forward_full(
+          std::span<const int32_t>(h.data(), static_cast<size_t>(batch[i].pos) + 1));
+      const float err = max_err(r.out[i], full.back());
+      c.expect(err <= tol, what + ": token " + std::to_string(i) +
+                               " differs from forward_full by " + std::to_string(err));
+    }
+  };
+  const auto run = [&](seq_id_t s, const std::vector<int32_t>& h, int from, int to) {
+    std::vector<ref::toy_hybrid_token> batch;
+    for (int i = from; i < to; ++i) {
+      batch.push_back({h[static_cast<size_t>(i)], i, {s}, true});
+    }
+    return batch;
+  };
+  // 1. a prompt of both sequences, interleaved: equal splits of two sets
+  std::vector<ref::toy_hybrid_token> batch;
+  for (int i = 0; i < 10; ++i) {
+    batch.push_back({a[static_cast<size_t>(i)], i, {0}, true});
+    batch.push_back({b[static_cast<size_t>(i)], i, {1}, true});
+  }
+  for (int i = 10; i < 16; ++i) {
+    batch.push_back({a[static_cast<size_t>(i)], i, {0}, true});
+  }
+  check(batch, {a, b}, "two sequences in an equal split");
+  const bool state_io = has(t, BABE_KV_CAP_STATE_IO);
+  std::vector<std::byte> ckpt;
+  if (state_io) {
+    buffer_writer w;
+    m.state_write(w, 0, state_partial_only);  // a checkpoint of sequence 0 at 15
+    ckpt = w.take();
+  }
+  // 2. single tokens
+  for (int i = 16; i < n; ++i) {
+    check(run(0, a, i, i + 1), {a, b}, "single-token decode");
+  }
+  // 3. a branch of sequence 0 replaces sequence 1
+  m.seq_cp(0, 1, -1, -1);
+  std::vector<int32_t> br = a;
+  for (int i = 0; i < 4; ++i) {
+    br.push_back((i * 3 + 1) % static_cast<int32_t>(tc.n_vocab));
+  }
+  check(run(1, br, n, n + 4), {a, br}, "a seq_cp branch");
+  std::vector<int32_t> a2 = a;
+  a2.push_back(5);
+  check(run(0, a2, n, n + 1), {a2, br}, "the original after the branch");
+  check_inv(c, m, "toy decode");
+  // 4. the prompt cache: the state cannot go back to 12
+  c.expect(!policies::can_reuse_prefix(m, 0, 12),
+           "can_reuse_prefix(12) of a hybrid state at " + pos_str(m, 0));
+  c.expect(!m.seq_rm(0, 12, -1), "seq_rm(0, 12, -1) through the recurrent part was accepted");
+  if (state_io) {
+    // the checkpoint at 15: the state comes back, the attention part is
+    // truncated behind 15 in the same call (H1)
+    buffer_reader r(ckpt);
+    m.state_read(r, 0, state_partial_only);
+    c.expect(m.seq_pos_min(0) == 15 && m.seq_pos_max(0) == 15,
+             "after the checkpoint restore: " + pos_str(m, 0));
+    check_inv(c, m, "checkpoint restore");
+    check(run(0, a2, 16, n + 1), {a2, br}, "after the checkpoint restore");
+  } else {
+    c.note("checkpoint part not checked: no CAP_STATE_IO");
+  }
+  c.require(m.seq_rm(0, -1, -1), "seq_rm(0, -1, -1) refused");
+  check(run(0, a, 0, n), {a, br}, "full re-processing");
+  check_inv(c, m, "toy decode");
+  // 5. K-shift with the built-in RoPE rotation: a prompt decoded at
+  // positions 10.. and moved to 0.. by seq_add (the state moves with it)
+  // equals forward_full at the new positions
+  if (!has(t, BABE_KV_CAP_SEQ_ADD) || !has(t, BABE_KV_CAP_SHIFT) || !m.get_can_shift()) {
+    c.note("K-shift part not checked: needs CAP_SEQ_ADD, CAP_SHIFT and get_can_shift()");
+    return;
+  }
+  c.require(m.seq_rm(0, -1, -1), "seq_rm(0, -1, -1) refused");
+  std::vector<ref::toy_hybrid_token> shifted;
+  for (int i = 0; i < 16; ++i) {
+    shifted.push_back({a[static_cast<size_t>(i)], i + 10, {0}, true});
+  }
+  check(shifted, {a, br}, "prompt at positions 10..25", 10);
+  m.seq_add(0, -1, -1, -10);
+  c.expect(m.seq_pos_max(0) == 15, "seq_add(0, -1, -1, -10) of 10..25: " + pos_str(m, 0));
+  check_inv(c, m, "seq_add of the whole sequence");
+  const shift_fn fn = rope_shift_fn(cfg.spec);
+  const memory_context_ptr u = m.init_update(&fn, false);
+  c.require(u->get_status() == memory_status::success,
+            "init_update(rope_shift_fn): " + std::string(to_string(u->get_status())));
+  c.require(u->apply(), "init_update(rope_shift_fn): apply() failed");
+  check(run(0, a, 16, n), {a, br}, "decode after the K-shift");
+  check_inv(c, m, "K-shift");
+}
+
 void c08(ctx& c, const target& t) {
   if (target_class(t) == memory_kind::recurrent) {
     c08_recurrent(c, t);
+    return;
+  }
+  if (target_class(t) == memory_kind::hybrid) {
+    c08_hybrid(c, t);
     return;
   }
   ref::toy_config tc;
@@ -1205,8 +1401,9 @@ void c09(ctx& c, const target& t) {
     }
     const bool can = m.get_can_shift();
     m.seq_add(0, 4, -1, 3);
-    // a recurrent memory moves its state's position only (B8)
-    c.expect(m.seq_pos_min(0) == (is_recurrent(m) ? 10 : 0) && m.seq_pos_max(0) == 10,
+    // a recurrent memory moves its state's position only (B8); the pos_min
+    // of a hybrid memory is its state's position (C4)
+    c.expect(m.seq_pos_min(0) == (has_state(m) ? 10 : 0) && m.seq_pos_max(0) == 10,
              "seq_add(0, 4, -1, 3) of 0..7: " + pos_str(m, 0));
     check_inv(c, m, "seq_add");
     const memory_status st = e.update(c);
@@ -1244,21 +1441,28 @@ void c09(ctx& c, const target& t) {
     e.must_decode(c, 0, 0, 8);
     c.require(m.seq_rm(0, 2, 4), "seq_rm(0, 2, 4) of 0..7 refused");
     m.seq_add(0, 4, 6, -2);  // 0 1 4 5 6 7 -> 0 1 2 3 6 7
-    c.expect(m.seq_pos_min(0) == 0 && m.seq_pos_max(0) == 7,
-             "seq_add(0, 4, 6, -2) of 0 1 4..7: " + pos_str(m, 0) + " (expected 0..7)");
+    // a hybrid memory: the attention part as above, its state stays at 7
+    const pos_t lo = is_hybrid(m) ? 7 : 0;
+    c.expect(m.seq_pos_min(0) == lo && m.seq_pos_max(0) == 7,
+             "seq_add(0, 4, 6, -2) of 0 1 4..7: " + pos_str(m, 0) + " (expected " +
+                 std::to_string(lo) + "..7)");
     c.expect(e.update(c) == memory_status::success, "init_update after the bounded seq_add");
     c.expect(m.seq_rm(0, 4, 6), "seq_rm(0, 4, 6) refused");
-    c.expect(m.get_breakdown().cells_used == 6,
+    const uint32_t want_used = is_hybrid(m) ? 7U : 6U;  // + the hybrid's state
+    c.expect(m.get_breakdown().cells_used == want_used,
              "after seq_add(0, 4, 6, -2) of 0 1 4..7 a cell was left at 4 or 5 (" +
                  std::to_string(m.get_breakdown().cells_used) +
                  " cells used after seq_rm(0, 4, 6), "
-                 "expected 6)");
+                 "expected " +
+                 std::to_string(want_used) + ")");
     m.clear(true);
     e.must_decode(c, 0, 0, 12);
     c.require(m.seq_rm(0, 0, 9), "seq_rm(0, 0, 9) of 0..11 refused");
     m.seq_div(0, 9, 11, 3);  // 9 10 11 -> 3 3 11
-    c.expect(m.seq_pos_min(0) == 3 && m.seq_pos_max(0) == 11,
-             "seq_div(0, 9, 11, 3) of 9..11: " + pos_str(m, 0) + " (expected 3..11)");
+    const pos_t lo_div = is_hybrid(m) ? 11 : 3;
+    c.expect(m.seq_pos_min(0) == lo_div && m.seq_pos_max(0) == 11,
+             "seq_div(0, 9, 11, 3) of 9..11: " + pos_str(m, 0) + " (expected " +
+                 std::to_string(lo_div) + "..11)");
     c.expect(e.update(c) == memory_status::success, "init_update after the bounded seq_div");
     check_inv(c, m, "bounded seq_add / seq_div");
   });
@@ -1297,18 +1501,19 @@ void c12(ctx& c, const target& t) {
     e.must_decode(c, a, 0, 6);
     e.must_decode(c, b, 0, 6);
     const bool rec = is_recurrent(m);
+    const bool state = has_state(m);  // the probe is the sequence state
     const auto ref = e.probe(c, b);
     c.require(ref.ok, "probe of B failed");
-    c.expect(ref.visible == (rec ? 1U : 7U), "probe of B sees " + std::to_string(ref.visible) +
-                                                 " cells (expected 6 + itself, recurrent: its "
-                                                 "state)");
+    c.expect(ref.visible == (state ? 1U : 7U),
+             "probe of B sees " + std::to_string(ref.visible) +
+                 " cells (expected 6 + itself, recurrent / hybrid: its state)");
     const auto same = [&](const std::string& after) {
       const auto p = e.probe(c, b);
       c.expect(p.ok && p.visible == ref.visible && p.hash == ref.hash,
                "after " + after + " B sees other cells or bytes (visible " +
                    std::to_string(p.visible) + ")");
       // a window may drop B's cells that B can no longer see; B can continue
-      const bool min_ok = rec                              ? m.seq_pos_min(b) == 5
+      const bool min_ok = state                            ? m.seq_pos_min(b) == 5
                           : m.info().swa == swa_type::none ? m.seq_pos_min(b) == 0
                                                            : policies::can_reuse_prefix(m, b, 6);
       c.expect(min_ok && m.seq_pos_max(b) == 5, "after " + after + " B is " + pos_str(m, b));
@@ -1699,6 +1904,257 @@ void c13_recurrent(ctx& c, const target& t, memory_i& m, const config& cfg) {
   c.expect(refused > 0 || n_ops < 50, "no seq_rm was refused: the rule was not exercised");
 }
 
+/// C-13 for a hybrid memory: the model is the attention part's cells
+/// (kv_model, without placement) and one recurrent state per sequence
+/// (position and the group of sharers), with the hybrid rules of plan
+/// section 9 as verified (S-76, S-77): seq_rm follows the recurrent rule
+/// (C3) and removes the same range from the attention part when accepted;
+/// seq_cp needs a range that covers both sequences' attention positions;
+/// seq_keep drops the other sequences from both parts (every stream);
+/// seq_add / seq_div are refused on shared cells or a shared state and when
+/// the parts would end the sequence at different positions (H1).
+void c13_hybrid(ctx& c, const target& t, memory_i& m, const config& cfg) {
+  const uint32_t n_ops = model_ops();
+  engine e(m, cfg);
+  const auto n_seq = static_cast<seq_id_t>(cfg.params.n_seq_max);
+  kv_model attn(cfg.params.unified, cfg.params.n_seq_max, cfg.params.kv_size);
+  std::vector<int> grp(cfg.params.n_seq_max, -1);
+  std::map<int, pos_t> gpos;
+  int next_gid = 0;
+  const auto pos_of = [&](seq_id_t q) {
+    return grp[static_cast<size_t>(q)] < 0 ? -1 : gpos[grp[static_cast<size_t>(q)]];
+  };
+  const auto sharers = [&](seq_id_t q) {
+    int k = 0;
+    for (const int g : grp) {
+      k += g >= 0 && g == grp[static_cast<size_t>(q)] ? 1 : 0;
+    }
+    return k;
+  };
+  const auto drop = [&](seq_id_t q) {
+    const int g = grp[static_cast<size_t>(q)];
+    grp[static_cast<size_t>(q)] = -1;
+    if (g >= 0 && std::find(grp.begin(), grp.end(), g) == grp.end()) {
+      gpos.erase(g);
+    }
+  };
+  const auto norm = [](pos_t& p0, pos_t& p1) {
+    p0 = p0 < 0 ? 0 : p0;
+    p1 = p1 < 0 ? INT32_MAX : p1;
+  };
+  splitmix rng(0xC013ULL + 11U + (cfg.params.unified ? 1U : 0U));
+  const bool can_cp = has(t, BABE_KV_CAP_SEQ_CP);
+  const bool can_add = has(t, BABE_KV_CAP_SEQ_ADD) && m.get_can_shift();
+  uint64_t ok_decodes = 0;
+  uint64_t refused = 0;
+  uint64_t h1_refused = 0;
+  for (uint32_t i = 0; i < n_ops; ++i) {
+    const std::string at = "op #" + std::to_string(i) + " ";
+    const uint32_t w = rng.below(100);
+    const auto s = static_cast<seq_id_t>(rng.below(static_cast<uint32_t>(n_seq)));
+    std::string what;
+    if (w < 40) {
+      uint32_t n = 1 + rng.below(6);
+      const uint32_t free = attn.free_in(s);
+      if (free < 8 && rng.below(3) == 0) {
+        n = std::max(free + rng.below(2), 1U);  // the capacity boundary: fits / one too many
+      }
+      const pos_t p0 = pos_of(s) + 1;
+      what = "decode seq " + std::to_string(s) + " at " + std::to_string(p0) + " +" +
+             std::to_string(n);
+      const bool fits = attn.free_in(s) >= n;
+      const memory_status st = e.decode_run(c, s, p0, n);
+      c.require(st == (fits ? memory_status::success : memory_status::failed_prepare),
+                at + what + ": " + std::string(to_string(st)) + " with " +
+                    std::to_string(attn.free_in(s)) + " free attention cells");
+      if (fits) {
+        attn.add(s, p0, n);
+        if (grp[static_cast<size_t>(s)] < 0 || sharers(s) > 1) {
+          drop(s);  // a new state (zeroed) or a copy of a shared one
+          grp[static_cast<size_t>(s)] = next_gid++;
+        }
+        gpos[grp[static_cast<size_t>(s)]] = p0 + static_cast<pos_t>(n) - 1;
+        ++ok_decodes;
+      }
+    } else if (w < 62) {
+      const seq_id_t rs = rng.below(8) == 0 ? -1 : s;
+      const pos_t top = std::max<pos_t>(pos_of(std::max<seq_id_t>(rs, 0)), 0) + 2;
+      const pos_t p0 =
+          rng.below(4) == 0 ? -1 : static_cast<pos_t>(rng.below(static_cast<uint32_t>(top)));
+      const pos_t p1 =
+          rng.below(3) == 0 ? -1 : static_cast<pos_t>(rng.below(static_cast<uint32_t>(top)));
+      what = "seq_rm" + range_str(rs, p0, p1);
+      pos_t a = p0;
+      pos_t b = p1;
+      norm(a, b);
+      bool want = true;
+      if (rs < 0) {
+        want = a == b || (a == 0 && b == INT32_MAX);
+      } else {
+        const pos_t p = pos_of(rs);
+        want = !(p >= 0 && 0 < a && a <= p && p < b);
+      }
+      const bool can = m.can_seq_rm(rs, p0, p1);
+      const bool did = m.seq_rm(rs, p0, p1);
+      c.require(can == did && did == want, at + what + ": can " + std::to_string(can) + ", did " +
+                                               std::to_string(did) + ", rule " +
+                                               std::to_string(want));
+      if (!did) {
+        ++refused;
+      } else {
+        attn.rm(rs, p0, p1);
+        if (rs < 0 && a != b) {
+          for (seq_id_t q = 0; q < n_seq; ++q) {
+            drop(q);
+          }
+        } else if (rs >= 0 && pos_of(rs) >= 0 && a <= pos_of(rs) && pos_of(rs) < b) {
+          drop(rs);
+        }
+      }
+    } else if (w < 72 && can_cp) {
+      const auto dst = static_cast<seq_id_t>(rng.below(static_cast<uint32_t>(n_seq)));
+      const pos_t p0 = rng.below(2) == 0 ? -1 : static_cast<pos_t>(rng.below(4));
+      what = "seq_cp(" + std::to_string(s) + ", " + std::to_string(dst) + ", " +
+             std::to_string(p0) + ", -1)";
+      // the state is shared whole: the range must cover both sequences
+      bool whole = true;
+      for (const seq_id_t q : {s, dst}) {
+        whole = whole && (attn.pmin(q) < 0 || std::max<pos_t>(p0, 0) <= attn.pmin(q));
+      }
+      if (s != dst && !whole) {
+        expect_throws(c, errc::unsupported, at + what + " of a partial range",
+                      [&] { m.seq_cp(s, dst, p0, -1); });
+        ++h1_refused;
+      } else {
+        m.seq_cp(s, dst, p0, -1);
+        if (s != dst) {
+          attn.cp(s, dst, -1, -1);
+          drop(dst);
+          grp[static_cast<size_t>(dst)] = grp[static_cast<size_t>(s)];
+        }
+      }
+    } else if (w < 76) {
+      what = "seq_keep(" + std::to_string(s) + ")";
+      m.seq_keep(s);
+      attn.keep(s);
+      for (seq_id_t q = 0; q < n_seq; ++q) {
+        if (q != s) {
+          attn.rm(q, -1, -1);  // every stream (S-77)
+          drop(q);
+        }
+      }
+    } else if (w < 90 && can_add && pos_of(s) >= 0) {
+      // the server's context shift, or a random move
+      const pos_t p = pos_of(s);
+      const bool is_add = w < 86;
+      pos_t p0 = static_cast<pos_t>(rng.below(static_cast<uint32_t>(p) + 2));
+      pos_t p1 = rng.below(3) == 0 ? -1 : p0 + static_cast<pos_t>(rng.below(4));
+      pos_t d =
+          is_add ? -1 - static_cast<pos_t>(rng.below(3)) : 2 + static_cast<pos_t>(rng.below(2));
+      if (is_add && rng.below(2) == 0 && attn.pmin(s) >= 0 && p - attn.pmin(s) >= 4) {
+        // seq_rm(n_keep, n_keep + n_discard) has removed the range first
+        const pos_t keep = attn.pmin(s) + 1;
+        const pos_t nd = 1 + static_cast<pos_t>(rng.below(static_cast<uint32_t>(p - keep - 1)));
+        c.require(m.seq_rm(s, keep, keep + nd), at + "seq_rm of a context shift refused");
+        attn.rm(s, keep, keep + nd);
+        p0 = keep + nd;
+        p1 = -1;
+        d = -nd;
+      }
+      what = std::string(is_add ? "seq_add" : "seq_div") + range_str(s, p0, p1) + " by " +
+             std::to_string(d);
+      pos_t a = p0;
+      pos_t b = p1;
+      norm(a, b);
+      const auto moved = [&](pos_t x) -> pos_t {
+        if (x < a || x >= b) {
+          return x;
+        }
+        const pos_t y = is_add ? x + d : x / d;
+        return y < 0 ? -1 : y;
+      };
+      pos_t attn_last = -1;
+      bool any = false;
+      for (const pos_t x : attn.positions(s)) {
+        attn_last = std::max(attn_last, moved(x));
+        any = any || (x >= a && x < b);
+      }
+      const bool state_in = p >= a && p < b;
+      const bool refuse =
+          attn.shared(s, p0, p1) || (state_in && sharers(s) > 1) || attn_last != moved(p);
+      if (refuse) {
+        expect_throws(c, errc::unsupported, at + what, [&] {
+          if (is_add) {
+            m.seq_add(s, p0, p1, d);
+          } else {
+            m.seq_div(s, p0, p1, d);
+          }
+        });
+        h1_refused += attn_last != moved(p) ? 1U : 0U;
+      } else {
+        if (is_add) {
+          m.seq_add(s, p0, p1, d);
+          attn.shift(s, p0, p1, d);
+        } else {
+          m.seq_div(s, p0, p1, d);
+          attn.div(s, p0, p1, d);
+        }
+        if (state_in) {
+          if (moved(p) < 0) {
+            drop(s);
+          } else {
+            gpos[grp[static_cast<size_t>(s)]] = moved(p);
+          }
+        }
+        const memory_status st = e.update(c);
+        c.require(st == (any ? memory_status::success : memory_status::no_update),
+                  at + what + ": init_update returned " + std::string(to_string(st)));
+      }
+    } else if (w < 92) {
+      what = "clear";
+      m.clear(rng.below(2) == 0);
+      attn.clear();
+      for (seq_id_t q = 0; q < n_seq; ++q) {
+        drop(q);
+      }
+    } else {
+      what = "probe";
+      if (has(t, BABE_KV_CAP_STATE_IO)) {
+        for (seq_id_t q = 0; q < n_seq; ++q) {
+          const auto pr = e.probe(c, q);
+          c.require(pr.ok && pr.visible == (pos_of(q) >= 0 ? 1U : 0U),
+                    at + "probe of seq " + std::to_string(q));
+        }
+      }
+    }
+    for (seq_id_t q = 0; q < n_seq; ++q) {
+      const pos_t want_max =
+          pos_of(q) < 0 || attn.pmax(q) < 0 ? -1 : std::min(attn.pmax(q), pos_of(q));
+      const pos_t want_min =
+          pos_of(q) < 0 || attn.pmin(q) < 0 ? -1 : std::max(attn.pmin(q), pos_of(q));
+      c.require(attn.pmax(q) == pos_of(q),
+                at + "after " + what + ": the model breaks H1 for seq " + std::to_string(q));
+      c.require(m.seq_pos_min(q) == want_min && m.seq_pos_max(q) == want_max,
+                at + "after " + what + ": seq " + std::to_string(q) + " is " + pos_str(m, q) +
+                    ", model " + std::to_string(want_min) + ".." + std::to_string(want_max));
+    }
+    const uint32_t used = m.get_breakdown().cells_used;
+    const auto want_used = attn.used() + static_cast<uint32_t>(gpos.size());
+    c.require(used == want_used, at + "after " + what + ": " + std::to_string(used) +
+                                     " cells used, model " + std::to_string(want_used));
+    try {
+      m.check_invariants();
+    } catch (const std::exception& ex) {
+      c.require(false, at + "after " + what + ": invariants: " + ex.what());
+    }
+  }
+  c.expect(ok_decodes > n_ops / 10,
+           "too few successful decodes (" + std::to_string(ok_decodes) + "): the run did no work");
+  c.expect(refused > 0 || n_ops < 50, "no seq_rm was refused: the rule was not exercised");
+  c.expect(h1_refused > 0 || n_ops < 50 || !can_add,
+           "no operation was refused for H1: the hybrid rules were not exercised");
+}
+
 void c13(ctx& c, const target& t) {
   const uint32_t n_ops = model_ops();
   for_each_layout(c, t, 3, 16, [&](memory_i& m, const config& cfg) {
@@ -1707,14 +2163,18 @@ void c13(ctx& c, const target& t) {
       c13_recurrent(c, t, m, cfg);
       return;
     }
+    if (info.kind == memory_kind::hybrid && info.swa == swa_type::none) {
+      c13_hybrid(c, t, m, cfg);
+      return;
+    }
     // iSWA: the model describes the base child (every token, no window);
     // the SWA child holds a subset, checked through bounds, the probe of
     // layer 0 and the engine's re-processing rule (plan section 7)
     const bool iswa = info.kind == memory_kind::attention_swa;
     if ((info.kind != memory_kind::attention || info.swa != swa_type::none) && !iswa) {
       c.skip(
-          "the C-13 model covers attention memories without a window, iSWA and recurrent "
-          "memories (hybrid models follow with M10)");
+          "the C-13 model covers attention memories without a window, iSWA, recurrent and "
+          "hybrid memories without a window");
     }
     engine e(m, cfg);
     const auto n_seq = cfg.params.n_seq_max;
@@ -2226,9 +2686,152 @@ void c15_recurrent(ctx& c, const target& t) {
   check_inv(c, m, "policies");
 }
 
+/// C-15 for a hybrid target (plan 10.2, docs/policies.md "Hybrid memories"):
+/// prompt_cache_reuse keeps the state only for a prompt that continues it
+/// and otherwise re-processes or restores a checkpoint (the recurrent part as
+/// state_partial_only; the restore truncates the attention part in the same
+/// call) at checkpoint position + 1; rollback_batch reports the sequence it
+/// cannot roll back; context_shift removes and moves the attention part
+/// (K-shift) and moves the state's position, which keeps every token
+/// (llama.cpp): the next token equals toy_hybrid::forward_shifted.
+void c15_hybrid(ctx& c, const target& t) {
+  const ref::toy_hybrid_config tc = toy_hybrid_for(9);
+  const ref::toy_hybrid toy(tc);
+  config cfg;
+  cfg.spec = toy.spec();
+  cfg.params.kv_size = 64;
+  cfg.params.n_seq_max = 1;
+  cfg.params.n_ubatch = 8;
+  cfg.params.type_k = dtype::f32;
+  cfg.params.type_v = dtype::f32;
+  cfg.name = "toy hybrid";
+  std::string why;
+  auto mem = create(t, cfg, &why);
+  if (!mem) {
+    c.skip(why);
+  }
+  memory_i& m = *mem;
+  const float tol = 1e-5F;
+  batch_allocr balloc;
+  ref::toy_hybrid_options opt;
+  opt.n_ubatch = 8;
+  // decodes tokens[from, size) at their index positions and compares the
+  // outputs with forward_full(tokens)
+  const auto run = [&](const std::vector<int32_t>& tokens, size_t from, const std::string& what) {
+    std::vector<ref::toy_hybrid_token> batch;
+    for (size_t i = from; i < tokens.size(); ++i) {
+      batch.push_back({tokens[i], static_cast<pos_t>(i), {0}, true});
+    }
+    const ref::toy_hybrid_result r = toy.decode(m, balloc, batch, opt);
+    c.require(r.status == memory_status::success,
+              what + ": decode returned " + std::string(to_string(r.status)));
+    const auto want = toy.forward_full(tokens);
+    for (size_t i = from; i < tokens.size(); ++i) {
+      const float err = max_err(r.out[i - from], want[i]);
+      c.expect(err <= tol, what + ": token " + std::to_string(i) + " differs from the oracle by " +
+                               std::to_string(err));
+    }
+  };
+  std::vector<int32_t> cached;
+  for (int i = 0; i < 20; ++i) {
+    cached.push_back((i * 5 + 1) % static_cast<int32_t>(tc.n_vocab));
+  }
+  run(cached, 0, "prompt of 20 tokens");
+
+  // 12 shared tokens: the state (at 19) cannot go back, full re-processing
+  std::vector<int32_t> prompt(cached.begin(), cached.begin() + 12);
+  for (const int32_t x : {7, 8, 9, 10}) {
+    prompt.push_back(x);
+  }
+  policies::reuse_result rr =
+      policies::prompt_cache_reuse(m, 0, cached, prompt, nullptr, policies::reuse_options{});
+  c.expect(rr.n_past == 0 && rr.full_reprocess && m.seq_pos_max(0) == -1,
+           "prompt_cache_reuse of 12 shared tokens: n_past " + std::to_string(rr.n_past) +
+               ", sequence " + pos_str(m, 0));
+  run(prompt, 0, "re-processed prompt");
+  // a prompt that continues the state keeps it
+  std::vector<int32_t> longer = prompt;
+  longer.push_back(11);
+  longer.push_back(12);
+  const pos_t n_past = policies::prompt_cache_reuse(m, 0, prompt, longer);
+  c.expect(n_past == 16 && m.seq_pos_max(0) == 15,
+           "prompt_cache_reuse of a continuing prompt: n_past " + std::to_string(n_past));
+  run(std::vector<int32_t>(longer.begin(), longer.begin() + 17), 16, "the continued prompt");
+
+  policies::checkpoint_store store(4, 0);
+  const bool state_io = has(t, BABE_KV_CAP_STATE_IO);
+  if (state_io) {
+    // the checkpoint holds the state at 16; a full hit (n_past 17) cannot
+    // keep the state at 17 and restores it, truncating the attention part
+    c.expect(store.maybe_checkpoint(m, 0, 16), "maybe_checkpoint refused");
+  } else {
+    c.note("checkpoint part not checked: no CAP_STATE_IO");
+  }
+  run(longer, 17, "the last prompt token");
+  if (state_io) {
+    rr = policies::prompt_cache_reuse(m, 0, longer, longer, &store, policies::reuse_options{});
+    c.expect(rr.from_checkpoint && rr.n_past == 17 && m.seq_pos_max(0) == 16,
+             "full hit with a checkpoint at 16: n_past " + std::to_string(rr.n_past) +
+                 (rr.from_checkpoint ? "" : ", not from the checkpoint") + ", sequence " +
+                 pos_str(m, 0));
+    check_inv(c, m, "checkpoint restore");
+    run(longer, 17, "after the restore");
+  }
+
+  // rollback_batch: the batch continued the state, which cannot be cut back
+  {
+    const std::vector<ref::toy_hybrid_token> batch{{3, 18, {0}, true}, {4, 19, {0}, true}};
+    c.require(toy.decode(m, balloc, batch, opt).status == memory_status::success,
+              "decode before the rollback failed");
+    const std::vector<seq_id_t> refused = policies::rollback_batch(m, balloc);
+    c.expect(refused == std::vector<seq_id_t>{0} && m.seq_pos_max(0) == 19,
+             "rollback_batch of a continued hybrid state: sequence " + pos_str(m, 0) +
+                 (refused.empty() ? ", nothing reported" : ""));
+    check_inv(c, m, "refused rollback");
+    if (state_io) {
+      const std::optional<pos_t> back = store.restore_at_or_before(m, 0, 18);
+      c.expect(back.has_value() && *back == 17 && m.seq_pos_max(0) == 16,
+               "restore after the refused rollback: " + pos_str(m, 0));
+    } else {
+      c.require(m.seq_rm(0, -1, -1), "seq_rm(0, -1, -1) refused");
+      run(longer, 0, "re-processing after the refused rollback");
+    }
+  }
+  const std::vector<int32_t> history(longer.begin(), longer.begin() + m.seq_pos_max(0) + 1);
+
+  // context_shift: keep 4, discard 6
+  if (!has(t, BABE_KV_CAP_SEQ_ADD) || !has(t, BABE_KV_CAP_SHIFT) || !m.get_can_shift()) {
+    c.note("context shift part not checked: needs CAP_SEQ_ADD, CAP_SHIFT and get_can_shift()");
+    check_inv(c, m, "policies");
+    return;
+  }
+  const pos_t before = m.seq_pos_max(0);
+  c.require(policies::context_shift(m, 0, 4, 6, rope_shift_fn(cfg.spec)), "context_shift refused");
+  c.expect(m.seq_pos_min(0) == before - 6 && m.seq_pos_max(0) == before - 6,
+           "context_shift(4, 6) of a state at " + std::to_string(before) + ": " + pos_str(m, 0));
+  check_inv(c, m, "context shift");
+  const std::vector<int32_t> next{21, 22};
+  const std::vector<ref::toy_hybrid_token> batch{{21, before - 5, {0}, true},
+                                                 {22, before - 4, {0}, true}};
+  const ref::toy_hybrid_result r = toy.decode(m, balloc, batch, opt);
+  c.require(r.status == memory_status::success,
+            "decode after the context shift: " + std::string(to_string(r.status)));
+  const auto want = toy.forward_shifted(history, 4, 6, next);
+  for (size_t i = 0; i < next.size(); ++i) {
+    const float err = max_err(r.out[i], want[i]);
+    c.expect(err <= tol, "decode after the context shift: token " + std::to_string(i) +
+                             " differs from forward_shifted by " + std::to_string(err));
+  }
+  check_inv(c, m, "policies");
+}
+
 void c15(ctx& c, const target& t) {
   if (target_class(t) == memory_kind::recurrent) {
     c15_recurrent(c, t);
+    return;
+  }
+  if (target_class(t) == memory_kind::hybrid) {
+    c15_hybrid(c, t);
     return;
   }
   // one layer: K and V depend only on token and position, so the outputs

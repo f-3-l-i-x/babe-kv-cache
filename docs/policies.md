@@ -230,6 +230,41 @@ seq_pos_max`), and cannot be cut back:
   batch started are removed. The engine calls `seq_rm(s, -1, -1)` or restores
   a checkpoint (`engine_sim::last_rollback_refused`).
 
+## Hybrid memories (`hybrid`)
+
+The helpers take a `memory_hybrid` unchanged (S-83). The memory reports the
+composite positions of C4: `seq_pos_max` is the last position of both parts
+(H1), `seq_pos_min` the state's position (the attention part holds more):
+
+- `can_reuse_prefix` / `can_continue_at` treat it like a recurrent memory
+  (memory kind `hybrid`): only `n_past == seq_pos_max + 1` keeps the live
+  state. `seq_rm(seq, n_past, -1)` with a smaller `n_past` is refused by the
+  recurrent part (the plan's `seq_rm(0, 9, -1)` after 60 tokens, G-15) and
+  changes neither part;
+- `prompt_cache_reuse` therefore restores a checkpoint or re-processes the
+  prompt, as for `recurrent` (G-17);
+- `checkpoint_store` stores `state_partial_only`: the recurrent section, plus
+  the window of a pure-SWA attention part. `restore_at_or_before` reads it
+  and the same read truncates the attention part behind the restored
+  position, so both parts end at `c` and the engine continues at `c + 1`
+  (G-15: a checkpoint at 8 restores 9). Without a window the attention part
+  must still hold the sequence up to `c`, otherwise the read is refused
+  (`state_mismatch`) and the next older checkpoint is tried; with a window the
+  checkpoint brings its own attention part back;
+- `context_shift` follows `get_can_shift()`, which is the attention part's
+  (true for every v0.1 spec): `seq_rm(n_keep, n_keep + n_discard)` removes
+  the range from the attention part only (it lies before the state), the
+  moves shift the attention part (the K-shift rotates its keys through the
+  `shift_fn`) and the state's position; the state keeps every token it has
+  seen (llama.cpp), so the next token sees the kept attention cells and the
+  full recurrent history (`toy_hybrid::forward_shifted` is the reference);
+- `rollback_ubatch` / `rollback_batch` report the sequences a batch
+  continued (the recurrent part refuses the cut, so the attention part keeps
+  the batch too, H1) and remove the sequences it started from both parts;
+  the engine then calls `seq_rm(s, -1, -1)` or restores a checkpoint;
+- `engine_sim` runs unchanged with a `shift_fn` (the attention layers have
+  RoPE).
+
 ## Chunking (`chunk_sizes`)
 
 `chunk_sizes(n, chunk)` (core, `batch_allocr.hpp`) splits a prompt of `n`

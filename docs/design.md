@@ -707,3 +707,55 @@ payload: `state-format.md` "`hybrid`".
   `InspectTool.HybridSelection` and the registry listings. The shared helper
   `tests/support/hybrid_test_util.hpp` has a toy engine that writes K/V rows
   and folds the recurrent rows of every ubatch.
+
+### Implementation notes M10 (part B)
+
+Verification and integration of `hybrid` (plan 13.1 toy models, 13.3 G-15 /
+G-17, 13.4 P-HYB / P-STATE / P-ATOM, 13.5, 10.2). Deviations and corrected
+expectations: `semantics.md` S-82 to S-86.
+
+- **Keep the last position.** P-HYB found that a window which masks a
+  sequence's last cell for its next token (a window of 1, a chunk boundary)
+  let another sequence take every cell of it, breaking H1. `kv_cache` gained
+  `set_keep_last_position`: its SWA reuse skips cells that hold the last
+  position of an owner; `memory_hybrid` sets it for its attention child
+  (S-82). A plain `kv_cache` and `kv_cache_iswa` keep llama.cpp's rule.
+- **Toy model.** `ref::toy_hybrid` (`ref/include/babe_kv_ref/toy_hybrid.hpp`)
+  reuses the per-token pieces of `toy_transformer` (embedding, QKV with RoPE,
+  attention block with MLP, output norm) and of `toy_recurrent` (the conv /
+  SSM step) through a friend declaration; layer `il` is recurrent if
+  `config.recurrent[il]`. `forward_full` is the cache-free oracle,
+  `forward_shifted` a token-by-token reference of the context shift (the
+  attention layers drop and rotate, the states keep everything), `decode`
+  drives a `memory_i` through `attn()` / `recr()`.
+- **Testkit.** `kv_case_config::hybrid` selects a `memory_hybrid` (even
+  layers attention, odd layers recurrent). `shadow_hybrid`
+  (`shadow_hybrid.hpp`) composes the existing `shadow_kv` and
+  `shadow_recurrent` with the hybrid rules (C3 order, C4 positions, the H1
+  rules of `seq_cp` / `seq_keep` / `seq_add` / `seq_div`, the staged state
+  read with the truncation); `run_hybr_case` (`src/hybr_runner.cpp`, reached
+  through `run_kv_case`) reuses the attention comparisons of `kv_check` and
+  the recurrent placement checks, and checks H1 on the memory after every
+  operation and applied ubatch. `generate_ops` / `random_config`
+  (`config_space::pct_hybrid`) produce hybrid cases; the shrinker and the
+  reproducer work unchanged. New oracle faults `hyb_one_sided_rm`,
+  `hyb_keep_one_stream`, `hyb_cp_partial`, `hyb_no_truncate`; new counters
+  in `run_stats` for the risky cases. `engine_sim` and `babe_kv_policies`
+  needed no change.
+- **Conformance.** A hybrid configuration (2 attention + 2 recurrent layers,
+  both stream layouts), the sequence-state probe for every memory with a
+  state, hybrid variants of C-08 (`toy_hybrid`, checkpoint restore and
+  K-shift), C-13 (attention cells plus one state per sequence with the
+  hybrid rules) and C-15 (`forward_shifted` after the context shift), and
+  per-check expectations (S-84). The parameterized test runs `hybrid`
+  built-in, through the in-process ABI and as `babe.loopback.hybrid`.
+- **Tests.** `tests/numeric/toy_hybrid_test.cpp`,
+  `tests/property/prop_hyb_test.cpp` (P-HYB, the S-07 row, P-ATOM, P-STATE,
+  `toy_hybrid` == `forward_full` in random sessions, the harness),
+  `tests/golden/g15_g17_hybrid_test.cpp` (G-15, G-17 with and without
+  checkpoints, the engine flow, the golden files `state_v1_hybrid.bin` /
+  `state_v1_hybrid_partial.bin`), `tests/unit/policies_hybrid_test.cpp`
+  (policies and `engine_sim`), `Hybrid.TheWindowNeverTakesASequencesLastPosition`,
+  `tests/python/test_hybrid.py` (an engine in Python that writes the K/V
+  rows and folds the states through the facade, G-15 with the payload parsed
+  independently, `seq_keep` across streams), `InspectTool.HybridStateFile`.

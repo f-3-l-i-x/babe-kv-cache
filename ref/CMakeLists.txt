@@ -4,6 +4,7 @@
 add_library(babe_kv_ref STATIC
   src/attention.cpp
   src/rope.cpp
+  src/toy_hybrid.cpp
   src/toy_recurrent.cpp
   src/toy_transformer.cpp)
 add_library(babe_kv::babe_kv_ref ALIAS babe_kv_ref)

@@ -164,6 +164,13 @@ class BABE_KV_EXPORT kv_cache final : public memory_i, public detail::composable
   [[nodiscard]] uint32_t n_seq_max() const noexcept { return params_.n_seq_max; }
   [[nodiscard]] uint32_t n_swa() const noexcept { return n_swa_; }
   [[nodiscard]] swa_type swa() const noexcept { return swa_; }
+  /// With `on`, the SWA reuse of find_slot never takes a cell that holds the
+  /// last position of one of its sequences, so a sequence keeps its last
+  /// position even where the window masks it for the next token (a window
+  /// of 1, a chunk boundary). memory_hybrid sets it for its attention child
+  /// (H1, docs/semantics.md S-82); off by default, as in llama.cpp.
+  void set_keep_last_position(bool on) noexcept { keep_last_ = on; }
+  [[nodiscard]] bool keeps_last_position() const noexcept { return keep_last_; }
   [[nodiscard]] const kv_cells& cells(uint32_t stream) const;
   [[nodiscard]] bool has_layer(int32_t il) const noexcept;
   /// Global layer indices held by this cache, ascending.
@@ -230,6 +237,7 @@ class BABE_KV_EXPORT kv_cache final : public memory_i, public detail::composable
   uint32_t n_stream_ = 1;
   uint32_t n_swa_ = 0;
   swa_type swa_ = swa_type::none;
+  bool keep_last_ = false;  // set_keep_last_position
   memory_info info_;
 
   std::unique_ptr<buffer> buf_;

@@ -23,7 +23,12 @@
 // recurrent) runs one configuration with the recurrent expectations of plan
 // section 8 (docs/semantics.md S-72): C-08 and C-15 use
 // babe_kv_ref::toy_recurrent, C-13 a model of one state per sequence, and
-// the probe of a sequence is its sequence state.
+// the probe of a sequence is its sequence state. A target that takes the
+// hybrid model instead (memory class hybrid: attention, recurrent,
+// attention, recurrent) runs both stream layouts with the hybrid
+// expectations of plan section 9 (docs/semantics.md S-84): C-08 and C-15 use
+// babe_kv_ref::toy_hybrid, C-13 a model of the attention cells and one state
+// per sequence, and the probe of a sequence is its sequence state.
 //
 //   C-01 fresh memory                 C-08 equivalence oracle (toy model)
 //   C-02 positions after n tokens     C-09 seq_add / K-shift capabilities

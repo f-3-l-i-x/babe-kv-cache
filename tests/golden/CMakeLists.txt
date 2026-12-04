@@ -8,6 +8,7 @@ babe_kv_add_test(babe_kv_golden
     g06_g11_data_test.cpp
     g12_attention_test.cpp
     g14_engine_sim_test.cpp
+    g15_g17_hybrid_test.cpp
     g16_g17_iswa_test.cpp
     g17_prompt_test.cpp
     g17_recurrent_test.cpp

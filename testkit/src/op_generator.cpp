@@ -1,4 +1,5 @@
 #include <babe_kv_testkit/op_generator.hpp>
+#include <babe_kv_testkit/shadow_hybrid.hpp>
 #include <babe_kv_testkit/shadow_iswa.hpp>
 #include <babe_kv_testkit/shadow_recurrent.hpp>
 
@@ -79,6 +80,16 @@ kv_case_config random_config(rng& r, const config_space& sp) {
     c.n_kv_pad = 1;
     c.head_dim = 4;
     c.n_layer = 1 + r.below(2);
+    c.rs_size = r.percent(30) ? c.n_seq_max + r.below(3) : 0;
+  }
+  if (sp.pct_hybrid > 0 && r.percent(sp.pct_hybrid)) {
+    // the attention knobs drawn above describe the attention child (a
+    // window makes every attention layer attn_swa)
+    c.hybrid = true;
+    c.recurrent = false;
+    c.iswa = false;
+    c.swa_full = false;
+    c.n_layer = 2 + r.below(2);
     c.rs_size = r.percent(30) ? c.n_seq_max + r.below(3) : 0;
   }
   return c;
@@ -224,6 +235,14 @@ class generator {
       // seq_rm matrix (S-66): behind P, a cut at or before P, a prefix or
       // middle range before P, [0, P], the whole range
       lo = 0;
+    }
+    if constexpr (std::is_same_v<Model, shadow_hybrid>) {
+      // the composite's pos_min is the state's position: the attention
+      // child's positions give the ranges (suffix cuts through the state,
+      // prefix and middle ranges of the attention child alone)
+      if (m_.attn().seq_pos_min(s) >= 0) {
+        lo = m_.attn().seq_pos_min(s);
+      }
     }
     switch (r_.below(7)) {
       case 0:
@@ -380,8 +399,13 @@ class generator {
       o = o.with_n_ubatch(cfg_.n_ubatch + 1);  // invalid_arg
     }
     // a recurrent memory needs embd_all for tokens of several sequences
-    // (split_seq); without it the batch is failed_prepare
-    if (r_.percent(std::is_same_v<Model, shadow_recurrent> && coupled ? 75 : 10)) {
+    // (split_seq); without it the batch is failed_prepare (the hybrid memory
+    // splits shared tokens of one stream with split_equal(sequential = false))
+    const uint32_t pct_embd_all = !coupled                                  ? 10
+                                  : std::is_same_v<Model, shadow_recurrent> ? 75
+                                  : std::is_same_v<Model, shadow_hybrid>    ? 30
+                                                                            : 10;
+    if (r_.percent(pct_embd_all)) {
       o = o.with_embd_all();
     }
     const uint32_t a = r_.below(100);
@@ -496,6 +520,9 @@ class generator {
     if constexpr (std::is_same_v<Model, shadow_recurrent>) {
       lo = lo < 0 ? lo : 0;  // the state covers the positions 0..P
     }
+    if constexpr (std::is_same_v<Model, shadow_hybrid>) {
+      lo = lo < 0 ? lo : m_.attn().seq_pos_min(s);  // the attention child's positions
+    }
     if (lo < 0 || hi - lo < 2) {
       return;
     }
@@ -532,7 +559,9 @@ class generator {
     const auto slot = static_cast<int32_t>(r_.below(3));
     const auto* st = m_.checkpoint(slot);
     if (st == nullptr || r_.percent(50)) {
-      const bool partial = r_.percent(25);
+      // a hybrid checkpoint is mostly the partial state (the recurrent part,
+      // restored atomically with a truncation of the attention part)
+      const bool partial = r_.percent(std::is_same_v<Model, shadow_hybrid> ? 60 : 25);
       if (r_.percent(opt_.pct_invalid)) {
         return op::ckpt_save(invalid_seq(), slot, partial);
       }
@@ -642,6 +671,10 @@ class generator {
 }  // namespace
 
 std::vector<op> generate_ops(const kv_case_config& cfg, uint64_t seed, const gen_options& opt) {
+  if (cfg.hybrid) {
+    generator<shadow_hybrid> g(cfg, seed, opt);
+    return g.run();
+  }
   if (cfg.recurrent) {
     generator<shadow_recurrent> g(cfg, seed, opt);
     return g.run();

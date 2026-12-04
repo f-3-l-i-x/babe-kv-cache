@@ -82,6 +82,11 @@ enum class shadow_fault : uint8_t {
   rec_old_rm_rule,      // seq_rm uses plan 8's older formula (a cut at the tail drops it)
   rec_shared_in_place,  // a decode of a shared state updates it in place (no copy-on-write)
   rec_neg_id_refused,   // seq_rm with a negative id always refuses (llama.cpp, not D3)
+  // shadow_hybrid (M10)
+  hyb_one_sided_rm,  // seq_rm removes from the attention child even if the recurrent child refuses
+  hyb_keep_one_stream,  // seq_keep keeps the other streams' attention cells (llama.cpp, H1 broken)
+  hyb_cp_partial,       // seq_cp accepts a partial range (attention copies it, the state is shared)
+  hyb_no_truncate,      // a state_partial_only read leaves the attention child as it was
 };
 
 /// Element d (of n_embd_{k,v}_gqa) of the K (is_v = false) or V row that the
@@ -273,6 +278,9 @@ class shadow_kv {
 
   void set_fault(shadow_fault f) noexcept { fault_ = f; }
   [[nodiscard]] shadow_fault fault() const noexcept { return fault_; }
+  /// kv_cache::set_keep_last_position: the SWA reuse never takes a cell that
+  /// holds the last position of one of its sequences (S-82).
+  void set_keep_last(bool on) noexcept { keep_last_ = on; }
   [[nodiscard]] std::string dump() const;
 
  private:
@@ -292,6 +300,7 @@ class shadow_kv {
   std::map<int32_t, shadow_state> slots_;    // checkpoints
   uint64_t next_payload_ = 1;
   shadow_fault fault_ = shadow_fault::none;
+  bool keep_last_ = false;
 };
 
 /// Owns the arrays of a batch_view built from the tokens of a decode op.

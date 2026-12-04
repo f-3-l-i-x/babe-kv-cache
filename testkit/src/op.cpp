@@ -67,8 +67,21 @@ model_memory_spec kv_case_config::spec() const {
   }
   model_memory_spec s = model_memory_spec::transformer(n_layer, 2, head_dim);
   s.arch = "testkit";
+  if (hybrid) {
+    s.arch = "testkit-hybrid";
+    for (uint32_t il = 1; il < n_layer; il += 2) {
+      layer_spec l;
+      l.kind = layer_kind::recurrent;
+      l.n_embd_r = 3 + il;
+      l.n_embd_s = 5 + il;
+      s.layers[il] = l;
+    }
+  }
   if (swa != swa_type::none) {
     for (size_t il = 0; il < s.layers.size(); ++il) {
+      if (s.layers[il].kind == layer_kind::recurrent) {
+        continue;
+      }
       if (!iswa || il % 2 == 1) {
         s.layers[il].kind = layer_kind::attn_swa;
       }
@@ -124,6 +137,9 @@ std::string kv_case_config::describe() const {
   if (recurrent) {
     os << " recurrent=true rs_size=" << rs_size;
   }
+  if (hybrid) {
+    os << " hybrid=true rs_size=" << rs_size;
+  }
   return os.str();
 }
 
@@ -150,6 +166,10 @@ std::string kv_case_config::to_cpp(const std::string& var) const {
   }
   if (recurrent) {
     os << "  " << var << ".recurrent = true;\n";
+    os << "  " << var << ".rs_size = " << rs_size << ";\n";
+  }
+  if (hybrid) {
+    os << "  " << var << ".hybrid = true;\n";
     os << "  " << var << ".rs_size = " << rs_size << ";\n";
   }
   return os.str();
