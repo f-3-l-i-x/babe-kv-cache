@@ -45,14 +45,20 @@ target_compile_definitions(babe_kv_plugin_tests PRIVATE
   BABE_KV_LINK_SMOKE_PLUGIN="$<TARGET_FILE:babe_kv_link_smoke_plugin>")
 
 # Out-of-memory injection on the host side of the C ABI. Its own executable:
-# it replaces the global operator new.
-babe_kv_add_test(babe_kv_plugin_oom_tests
-  LABEL plugin
-  SOURCES cabi_oom_test.cpp
-  LINK_LIBRARIES babe_kv babe_kv_testkit)
-target_include_directories(babe_kv_plugin_oom_tests PRIVATE
-  "${PROJECT_SOURCE_DIR}/tests/support"
-  "${PROJECT_SOURCE_DIR}/plugins/loopback")
+# it replaces the global operator new and delete. Not built under
+# ThreadSanitizer: Clang links the TSan runtime statically, and that runtime
+# defines the global operator new and delete as strong symbols, so the
+# replacement is a duplicate definition at link time. The test is single
+# threaded and runs in every other configuration, including asan-ubsan.
+if(NOT "thread" IN_LIST BABE_KV_SANITIZE)
+  babe_kv_add_test(babe_kv_plugin_oom_tests
+    LABEL plugin
+    SOURCES cabi_oom_test.cpp
+    LINK_LIBRARIES babe_kv babe_kv_testkit)
+  target_include_directories(babe_kv_plugin_oom_tests PRIVATE
+    "${PROJECT_SOURCE_DIR}/tests/support"
+    "${PROJECT_SOURCE_DIR}/plugins/loopback")
+endif()
 
 # Real shared objects of plugins/bad and c_minimal_kv (PL-01, PL-03..PL-08,
 # PL-15, PL-16) and the host C facade (C++ and C11 callers).
