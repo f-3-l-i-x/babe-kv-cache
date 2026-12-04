@@ -153,3 +153,43 @@ Deviations: `semantics.md` S-09 to S-17. Rules in detail: `policies.md`.
 - **Header check:** `tests/unit` builds one generated translation unit per
   public header (`babe_kv_header_check`), so every header must be
   self-contained.
+
+### Implementation notes M3
+
+Memory interface (`memory.hpp`, `io.hpp`), `kv_cells` and the metadata side of
+`kv_cache` in `src/kv/`. Deviations and verified corrections: `semantics.md`
+S-18 to S-27 (and S-08, now implemented).
+
+- **`memory.hpp`** follows plan section 5. Additions: `combine()`/`is_fail()`
+  (llama's status helpers, for composites), `to_string(memory_status)`;
+  `state_size` has a default implementation (`counting_writer`); the
+  interfaces are non-copyable. `detail::seq_op`/`composable_i` live at the end
+  of `memory.hpp` (no separate `detail/composable.hpp`).
+- **`io.hpp`:** `io_write_i`/`io_read_i` with `buffer_writer`,
+  `buffer_reader` and `counting_writer`; file streams come with the state
+  format (M7).
+- **`kv_cells`:** the sequence bitset is `seq_set` (4 × `uint64_t` with
+  `popcount`/`countr_zero` iteration); per-sequence positions are
+  `std::set<std::pair<pos, cell>>` like llama.cpp (S-24). Preconditions throw
+  instead of asserting (S-25). A friend `test::kv_cells_access` lets the unit
+  tests corrupt internals to prove that every invariant check fires.
+- **`kv_cache`:** one 64-byte aligned buffer holds all K/V tensors
+  (`cache_k_l<il>`, `cache_v_l<il>`); `get_breakdown()` reports the tensor
+  bytes without alignment padding, so it equals `estimate_bytes`.
+  `prepare()` keeps an undo log (slot cells, or a full stream snapshot as
+  soon as a slot reuses an occupied cell) and restores heads and the I7
+  bookkeeping, so `init_batch` never changes `state_digest` (S-18).
+  I7 is checked through a per-sequence "SWA floor" (highest evicted
+  position); it is reset when the sequence is emptied, shifted or copied
+  into. A mutation counter (`generation()`) makes stale contexts refuse
+  `apply()`.
+- **`kv_cache_context`:** batch, update (K-shift through `kv_cache::update`)
+  and reservation (`init_full`, which owns its `ubatch_reserve` allocator)
+  contexts. `stream_tokens`/`slot_indices`/`get_n_kv`/`set_input_kq_mask` are
+  complete; `cpy_k`/`cpy_v`/`get_k`/`get_v` return failure until M5, the
+  state I/O throws `error(unsupported)` until M7 (`state_write` already
+  throws `pending_update` first, V5).
+- **`state_digest`:** a word-wise 64-bit hash (FNV-style multiply plus a
+  splitmix finaliser) over cell metadata, heads, SWA floors and all tensor
+  bytes; only compared within one process.
+

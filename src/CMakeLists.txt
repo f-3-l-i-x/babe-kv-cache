@@ -11,12 +11,15 @@ set(BABE_KV_CORE_SOURCES
   core/buffer.cpp
   core/dtype.cpp
   core/error.cpp
+  core/io.cpp
   core/memory.cpp
   core/model_spec.cpp
   core/ops.cpp
   core/params.cpp
   core/q8_0.cpp
-  core/tensor.cpp)
+  core/tensor.cpp
+  kv/kv_cache.cpp
+  kv/kv_cells.cpp)
 
 set(BABE_KV_GENERATED_INCLUDE_DIR "${PROJECT_BINARY_DIR}/include")
 

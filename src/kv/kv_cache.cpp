@@ -1,0 +1,1266 @@
+// kv_cache: port of llama_kv_cache (src/llama-kv-cache.cpp at 32da68d),
+// metadata side. Deviations: docs/semantics.md (S-18 ff.).
+#include <babe_kv/allocator.hpp>
+#include <babe_kv/batch_allocr.hpp>
+#include <babe_kv/dtype.hpp>
+#include <babe_kv/error.hpp>
+#include <babe_kv/kv_cache.hpp>
+#include <babe_kv/ops.hpp>
+
+#include <algorithm>
+#include <cstdlib>
+#include <limits>
+#include <ostream>
+#include <string>
+#include <utility>
+
+#include "digest.hpp"
+
+namespace babe::kv {
+
+namespace {
+
+constexpr pos_t pos_inf = std::numeric_limits<pos_t>::max();
+
+// llama.h: p0 < 0 -> 0, p1 < 0 -> infinity
+void normalize_range(pos_t& p0, pos_t& p1) noexcept {
+  if (p0 < 0) {
+    p0 = 0;
+  }
+  if (p1 < 0) {
+    p1 = pos_inf;
+  }
+}
+
+uint32_t round_up(uint32_t x, uint32_t n) noexcept {
+  const uint64_t r = (static_cast<uint64_t>(x) + n - 1) / n * n;
+  return r > std::numeric_limits<uint32_t>::max() ? std::numeric_limits<uint32_t>::max()
+                                                  : static_cast<uint32_t>(r);
+}
+
+size_t align_up(size_t x) {
+  const size_t a = buffer_alignment;
+  if (x > detail::max_object_bytes - (a - 1)) {
+    throw error(errc::invalid_arg, "kv_cache: cache size overflows");
+  }
+  return (x + a - 1) / a * a;
+}
+
+size_t tensor_bytes(dtype t, const std::array<int64_t, 4>& ne) {
+  size_t bytes = row_bytes(t, ne[0]);
+  for (size_t d = 1; d < 4; ++d) {
+    if (!detail::checked_mul(bytes, static_cast<size_t>(ne[d]), bytes)) {
+      throw error(errc::invalid_arg, "kv_cache: tensor size overflows");
+    }
+  }
+  return bytes;
+}
+
+[[noreturn]] void fail_invariant(const std::string& msg) {
+  throw error(errc::internal, "kv_cache invariant violated: " + msg);
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// slot_info
+
+bool kv_cache::slot_info::is_contiguous() const noexcept {
+  for (const auto& v : idxs) {
+    for (size_t k = 1; k < v.size(); ++k) {
+      if (v[k] != v[k - 1] + 1) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// construction
+
+kv_cache::kv_cache(const model_memory_spec& spec, const memory_params& params,
+                   const layer_filter& filter, uint32_t kv_size_override, uint32_t n_swa,
+                   swa_type swa)
+    : spec_(spec),
+      params_(params),
+      kv_size_(kv_size_override != 0 ? kv_size_override : params.kv_size),
+      n_stream_(params.n_stream()) {
+  params_.validate(spec_);
+
+  std::vector<int32_t> ids;
+  bool has_full = false;
+  bool has_swa = false;
+  for (size_t i = 0; i < spec_.layers.size(); ++i) {
+    const auto il = static_cast<int32_t>(i);
+    const layer_kind k = spec_.layers[i].kind;
+    if (!is_attention(k) || (filter && !filter(il))) {
+      continue;
+    }
+    ids.push_back(il);
+    has_full = has_full || k == layer_kind::attn_full;
+    has_swa = has_swa || k == layer_kind::attn_swa;
+  }
+
+  if (!is_valid(swa)) {
+    throw error(errc::invalid_arg, "kv_cache: invalid swa_type");
+  }
+  if (swa == swa_type::none && n_swa == 0 && has_swa && !has_full) {
+    swa = spec_.swa;  // pure SWA model (plan 4.3 rule 5)
+    n_swa = spec_.n_swa;
+  }
+  if (swa == swa_type::none && n_swa != 0) {
+    throw error(errc::invalid_arg, "kv_cache: n_swa > 0 needs a swa_type");
+  }
+  if (swa != swa_type::none && n_swa == 0) {
+    throw error(errc::invalid_arg, "kv_cache: a sliding window needs n_swa >= 1");
+  }
+  if (has_full && has_swa) {
+    throw error(errc::invalid_arg,
+                "kv_cache: attn_full and attn_swa layers mixed in one cache (use kv_cache_iswa)");
+  }
+  if (swa != swa_type::none && has_full) {
+    throw error(errc::invalid_arg, "kv_cache: a sliding window cannot apply to attn_full layers");
+  }
+  n_swa_ = n_swa;
+  swa_ = swa;
+
+  // layout: one buffer, tensors 64-byte aligned
+  struct plan_t {
+    int32_t il;
+    std::array<int64_t, 4> ne_k, ne_v;
+    size_t off_k, off_v;
+  };
+  std::vector<plan_t> plan;
+  size_t total = 0;
+  const auto kv = static_cast<int64_t>(kv_size_);
+  const auto ns = static_cast<int64_t>(n_stream_);
+  for (const int32_t il : ids) {
+    const auto ek = static_cast<int64_t>(spec_.n_embd_k_gqa(il));
+    const auto ev = static_cast<int64_t>(spec_.n_embd_v_gqa(il));
+    plan_t p{il, {ek, kv, ns, 1}, {ev, kv, ns, 1}, 0, 0};
+    if (params_.v_trans) {
+      p.ne_v = {kv, ev, ns, 1};
+    }
+    p.off_k = total;
+    total = align_up(total + tensor_bytes(params_.type_k, p.ne_k));
+    p.off_v = total;
+    total = align_up(total + tensor_bytes(params_.type_v, p.ne_v));
+    plan.push_back(p);
+  }
+  allocator_i& alloc = params_.alloc != nullptr ? *params_.alloc : default_allocator();
+  buf_ = std::make_unique<buffer>(total, alloc);
+  layers_.reserve(plan.size());
+  for (const plan_t& p : plan) {
+    const std::string suffix = std::to_string(p.il);
+    layers_.push_back(layer{p.il,
+                            tensor("cache_k_l" + suffix, params_.type_k, p.ne_k, *buf_, p.off_k),
+                            tensor("cache_v_l" + suffix, params_.type_v, p.ne_v, *buf_, p.off_v)});
+    map_layer_ids_[p.il] = layers_.size() - 1;
+  }
+
+  v_cells_.resize(n_stream_);
+  for (auto& c : v_cells_) {
+    c.resize(kv_size_);
+  }
+  v_heads_.assign(n_stream_, 0);
+  seq_to_stream_.resize(params_.n_seq_max);
+  for (uint32_t s = 0; s < params_.n_seq_max; ++s) {
+    seq_to_stream_[s] = params_.unified ? 0 : s;
+  }
+  swa_floor_.assign(params_.n_seq_max, -1);
+
+  info_.name = "kv";
+  info_.version = "0.1.0";
+  info_.origin = "builtin";
+  info_.state_format_id = "babe.kv.1";
+  info_.kind = memory_kind::attention;
+  info_.caps = cap_seq_cp | cap_shift | cap_partial_seq_rm | cap_unified | cap_multi_stream |
+               cap_f16 | cap_q8_0 | cap_seq_add | cap_composable;
+  info_.caps |= swa_ == swa_type::none ? cap_attn_full : cap_attn_swa;
+  info_.n_stream = n_stream_;
+  info_.unified = params_.unified;
+  info_.swa = swa_;
+  info_.n_swa = n_swa_;
+}
+
+kv_cache::~kv_cache() = default;
+
+// ---------------------------------------------------------------------------
+// accessors
+
+uint32_t kv_cache::head(uint32_t stream) const {
+  if (stream >= n_stream_) {
+    throw error(errc::invalid_arg, "kv_cache::head: stream out of range");
+  }
+  return v_heads_[stream];
+}
+
+uint32_t kv_cache::seq_to_stream(seq_id_t seq) const {
+  check_seq(seq, "seq_to_stream");
+  return seq_to_stream_[static_cast<size_t>(seq)];
+}
+
+const kv_cells& kv_cache::cells(uint32_t stream) const {
+  if (stream >= n_stream_) {
+    throw error(errc::invalid_arg, "kv_cache::cells: stream out of range");
+  }
+  return v_cells_[stream];
+}
+
+bool kv_cache::has_layer(int32_t il) const noexcept {
+  return map_layer_ids_.count(il) != 0;
+}
+
+std::vector<int32_t> kv_cache::layer_ids() const {
+  std::vector<int32_t> ids;
+  ids.reserve(layers_.size());
+  for (const layer& l : layers_) {
+    ids.push_back(l.il);
+  }
+  return ids;
+}
+
+tensor_view kv_cache::k_tensor(int32_t il) const noexcept {
+  const auto it = map_layer_ids_.find(il);
+  return it == map_layer_ids_.end() ? tensor_view{} : layers_[it->second].k.view();
+}
+
+tensor_view kv_cache::v_tensor(int32_t il) const noexcept {
+  const auto it = map_layer_ids_.find(il);
+  return it == map_layer_ids_.end() ? tensor_view{} : layers_[it->second].v.view();
+}
+
+bool kv_cache::has_pending_shift() const noexcept {
+  return std::any_of(v_cells_.begin(), v_cells_.end(),
+                     [](const kv_cells& c) { return c.get_has_shift(); });
+}
+
+bool kv_cache::get_can_shift() const {
+  // llama_kv_cache::get_can_shift: false only for M-RoPE (n_pos_per_embd > 1);
+  // no RoPE requirement (verified part 1, 3.13)
+  return spec_.n_pos_per_token == 1;
+}
+
+uint32_t kv_cache::get_n_kv(const slot_info& sinfo) const noexcept {
+  const uint32_t pad = std::max<uint32_t>(params_.n_kv_pad, 1);
+  uint32_t result = 0;
+  for (const uint32_t s : sinfo.strm) {
+    const uint32_t used = v_cells_[s].used_max_p1();
+    result = std::max(result, std::min(kv_size_, std::max(pad, round_up(used, pad))));
+  }
+  return result;
+}
+
+bool kv_cache::is_masked_swa(uint32_t n_swa, swa_type type, pos_t p_cell, pos_t p_token) noexcept {
+  const int64_t d = static_cast<int64_t>(p_token) - p_cell;
+  switch (type) {
+    case swa_type::none:
+      return false;
+    case swa_type::standard:
+      return d >= static_cast<int64_t>(n_swa);
+    case swa_type::chunked: {
+      if (n_swa == 0) {
+        return true;
+      }
+      const int64_t n = n_swa;
+      const int64_t start = (static_cast<int64_t>(p_token) / n) * n;
+      return p_cell < start;
+    }
+    case swa_type::symmetric: {
+      const int64_t half = static_cast<int64_t>(n_swa / 2);
+      return d < -half || d > half;
+    }
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// validation helpers
+
+void kv_cache::check_seq(seq_id_t seq, const char* what) const {
+  if (seq < 0 || static_cast<uint32_t>(seq) >= params_.n_seq_max) {
+    throw error(errc::invalid_arg, std::string("kv_cache::") + what + ": sequence id " +
+                                       std::to_string(seq) + " outside [0, " +
+                                       std::to_string(params_.n_seq_max) + ")");
+  }
+}
+
+void kv_cache::validate_op(const detail::seq_op& op) const {
+  pos_t p0 = op.p0;
+  pos_t p1 = op.p1;
+  switch (op.kind) {
+    case detail::seq_op::cp: {
+      check_seq(op.seq, "seq_cp");
+      check_seq(op.dst, "seq_cp");
+      if (op.seq == op.dst) {
+        return;
+      }
+      normalize_range(p0, p1);
+      const uint32_t s_src = seq_to_stream_[static_cast<size_t>(op.seq)];
+      const uint32_t s_dst = seq_to_stream_[static_cast<size_t>(op.dst)];
+      if (s_src != s_dst) {
+        const kv_cells& c = v_cells_[s_src];
+        const pos_t pmin = c.seq_pos_min(op.seq);
+        const pos_t pmax = c.seq_pos_max(op.seq);
+        if (pmin >= 0 && (p0 > pmin || p1 <= pmax)) {
+          throw error(errc::unsupported,
+                      "kv_cache::seq_cp: copies between streams take whole sequences only "
+                      "(range must cover [" +
+                          std::to_string(pmin) + ", " + std::to_string(pmax) + "])");
+        }
+      }
+      return;
+    }
+    case detail::seq_op::keep:
+      check_seq(op.seq, "seq_keep");
+      return;
+    case detail::seq_op::add:
+    case detail::seq_op::div: {
+      const bool is_add = op.kind == detail::seq_op::add;
+      check_seq(op.seq, is_add ? "seq_add" : "seq_div");
+      if (!is_add && op.arg < 1) {
+        throw error(errc::invalid_arg,
+                    "kv_cache::seq_div: divisor " + std::to_string(op.arg) + " < 1");
+      }
+      if ((is_add && op.arg == 0) || (!is_add && op.arg == 1)) {
+        return;
+      }
+      normalize_range(p0, p1);
+      if (p0 == p1) {
+        return;
+      }
+      const kv_cells& c = v_cells_[seq_to_stream_[static_cast<size_t>(op.seq)]];
+      for (const uint32_t i : c.seq_cells(op.seq, p0, p1)) {
+        if (c.seq_count(i) > 1) {
+          throw error(errc::unsupported,
+                      std::string("kv_cache::") + (is_add ? "seq_add" : "seq_div") + ": cell " +
+                          std::to_string(i) + " (pos " + std::to_string(c.pos_get(i)) +
+                          ") is shared by several sequences");
+        }
+        const int64_t p = c.pos_get(i);
+        const int64_t new_p = is_add ? p + op.arg : p / op.arg;
+        const int64_t sh = static_cast<int64_t>(c.get_shift(i)) + (new_p - p);
+        if (new_p > pos_inf || sh > pos_inf || sh < std::numeric_limits<pos_t>::min()) {
+          throw error(errc::invalid_arg, std::string("kv_cache::") +
+                                             (is_add ? "seq_add" : "seq_div") +
+                                             ": position or shift overflows");
+        }
+      }
+      return;
+    }
+  }
+  throw error(errc::invalid_arg, "kv_cache: unknown seq_op kind");
+}
+
+errc kv_cache::check_seq_op(const detail::seq_op& op) const {
+  try {
+    validate_op(op);
+  } catch (const error& e) {
+    return e.code();
+  }
+  return errc::ok;
+}
+
+void kv_cache::validate_ubatch(const ubatch& ub) const {
+  auto fail = [](const std::string& msg) { throw error(errc::invalid_batch, "kv_cache: " + msg); };
+  const uint32_t n = ub.n_tokens;
+  if (n == 0) {
+    fail("empty ubatch");
+  }
+  if (ub.pos.size() < n || ub.n_seq_id.size() < n || ub.seq_id.size() < n) {
+    fail("ubatch arrays shorter than n_tokens");
+  }
+  for (uint32_t i = 0; i < n; ++i) {
+    if (ub.pos[i] < 0) {
+      fail("negative position");
+    }
+    const int32_t k = ub.n_seq_id[i];
+    if (k < 1 || ub.seq_id[i] == nullptr) {
+      fail("token without sequence");
+    }
+    for (int32_t a = 0; a < k; ++a) {
+      const seq_id_t s = ub.seq_id[i][a];
+      if (s < 0 || static_cast<uint32_t>(s) >= params_.n_seq_max) {
+        fail("sequence id " + std::to_string(s) + " outside [0, " +
+             std::to_string(params_.n_seq_max) + ")");
+      }
+      for (int32_t b = 0; b < a; ++b) {
+        if (ub.seq_id[i][b] == s) {
+          fail("repeated sequence id in a token");
+        }
+      }
+    }
+  }
+  if (n_stream_ > 1) {
+    const uint32_t ng = ub.n_seqs_unq;
+    if (ng == 0 || n % ng != 0) {
+      fail("n_tokens is not a multiple of n_seqs_unq (multi-stream ubatches need an equal split)");
+    }
+    const uint32_t per = n / ng;
+    std::vector<bool> seen(params_.n_seq_max, false);
+    for (uint32_t g = 0; g < ng; ++g) {
+      const seq_id_t s = ub.seq_id[static_cast<size_t>(g) * per][0];
+      if (seen[static_cast<size_t>(s)]) {
+        fail("a sequence appears in two groups of a multi-stream ubatch");
+      }
+      seen[static_cast<size_t>(s)] = true;
+      for (uint32_t ii = 0; ii < per; ++ii) {
+        const uint32_t i = g * per + ii;
+        if (ub.n_seq_id[i] != 1 || ub.seq_id[i][0] != s) {
+          fail("multi-stream ubatch: every group must hold exactly one sequence");
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// slots
+
+kv_cache::slot_info kv_cache::find_slot(const ubatch& ub, bool cont) const {
+  cont = cont || params_.require_contiguous;
+  uint32_t n_tokens = ub.n_tokens;
+  uint32_t n_groups = 1;
+  if (n_stream_ > 1) {
+    n_groups = ub.n_seqs_unq;
+    if (n_groups == 0 || n_tokens % n_groups != 0) {
+      return {};
+    }
+    n_tokens /= n_groups;
+  }
+  if (n_tokens == 0) {
+    return {};
+  }
+
+  slot_info res;
+  res.s0 = std::numeric_limits<uint32_t>::max();
+  res.s1 = 0;
+  res.strm.resize(n_groups);
+  res.idxs.resize(n_groups);
+
+  for (uint32_t g = 0; g < n_groups; ++g) {
+    const seq_id_t seq = ub.seq_id[static_cast<size_t>(g) * n_tokens][0];
+    const uint32_t strm = seq_to_stream_[static_cast<size_t>(seq)];
+    res.s0 = std::min(res.s0, strm);
+    res.s1 = std::max(res.s1, strm);
+    res.strm[g] = strm;
+    auto& idxs = res.idxs[g];
+    idxs.reserve(n_tokens);
+
+    const kv_cells& cells = v_cells_[strm];
+    const uint32_t size = cells.size();
+    uint32_t head_cur = v_heads_[strm];
+
+    // enough unused cells before the head -> search from the start, hoping to fill it
+    if (static_cast<uint64_t>(head_cur) > cells.get_used() + 2ULL * n_tokens) {
+      head_cur = 0;
+    }
+    if (n_tokens > size) {
+      return {};
+    }
+
+    uint32_t n_tested = 0;
+    const uint32_t n_test = cont ? n_tokens : 1;
+    while (true) {
+      if (static_cast<uint64_t>(head_cur) + n_test > size) {
+        n_tested += size - head_cur;
+        head_cur = 0;
+        continue;
+      }
+      for (uint32_t k = 0; k < n_test; ++k) {
+        const uint32_t idx = head_cur;
+        ++head_cur;
+        ++n_tested;
+
+        bool can_use = cells.is_empty(idx);
+        if (!can_use && cells.seq_count(idx) == 1) {
+          // SWA: reuse a cell that is masked for its sequence's next token
+          can_use = is_masked_swa(n_swa_, swa_, cells.pos_get(idx),
+                                  cells.seq_pos_max(cells.seq_get(idx)) + 1);
+        } else if (!can_use && n_swa_ > 0 && swa_ != swa_type::none) {
+          // shared cell: must be masked for every owner (verified part 1, 3.2)
+          const pos_t p_cell = cells.pos_get(idx);
+          can_use = true;
+          cells.seq_get_all(idx).for_each([&](seq_id_t s) {
+            if (can_use && !is_masked_swa(n_swa_, swa_, p_cell, cells.seq_pos_max(s) + 1)) {
+              can_use = false;
+            }
+          });
+        }
+
+        if (can_use) {
+          idxs.push_back(idx);
+        } else if (cont) {
+          break;
+        }
+      }
+      if (idxs.size() == n_tokens) {
+        break;
+      }
+      if (cont) {
+        idxs.clear();
+      }
+      if (n_tested >= size) {
+        return {};
+      }
+    }
+    if (idxs.size() < n_tokens) {
+      return {};
+    }
+  }
+  return res;
+}
+
+void kv_cache::apply_ubatch(const slot_info& sinfo, const ubatch& ub) {
+  const size_t per = sinfo.size();
+  if (sinfo.empty() || sinfo.strm.size() != sinfo.idxs.size() ||
+      per * sinfo.n_groups() != ub.n_tokens) {
+    throw error(errc::invalid_arg, "kv_cache::apply_ubatch: slot does not match the ubatch");
+  }
+  ++gen_;
+  sync_swa_floors();
+
+  std::vector<pos_t> max_rm(params_.n_seq_max, -1);
+  bool any_rm = false;
+  for (uint32_t g = 0; g < sinfo.n_groups(); ++g) {
+    kv_cells& cells = v_cells_[sinfo.strm[g]];
+    for (size_t ii = 0; ii < per; ++ii) {
+      const size_t i = g * per + ii;
+      const uint32_t idx = sinfo.idxs[g][ii];
+      if (!cells.is_empty(idx)) {
+        // SWA reuse; the cell can be shared by several sequences
+        const pos_t p = cells.pos_get(idx);
+        cells.seq_get_all(idx).for_each([&](seq_id_t s) {
+          max_rm[static_cast<size_t>(s)] = std::max(max_rm[static_cast<size_t>(s)], p);
+        });
+        any_rm = true;
+        cells.rm(idx);
+      }
+      cells.pos_set(idx, ub.pos[i]);
+      for (int32_t k = 0; k < ub.n_seq_id[i]; ++k) {
+        cells.seq_add(idx, ub.seq_id[i][k]);
+      }
+    }
+  }
+
+  // I7: purge every position of an evicted sequence up to the evicted one,
+  // so that reuse leaves no holes (llama.cpp PR #13746)
+  if (any_rm) {
+    for (size_t s = 0; s < max_rm.size(); ++s) {
+      if (max_rm[s] == -1) {
+        continue;
+      }
+      const auto sid = static_cast<seq_id_t>(s);
+      const kv_cells& cells = v_cells_[seq_to_stream_[s]];
+      const pos_t pmin = cells.seq_pos_min(sid);
+      if (pmin >= 0 && pmin <= max_rm[s]) {
+        seq_rm_impl(sid, pmin, max_rm[s] + 1);
+      }
+      swa_floor_[s] = std::max(swa_floor_[s], max_rm[s]);
+    }
+    sync_swa_floors();
+  }
+
+  for (uint32_t g = 0; g < sinfo.n_groups(); ++g) {
+    v_heads_[sinfo.strm[g]] = sinfo.idxs[g].back() + 1;
+  }
+}
+
+std::vector<kv_cache::slot_info> kv_cache::prepare(std::span<const ubatch> ubatches) {
+  // Undo log. A stream gets a full snapshot as soon as one of its slot cells
+  // is occupied (SWA reuse: the I7 purge can touch cells outside the slot);
+  // otherwise only the slot cells are saved. Restored in reverse order.
+  struct undo_t {
+    uint32_t stream;
+    bool full;
+    std::vector<uint32_t> idxs;
+    kv_cells saved;
+  };
+  std::vector<undo_t> undo;
+  std::vector<bool> full_saved(n_stream_, false);
+  const std::vector<uint32_t> heads_old = v_heads_;
+  const std::vector<pos_t> floors_old = swa_floor_;
+  const uint64_t gen_old = gen_;
+
+  auto restore = [&]() {
+    for (auto it = undo.rbegin(); it != undo.rend(); ++it) {
+      if (it->full) {
+        v_cells_[it->stream].restore_all(it->saved);
+      } else {
+        v_cells_[it->stream].set(it->idxs, it->saved);
+      }
+    }
+    v_heads_ = heads_old;
+    swa_floor_ = floors_old;
+    gen_ = gen_old;
+  };
+
+  for (const ubatch& ub : ubatches) {
+    validate_ubatch(ub);
+  }
+  std::vector<slot_info> res;
+  bool success = true;
+  try {
+    for (const ubatch& ub : ubatches) {
+      slot_info sinfo = find_slot(ub, false);
+      if (sinfo.empty()) {
+        success = false;
+        break;
+      }
+      for (uint32_t g = 0; g < sinfo.n_groups(); ++g) {
+        const uint32_t strm = sinfo.strm[g];
+        if (full_saved[strm]) {
+          continue;
+        }
+        const kv_cells& cells = v_cells_[strm];
+        const bool reuse = std::any_of(sinfo.idxs[g].begin(), sinfo.idxs[g].end(),
+                                       [&](uint32_t i) { return !cells.is_empty(i); });
+        if (reuse) {
+          undo.push_back(undo_t{strm, true, {}, cells.snapshot_all()});
+          full_saved[strm] = true;
+        } else {
+          undo.push_back(undo_t{strm, false, sinfo.idxs[g], cells.cp(sinfo.idxs[g])});
+        }
+      }
+      apply_ubatch(sinfo, ub);
+      res.push_back(std::move(sinfo));
+    }
+  } catch (...) {
+    restore();
+    throw;
+  }
+  restore();
+  if (!success) {
+    return {};
+  }
+  return res;
+}
+
+// ---------------------------------------------------------------------------
+// batch / update contexts
+
+memory_context_ptr kv_cache::make_batch_context(std::span<const ubatch> ubatches) {
+  if (has_pending_shift()) {
+    return std::make_unique<kv_cache_context>(memory_status::failed_prepare);  // V5
+  }
+  std::vector<slot_info> sinfos = prepare(ubatches);
+  if (sinfos.empty()) {
+    return std::make_unique<kv_cache_context>(memory_status::failed_prepare);
+  }
+  return std::make_unique<kv_cache_context>(this, std::move(sinfos),
+                                            std::vector<ubatch>(ubatches.begin(), ubatches.end()));
+}
+
+memory_context_ptr kv_cache::init_batch(batch_allocr& balloc, uint32_t n_ubatch, bool embd_all) {
+  if (n_ubatch == 0 || n_ubatch > params_.n_ubatch) {
+    throw error(errc::invalid_arg,
+                "kv_cache::init_batch: n_ubatch " + std::to_string(n_ubatch) +
+                    " outside [1, params.n_ubatch = " + std::to_string(params_.n_ubatch) + "]");
+  }
+  if (has_pending_shift()) {
+    return std::make_unique<kv_cache_context>(memory_status::failed_prepare);  // V5
+  }
+  balloc.split_reset();
+  std::vector<ubatch> ubatches;
+  while (true) {
+    ubatch ub = n_stream_ == 1 ? balloc.split_simple(n_ubatch)
+                : embd_all     ? balloc.split_seq(n_ubatch)
+                               : balloc.split_equal(n_ubatch, true);
+    if (ub.n_tokens == 0) {
+      break;
+    }
+    ubatches.push_back(ub);
+  }
+  if (ubatches.empty() || balloc.n_used() < balloc.n_tokens()) {
+    return std::make_unique<kv_cache_context>(memory_status::failed_prepare);
+  }
+  return make_batch_context(ubatches);
+}
+
+memory_context_ptr kv_cache::init_ubatches(std::span<const ubatch> ubatches) {
+  if (ubatches.empty()) {
+    return std::make_unique<kv_cache_context>(memory_status::failed_prepare);
+  }
+  return make_batch_context(ubatches);
+}
+
+memory_context_ptr kv_cache::init_full() {
+  return kv_cache_context::make_full(this);
+}
+
+memory_context_ptr kv_cache::init_update(const shift_fn* fn, bool /*optimize: defrag is a no-op*/) {
+  if (!has_pending_shift()) {
+    return std::make_unique<kv_cache_context>(memory_status::no_update);
+  }
+  const bool need_fn = spec_.rope.has_value() && !layers_.empty();
+  if (!get_can_shift() || (need_fn && (fn == nullptr || !*fn))) {
+    return std::make_unique<kv_cache_context>(memory_status::failed_compute);
+  }
+  std::optional<shift_fn> f;
+  if (fn != nullptr && *fn) {
+    f = *fn;
+  }
+  return std::make_unique<kv_cache_context>(this, std::move(f));
+}
+
+bool kv_cache::update(const shift_fn* fn) {
+  if (!has_pending_shift() || !get_can_shift()) {
+    return false;
+  }
+  if (spec_.rope.has_value() && !layers_.empty()) {
+    if (fn == nullptr || !*fn) {
+      return false;
+    }
+    std::vector<pos_t> delta(kv_size_);
+    for (uint32_t s = 0; s < n_stream_; ++s) {
+      const kv_cells& cells = v_cells_[s];
+      if (!cells.get_has_shift()) {
+        continue;
+      }
+      for (uint32_t i = 0; i < kv_size_; ++i) {
+        delta[i] = cells.is_empty(i) ? 0 : cells.get_shift(i);
+      }
+      for (const layer& l : layers_) {
+        (*fn)(l.il, s, l.k.stream(s), delta, *spec_.rope);
+      }
+    }
+  }
+  for (auto& c : v_cells_) {
+    c.reset_shift();
+  }
+  ++gen_;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// sequence operations
+
+void kv_cache::move_head_back(uint32_t stream, uint32_t new_head) noexcept {
+  if (new_head != kv_size_ && new_head < v_heads_[stream]) {
+    v_heads_[stream] = new_head;
+  }
+}
+
+void kv_cache::sync_swa_floors() noexcept {
+  for (size_t s = 0; s < swa_floor_.size(); ++s) {
+    if (swa_floor_[s] != -1 &&
+        v_cells_[seq_to_stream_[s]].seq_pos_min(static_cast<seq_id_t>(s)) < 0) {
+      swa_floor_[s] = -1;
+    }
+  }
+}
+
+void kv_cache::seq_rm_impl(seq_id_t seq, pos_t p0, pos_t p1) {
+  if (seq >= 0) {
+    const uint32_t strm = seq_to_stream_[static_cast<size_t>(seq)];
+    move_head_back(strm, v_cells_[strm].seq_rm(seq, p0, p1));
+    return;
+  }
+  for (uint32_t s = 0; s < n_stream_; ++s) {
+    kv_cells& cells = v_cells_[s];
+    uint32_t new_head = kv_size_;
+    const uint32_t end = cells.used_max_p1();
+    for (uint32_t i = 0; i < end; ++i) {
+      if (!cells.is_empty(i) && cells.pos_in(i, p0, p1)) {
+        cells.rm(i);
+        new_head = std::min(new_head, i);
+      }
+    }
+    move_head_back(s, new_head);
+  }
+}
+
+void kv_cache::clear(bool data) {
+  for (auto& c : v_cells_) {
+    c.reset();
+  }
+  std::fill(v_heads_.begin(), v_heads_.end(), 0);
+  std::fill(swa_floor_.begin(), swa_floor_.end(), -1);
+  if (data) {
+    buf_->zero();
+  }
+  ++gen_;
+}
+
+bool kv_cache::can_seq_rm(seq_id_t seq, pos_t /*p0*/, pos_t /*p1*/) const {
+  if (seq != -1) {
+    check_seq(seq, "can_seq_rm");
+  }
+  return true;  // the attention cache can always remove (verified part 1, 3.9)
+}
+
+bool kv_cache::seq_rm(seq_id_t seq, pos_t p0, pos_t p1) {
+  if (seq != -1) {
+    check_seq(seq, "seq_rm");
+  }
+  normalize_range(p0, p1);
+  seq_rm_impl(seq, p0, p1);
+  sync_swa_floors();
+  ++gen_;
+  return true;
+}
+
+void kv_cache::seq_cp(seq_id_t src, seq_id_t dst, pos_t p0, pos_t p1) {
+  validate_op({detail::seq_op::cp, src, dst, p0, p1, 0});
+  if (src == dst) {
+    return;
+  }
+  normalize_range(p0, p1);
+  const uint32_t s_src = seq_to_stream_[static_cast<size_t>(src)];
+  const uint32_t s_dst = seq_to_stream_[static_cast<size_t>(dst)];
+  ++gen_;
+
+  if (s_src == s_dst) {
+    // implicit seq_rm(dst, p0, p1) keeps I6 (deliberate deviation, semantics.md)
+    kv_cells& cells = v_cells_[s_src];
+    move_head_back(s_src, cells.seq_rm(dst, p0, p1));
+    for (const uint32_t i : cells.seq_cells(src, p0, p1)) {
+      cells.seq_add(i, dst);
+    }
+    if (cells.seq_merged(src)) {
+      cells.seq_mark_merged(dst);
+    }
+    swa_floor_[static_cast<size_t>(dst)] = -1;
+    sync_swa_floors();
+    return;
+  }
+
+  // across streams: the dst stream takes over the cells (same indices, pending
+  // shifts kept) and the head; the data is copied immediately
+  const kv_cells& from = v_cells_[s_src];
+  kv_cells& to = v_cells_[s_dst];
+  to.reset();
+  const uint32_t end = from.used_max_p1();
+  for (uint32_t i = 0; i < end; ++i) {
+    if (from.is_empty(i) || !from.seq_has(i, src)) {
+      continue;
+    }
+    const pos_t shift = from.get_shift(i);
+    to.pos_set(i, from.pos_get(i) - shift);
+    to.seq_add(i, dst);
+    if (shift != 0) {
+      (void)to.pos_add(i, shift);
+    }
+  }
+  if (from.seq_merged(src)) {
+    to.seq_mark_merged(dst);
+  }
+  v_heads_[s_dst] = v_heads_[s_src];
+  for (const layer& l : layers_) {
+    const bool ok_k = ops::copy_stream(l.k.stream(s_dst), l.k.stream(s_src));
+    const bool ok_v = ops::copy_stream(l.v.stream(s_dst), l.v.stream(s_src));
+    if (!ok_k || !ok_v) {
+      throw error(errc::internal, "kv_cache::seq_cp: stream copy failed");
+    }
+  }
+  swa_floor_[static_cast<size_t>(dst)] = swa_floor_[static_cast<size_t>(src)];
+  sync_swa_floors();
+}
+
+void kv_cache::seq_keep(seq_id_t seq) {
+  validate_op({detail::seq_op::keep, seq, 0, -1, -1, 0});
+  const uint32_t strm = seq_to_stream_[static_cast<size_t>(seq)];
+  kv_cells& cells = v_cells_[strm];
+  uint32_t new_head = kv_size_;
+  const uint32_t end = cells.used_max_p1();
+  for (uint32_t i = 0; i < end; ++i) {
+    if (cells.seq_keep(i, seq)) {
+      new_head = std::min(new_head, i);
+    }
+  }
+  move_head_back(strm, new_head);
+  sync_swa_floors();
+  ++gen_;
+}
+
+void kv_cache::seq_add(seq_id_t seq, pos_t p0, pos_t p1, pos_t shift) {
+  validate_op({detail::seq_op::add, seq, 0, p0, p1, shift});
+  if (shift == 0) {
+    return;
+  }
+  normalize_range(p0, p1);
+  if (p0 == p1) {
+    return;
+  }
+  const uint32_t strm = seq_to_stream_[static_cast<size_t>(seq)];
+  kv_cells& cells = v_cells_[strm];
+  uint32_t new_head = kv_size_;
+  for (const uint32_t i : cells.seq_cells(seq, p0, p1)) {
+    if (cells.pos_add(i, shift)) {
+      new_head = std::min(new_head, i);
+    }
+  }
+  // llama.cpp always resets the head here: first freed cell, else 0
+  v_heads_[strm] = new_head != kv_size_ ? new_head : 0;
+  swa_floor_[static_cast<size_t>(seq)] = -1;
+  sync_swa_floors();
+  ++gen_;
+}
+
+void kv_cache::seq_div(seq_id_t seq, pos_t p0, pos_t p1, int d) {
+  validate_op({detail::seq_op::div, seq, 0, p0, p1, d});
+  if (d == 1) {
+    return;
+  }
+  normalize_range(p0, p1);
+  if (p0 == p1) {
+    return;
+  }
+  kv_cells& cells = v_cells_[seq_to_stream_[static_cast<size_t>(seq)]];
+  for (const uint32_t i : cells.seq_cells(seq, p0, p1)) {
+    cells.pos_div(i, d);
+  }
+  // the head is not touched (verified part 1, 3.12)
+  swa_floor_[static_cast<size_t>(seq)] = -1;
+  ++gen_;
+}
+
+pos_t kv_cache::seq_pos_min(seq_id_t seq) const {
+  check_seq(seq, "seq_pos_min");
+  return v_cells_[seq_to_stream_[static_cast<size_t>(seq)]].seq_pos_min(seq);
+}
+
+pos_t kv_cache::seq_pos_max(seq_id_t seq) const {
+  check_seq(seq, "seq_pos_max");
+  return v_cells_[seq_to_stream_[static_cast<size_t>(seq)]].seq_pos_max(seq);
+}
+
+// ---------------------------------------------------------------------------
+// state (M7)
+
+void kv_cache::state_write(io_write_i& /*io*/, seq_id_t seq, uint32_t /*flags*/) const {
+  if (seq != -1) {
+    check_seq(seq, "state_write");
+  }
+  if (has_pending_shift()) {
+    throw error(errc::pending_update,
+                "kv_cache::state_write: a K-shift is pending; run init_update().apply() first");
+  }
+  throw error(errc::unsupported, "kv_cache::state_write: state I/O is not implemented yet (M7)");
+}
+
+void kv_cache::state_read(io_read_i& /*io*/, seq_id_t seq, uint32_t /*flags*/) {
+  if (seq != -1) {
+    check_seq(seq, "state_read");
+  }
+  throw error(errc::unsupported, "kv_cache::state_read: state I/O is not implemented yet (M7)");
+}
+
+// ---------------------------------------------------------------------------
+// diagnostics
+
+uint64_t kv_cache::state_digest() const {
+  detail::digest_hasher h;
+  h.u32(kv_size_);
+  h.u32(n_stream_);
+  for (const uint32_t hd : v_heads_) {
+    h.u32(hd);
+  }
+  for (const pos_t f : swa_floor_) {
+    h.i32(f);
+  }
+  for (const kv_cells& c : v_cells_) {
+    h.u64(c.digest());
+  }
+  h.bytes(buf_->data(), buf_->size());
+  return h.value();
+}
+
+memory_breakdown kv_cache::get_breakdown() const {
+  memory_breakdown b;
+  for (const layer& l : layers_) {
+    b.k_bytes += l.k.bytes();
+    b.v_bytes += l.v.bytes();
+    b.per_layer.push_back(l.k.bytes() + l.v.bytes());
+  }
+  for (const kv_cells& c : v_cells_) {
+    b.cells_used += c.get_used();
+    b.cells_total += c.size();
+  }
+  b.head_per_stream = v_heads_;
+  return b;
+}
+
+void kv_cache::check_invariants() const {
+  if (v_cells_.size() != n_stream_ || v_heads_.size() != n_stream_) {
+    fail_invariant("stream count");
+  }
+  for (uint32_t s = 0; s < n_stream_; ++s) {
+    const kv_cells& c = v_cells_[s];
+    if (c.size() != kv_size_) {
+      fail_invariant("stream " + std::to_string(s) + " has " + std::to_string(c.size()) +
+                     " cells, expected " + std::to_string(kv_size_));
+    }
+    if (v_heads_[s] > kv_size_) {
+      fail_invariant("head of stream " + std::to_string(s) + " is " + std::to_string(v_heads_[s]));
+    }
+    try {
+      c.check_invariants();
+    } catch (const error& e) {
+      fail_invariant("stream " + std::to_string(s) + ": " + e.what());
+    }
+    // I5 (and: no sequence id >= n_seq_max anywhere)
+    for (seq_id_t q = 0; q < max_seq; ++q) {
+      const bool own = static_cast<uint32_t>(q) < params_.n_seq_max &&
+                       seq_to_stream_[static_cast<size_t>(q)] == s;
+      if (!own && c.seq_n_cells(q) != 0) {
+        fail_invariant("I5: sequence " + std::to_string(q) + " has cells in stream " +
+                       std::to_string(s));
+      }
+    }
+  }
+  // I7
+  for (size_t q = 0; q < swa_floor_.size(); ++q) {
+    const pos_t f = swa_floor_[q];
+    if (f == -1) {
+      continue;
+    }
+    const pos_t pmin = v_cells_[seq_to_stream_[q]].seq_pos_min(static_cast<seq_id_t>(q));
+    if (pmin < 0) {
+      fail_invariant("I7: bookkeeping of empty sequence " + std::to_string(q));
+    }
+    if (pmin <= f) {
+      fail_invariant("I7: sequence " + std::to_string(q) + " still holds position " +
+                     std::to_string(pmin) + " although position " + std::to_string(f) +
+                     " was evicted by SWA reuse");
+    }
+  }
+}
+
+void kv_cache::dump(std::ostream& os) const {
+  os << "kv_cache: n_stream " << n_stream_ << ", kv_size " << kv_size_ << ", layers "
+     << layers_.size() << ", swa " << to_string(swa_) << " n_swa " << n_swa_ << ", pending shift "
+     << (has_pending_shift() ? "yes" : "no") << '\n';
+  for (uint32_t s = 0; s < n_stream_; ++s) {
+    const kv_cells& c = v_cells_[s];
+    os << "stream " << s << ": head " << v_heads_[s] << ", used " << c.get_used()
+       << ", used_max_p1 " << c.used_max_p1() << '\n';
+    for (seq_id_t q = 0; q < max_seq; ++q) {
+      if (c.seq_n_cells(q) != 0) {
+        os << "  seq " << q << ": cells " << c.seq_n_cells(q) << ", pos [" << c.seq_pos_min(q)
+           << ", " << c.seq_pos_max(q) << "]\n";
+      }
+    }
+    // cell map: '.' empty, the sequence id, or 'M' for a shared cell
+    const uint32_t end = c.used_max_p1();
+    std::string line;
+    for (uint32_t i = 0; i < end; ++i) {
+      if (c.is_empty(i)) {
+        line += '.';
+      } else if (c.seq_count(i) == 1) {
+        line += std::to_string(c.seq_get(i));
+      } else {
+        line += 'M';
+      }
+      line += ' ';
+      if (i % 64 == 63 || i + 1 == end) {
+        os << "  " << line << '\n';
+        line.clear();
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// kv_cache_context
+
+kv_cache_context::kv_cache_context(memory_status status) : status_(status) {}
+
+kv_cache_context::kv_cache_context(kv_cache* kv, std::vector<kv_cache::slot_info> sinfos,
+                                   std::vector<ubatch> ubatches)
+    : kv_(kv), sinfos_(std::move(sinfos)), ubatches_(std::move(ubatches)), gen_(kv->generation()) {
+  build_stream_maps();
+}
+
+kv_cache_context::kv_cache_context(kv_cache* kv, std::optional<shift_fn> fn)
+    : kv_(kv), is_update_(true), fn_(std::move(fn)), gen_(kv->generation()) {}
+
+std::unique_ptr<kv_cache_context> kv_cache_context::make_full(kv_cache* kv) {
+  // worst case: n_ubatch tokens spread over all streams (at most kv_size per stream)
+  const uint32_t ns = kv->n_stream();
+  const uint32_t per =
+      std::max<uint32_t>(1, std::min<uint32_t>(kv->params().n_ubatch / ns, kv->get_size()));
+  auto balloc = std::make_shared<batch_allocr>();
+  const ubatch ub = balloc->ubatch_reserve(per, ns);
+  kv_cache::slot_info sinfo;
+  sinfo.s0 = 0;
+  sinfo.s1 = ns - 1;
+  for (uint32_t s = 0; s < ns; ++s) {
+    sinfo.strm.push_back(s);
+    std::vector<uint32_t> idx(per);
+    for (uint32_t k = 0; k < per; ++k) {
+      idx[k] = k;
+    }
+    sinfo.idxs.push_back(std::move(idx));
+  }
+  std::vector<kv_cache::slot_info> sinfos;
+  sinfos.push_back(std::move(sinfo));
+  auto ctx = std::make_unique<kv_cache_context>(kv, std::move(sinfos), std::vector<ubatch>{ub});
+  ctx->reserve_ = std::move(balloc);
+  ctx->is_full_ = true;
+  ctx->applied_ = true;
+  ctx->n_kv_ = kv->get_size();
+  return ctx;
+}
+
+kv_cache_context::~kv_cache_context() = default;
+
+void kv_cache_context::build_stream_maps() {
+  const uint32_t ns = kv_->n_stream();
+  stream_tokens_.assign(ns, {});
+  stream_group_.assign(ns, -1);
+  if (i_cur_ >= sinfos_.size()) {
+    return;
+  }
+  const kv_cache::slot_info& si = sinfos_[i_cur_];
+  const auto per = static_cast<uint32_t>(si.size());
+  for (uint32_t g = 0; g < si.n_groups(); ++g) {
+    const uint32_t s = si.strm[g];
+    stream_group_[s] = static_cast<int32_t>(g);
+    auto& toks = stream_tokens_[s];
+    toks.resize(per);
+    for (uint32_t k = 0; k < per; ++k) {
+      toks[k] = g * per + k;
+    }
+  }
+}
+
+bool kv_cache_context::apply() noexcept {
+  if (kv_ == nullptr || is_fail(status_) || status_ == memory_status::no_update || is_full_) {
+    return false;
+  }
+  if (kv_->generation() != gen_) {
+    return false;  // the memory changed since this context was created (stale)
+  }
+  try {
+    if (is_update_) {
+      const bool ok = kv_->update(fn_ ? &*fn_ : nullptr);
+      gen_ = kv_->generation();
+      return ok;
+    }
+    if (applied_ || i_cur_ >= ubatches_.size()) {
+      return false;
+    }
+    kv_->apply_ubatch(sinfos_[i_cur_], ubatches_[i_cur_]);
+    n_kv_ = kv_->get_n_kv(sinfos_[i_cur_]);
+    applied_ = true;
+    gen_ = kv_->generation();
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool kv_cache_context::next() {
+  if (kv_ == nullptr || is_update_ || is_full_ || i_cur_ >= ubatches_.size()) {
+    return false;
+  }
+  if (++i_cur_ >= ubatches_.size()) {
+    return false;
+  }
+  applied_ = false;
+  n_kv_ = 0;
+  build_stream_maps();
+  return true;
+}
+
+const ubatch& kv_cache_context::get_ubatch() const {
+  if (i_cur_ < ubatches_.size()) {
+    return ubatches_[i_cur_];
+  }
+  return empty_ubatch_;
+}
+
+attn_context_i* kv_cache_context::attn() {
+  return (kv_ != nullptr && !is_update_ && !ubatches_.empty()) ? this : nullptr;
+}
+
+const kv_cache::slot_info& kv_cache_context::slot() const noexcept {
+  static const kv_cache::slot_info empty_slot;
+  return i_cur_ < sinfos_.size() ? sinfos_[i_cur_] : empty_slot;
+}
+
+bool kv_cache_context::has_layer(int32_t il) const noexcept {
+  return kv_ != nullptr && kv_->has_layer(il);
+}
+
+uint32_t kv_cache_context::n_stream() const noexcept {
+  return kv_ != nullptr ? kv_->n_stream() : 0;
+}
+
+std::span<const uint32_t> kv_cache_context::stream_tokens(uint32_t s) const noexcept {
+  if (s >= stream_tokens_.size()) {
+    return {};
+  }
+  return stream_tokens_[s];
+}
+
+std::span<const uint32_t> kv_cache_context::slot_indices(uint32_t s) const noexcept {
+  if (s >= stream_group_.size() || stream_group_[s] < 0 || i_cur_ >= sinfos_.size()) {
+    return {};
+  }
+  return sinfos_[i_cur_].idxs[static_cast<size_t>(stream_group_[s])];
+}
+
+uint32_t kv_cache_context::get_n_kv(int32_t il) const noexcept {
+  return has_layer(il) ? n_kv_ : 0;
+}
+
+bool kv_cache_context::cpy_k(int32_t /*il*/, const tensor_view& /*k_cur*/) noexcept {
+  return false;  // M5
+}
+
+bool kv_cache_context::cpy_v(int32_t /*il*/, const tensor_view& /*v_cur*/) noexcept {
+  return false;  // M5
+}
+
+tensor_view kv_cache_context::get_k(int32_t /*il*/, uint32_t /*s*/) const noexcept {
+  return {};  // M5
+}
+
+tensor_view kv_cache_context::get_v(int32_t /*il*/, uint32_t /*s*/) const noexcept {
+  return {};  // M5
+}
+
+bool kv_cache_context::set_input_kq_mask(int32_t il, uint32_t s, float* dst, size_t row_stride,
+                                         mask_flags flags) const noexcept {
+  if (!has_layer(il) || s >= kv_->n_stream() || !applied_ || i_cur_ >= ubatches_.size()) {
+    return false;
+  }
+  const uint32_t n_kv = n_kv_;
+  const auto toks = stream_tokens(s);
+  if (toks.empty()) {
+    return true;  // stream takes no part in the ubatch: nothing to write
+  }
+  if (dst == nullptr || row_stride < n_kv) {
+    return false;
+  }
+  const ubatch& ub = ubatches_[i_cur_];
+  const kv_cells& cells = kv_->cells(s);
+  const uint32_t n_swa = kv_->n_swa();
+  const swa_type swa = kv_->swa();
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+  for (size_t r = 0; r < toks.size(); ++r) {
+    const uint32_t i = toks[r];
+    const seq_id_t seq = ub.seq_id[i][0];  // first sequence of the token (verified part 1, 3.14)
+    const pos_t p_tok = ub.pos[i];
+    float* row = dst + r * row_stride;
+    for (uint32_t j = 0; j < n_kv; ++j) {
+      float v = neg_inf;
+      if (j < cells.size() && !cells.is_empty(j) && cells.seq_has(j, seq)) {
+        const pos_t p_cell = cells.pos_get(j);
+        const bool masked =
+            (flags.causal && p_cell > p_tok) || kv_cache::is_masked_swa(n_swa, swa, p_cell, p_tok);
+        if (!masked) {
+          v = flags.alibi ? -static_cast<float>(std::abs(static_cast<int64_t>(p_cell) - p_tok))
+                          : 0.0f;
+        }
+      }
+      row[j] = v;
+    }
+  }
+  return true;
+}
+
+}  // namespace babe::kv

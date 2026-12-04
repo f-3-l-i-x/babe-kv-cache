@@ -9,9 +9,10 @@ milestone. Each row names the source in llama.cpp and the counterpart in
 
 | llama.cpp | babe_kv | Status |
 |---|---|---|
-| `llama_memory_i`, `llama_memory_context_i`, `llama_memory_status` | `memory_i`, `memory_context_i`, `memory_status` | M2: `memory_i` subset; rest planned (M3) |
-| `llama_kv_cells` | `kv_cells` | planned (M3) |
-| `llama_kv_cache`, `slot_info`, `llama_kv_cache_context` | `kv_cache`, `kv_cache::slot_info`, `kv_cache_context` | planned (M3/M5) |
+| `llama_memory_i`, `llama_memory_context_i`, `llama_memory_status` (+ `_combine`, `_is_fail`) | `memory_i`, `memory_context_i`, `attn_context_i`, `recr_context_i`, `memory_status` (`combine`, `is_fail`), `detail::composable_i` | implemented (M3) |
+| `llama_kv_cells` (`src/llama-kv-cells.h`) | `kv_cells`, `seq_set` | implemented (M3), see S-08, S-24, S-25 |
+| `llama_kv_cache`, `slot_info`, `llama_kv_cache_context` (`src/llama-kv-cache.{h,cpp}`) | `kv_cache`, `kv_cache::slot_info`, `kv_cache_context` | metadata implemented (M3: `find_slot`, `apply_ubatch`, `prepare`, `seq_*`, mask, `init_*`, `update`), data path M5, state M7; see S-18 to S-27 |
+| `llama_hparams::is_masked_swa` (`src/llama-hparams.h:569-603`) | `kv_cache::is_masked_swa` | implemented (M3) |
 | `llama_kv_cache_iswa` | `kv_cache_iswa` | planned (M8) |
 | `llama_memory_recurrent` | `memory_recurrent` | planned (M9) |
 | `llama_memory_hybrid` | `memory_hybrid` | planned (M10) |
@@ -19,7 +20,6 @@ milestone. Each row names the source in llama.cpp and the counterpart in
 | `llama_hparams` (layer part: `n_embd_k/v_gqa`, `swa_type`, `n_swa`, `is_swa`, `is_recurrent`, `n_embd_r/s`), `llama_cparams` (memory part) | `model_memory_spec`, `memory_params` | implemented (M2), see S-13, S-14 |
 | `llama_swa_type` (`src/llama-hparams.h`) | `swa_type` (same values) | implemented (M2) |
 | `n_ctx` / `n_ctx_seq` padding (`src/llama-context.cpp:395-410`) | `policies::kv_size_from_n_ctx` | implemented (M2), see S-17 |
-| `llama_memory_i::seq_pos_min/max` (as used by `llama_batch_allocr::init`) | `memory_i` (M2 subset: `info`, `seq_pos_min`, `seq_pos_max`) | partial (M2), completed in M3 |
 | `llama_model::create_memory` | `memory_registry::create` | planned (M6) |
 | `ggml_set_rows` in `cpy_k`/`cpy_v` (`ggml/src/ggml-cpu/ops.cpp:5631-5713`) | `ops::set_rows`, `ops::set_cols` (transposed V) | implemented (M1) |
 | `ggml_type` F32/F16/Q8_0 (`ggml/include/ggml.h:219-227`), `ggml_row_size` | `dtype`, `traits`, `row_bytes` | implemented (M1) |
@@ -28,8 +28,8 @@ milestone. Each row names the source in llama.cpp and the counterpart in
 | `ggml_get_rows` (dequantization on read) | `ops::get_rows_f32` | implemented (M1) |
 | `LLAMA_MAX_SEQ` (`src/llama-cparams.h:8`) | `max_seq` | implemented (M1) |
 | `ggml_rope_ext` NORM/NEOX (`ggml/src/ggml-cpu/ops.cpp:6318-6600`) | `ref::rope_f32`, `ref::rope_shift_rows` | implemented (M1, reference), see S-04 |
-| K-shift graph with `ggml_rope_ext` | `shift_fn`, reference in `babe_kv_ref` | planned (M7) |
-| `llama_io_write_i`/`llama_io_read_i`, `LLAMA_STATE_SEQ_FLAGS_*PARTIAL_ONLY` | `io_write_i`/`io_read_i`, `state_partial_only` | planned (M7) |
+| K-shift graph with `ggml_rope_ext` (`llama_kv_cache::update`, `set_input_k_shift`) | `shift_fn`, `kv_cache::update` (M3), reference rotation in `babe_kv_ref` | `update` implemented (M3), `rope_shift_rows` as `shift_fn` in M7 |
+| `llama_io_write_i`/`llama_io_read_i`, `LLAMA_STATE_SEQ_FLAGS_*PARTIAL_ONLY` | `io_write_i`/`io_read_i` (`buffer_writer`, `buffer_reader`, `counting_writer`), `state_partial_only` | interfaces implemented (M3), state format M7 |
 
 ## Verified facts
 

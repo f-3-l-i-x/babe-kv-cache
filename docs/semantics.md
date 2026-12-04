@@ -109,9 +109,9 @@ Test: `AllTypes/ShiftRowsTest.ShiftsOnlyRowsWithDelta`.
 |---|---|
 | Topic | `kv_cells::pos_div` and the accumulated `shift` used by the K-shift after `seq_div` |
 | llama.cpp | `llama_kv_cells::pos_div` (`src/llama-kv-cells.h:600-614`) does `pos[i] /= d; shift[i] += p_old - pos[i];`, i.e. it accumulates `old - new`, whereas `pos_add` accumulates `new - old`. The K-shift graph rotates by `shift`, so after `seq_div` llama.cpp rotates K in the wrong direction. Before the kv_cells rework the code was `delta += pos - p_old` (new - old); the sign flip came with #13706 and is still present at `32da68d` (llama-verification.md part 1, 2.5). |
-| babe_kv | `pos_div` accumulates `shift += new - old`, consistent with `pos_add`. `d <= 0` is rejected with `error(invalid_arg)` (llama.cpp only short-circuits `d == 1`; `d == 0` is UB / SIGFPE there). |
+| babe_kv | `pos_div` accumulates `shift += new - old`, consistent with `pos_add`. `d <= 0` is rejected with `error(invalid_arg)` (llama.cpp only short-circuits `d == 1`; `d == 0` is UB / SIGFPE there); `kv_cache::seq_div` checks it before any change. |
 | Rationale | Decision D5: an evident llama.cpp bug is fixed, not reproduced. A shift must always rotate from the old to the new position. Consequence for the crosscheck: K data after `seq_div` + K-shift differs from llama.cpp and is excluded from the byte comparison. |
-| Test | to be added in M3 (`kv_cells` unit tests: shift after `pos_div` equals `new - old`; `seq_div` with `d <= 0` throws) |
+| Test | `KvCells.PosDivShiftIsNewMinusOld`, `KvCacheSeqDiv.ShiftSignAndHeadUntouched` (M3) |
 
 ### S-09 Batch validation is stricter than `llama_batch_allocr::init` (M2)
 
@@ -183,6 +183,96 @@ Test: `AllTypes/ShiftRowsTest.ShiftsOnlyRowsWithDelta`.
 | Rationale | ubatch spans are read-only for consumers; a reservation ubatch must be valid as it is (set-major, rectangular). |
 | Test | `BatchAllocrReserve.Shape`, `BatchAllocrReserve.InvalidArguments` |
 
+### S-18 `prepare()` is strictly side-effect free (M3)
+
+| Field | Content |
+|---|---|
+| Topic | `kv_cache::prepare` / `init_batch` / `init_ubatches` (contract V1) |
+| llama.cpp | `llama_kv_cache::prepare` (`src/llama-kv-cache.cpp:785-849`) snapshots only the slot cells (`cells.cp(idxs)`). Cells removed by the SWA purge of `apply_ubatch` outside the slot stay removed after `prepare`, on success and on failure. The heads are restored with the group index instead of the stream index (`head(strm[s]) = v_heads_old[s]`), so with several streams the wrong heads can be restored (llama-verification.md part 1, 3.4). |
+| babe_kv | `prepare` restores cells, heads and the I7 bookkeeping exactly: a stream gets a full snapshot (`kv_cells::snapshot_all`) as soon as a ubatch reuses an occupied cell of it, otherwise only the slot cells are saved (`cp`/`set`); the whole head vector is saved once and restored once. `state_digest` is identical before and after every `init_batch`, also with SWA reuse and when a later ubatch fails. |
+| Rationale | Plan contract V1 ("init changes nothing"); the llama.cpp behaviour is a leak (a failed `init_batch` can lose SWA cells) and an indexing bug (D5). Cell placement after a multi-stream `prepare` can therefore differ from llama.cpp in crosschecks. |
+| Test | `KvCachePrepare.SwaReuseIsRestoredExactly`, `KvCachePrepare.SuccessfulInitBatchChangesNothing`, `KvCacheFindSlot.FullCacheFailsWithoutChange`, `GoldenKv.G13_CacheFull` |
+
+### S-19 `seq_cp` within a stream first removes the range from `dst` (M3)
+
+| Field | Content |
+|---|---|
+| Topic | `kv_cache::seq_cp(src, dst, p0, p1)` when both sequences live in the same stream (unified cache) |
+| llama.cpp | `src/llama-kv-cache.cpp:494-530`: adds `dst` to every cell of `src` in `[p0, p1)` without touching `dst`'s own cells, so `dst` can hold two different cells with the same position; a cell that already has `dst` asserts in debug builds (llama-verification.md part 1, 3.10). |
+| babe_kv | An implicit `seq_rm(dst, p0, p1)` (with the usual head rule) runs first, then `dst` is added to the cells of `src` in the range. The shared prefix is stored once; no `(seq, pos)` pair is duplicated (I6). A merged-position marker of `src` (S-24) is carried over to `dst`. |
+| Rationale | Deliberate deviation of the plan (6.2): keeps invariant I6 and gives `seq_cp` overwrite semantics. |
+| Test | `KvCacheUnified.SeqCpIntoNonEmptyDestinationReplacesTheRange`, `KvCacheUnified.SharedPrefixViaSeqCp` |
+
+### S-20 `seq_cp` across streams: whole sequences only, immediate data copy (M3)
+
+| Field | Content |
+|---|---|
+| Topic | `kv_cache::seq_cp` between two streams (non-unified cache) |
+| llama.cpp | Aborts (`GGML_ASSERT`) unless each of `p0`, `p1` is `<= 0` or `>= size - 1` (a rule based on the cell count, not on positions); otherwise resets the whole `dst` stream, copies the cells of `src` to the same indices (pending shifts preserved), copies the head and defers the data copy (`sc_info`) to the next `update()` (llama-verification.md part 1, 3.10). |
+| babe_kv | Accepted if the normalized range covers every position of `src` (`p0 <= seq_pos_min(src)` and `p1 > seq_pos_max(src)`; always true for `-1, -1`, and for an empty `src`); otherwise `error(unsupported)` before any change. Then like llama.cpp: the `dst` stream is reset, the cells of `src` are taken over at the same indices with their pending shift (`pos_set(pos - shift)`, `pos_add(shift)`), the head is copied, and the K/V data of every layer is copied **immediately** with `ops::copy_stream`. |
+| Rationale | Plan decision ("copies between streams immediately"; no stale data, no deferred `sc_info`), and an error instead of an abort for partial ranges. |
+| Test | `KvCacheStreams.CrossStreamCopyIsImmediateAndWhole`, `KvCacheStreams.CrossStreamCopyKeepsPendingShift` |
+
+### S-21 `seq_add` / `seq_div` on shared cells are rejected (M3)
+
+| Field | Content |
+|---|---|
+| Topic | `kv_cache::seq_add` / `seq_div` when a cell in the range also belongs to another sequence |
+| llama.cpp | Shifts (or clears, if the position becomes negative) the cell for **all** owners (llama-verification.md part 1, 2.4). |
+| babe_kv | `error(unsupported)` before anything is changed (V2). Positions or accumulated shifts that would overflow `int32` are `error(invalid_arg)`, also before any change. The early returns of llama.cpp (`shift == 0`, `d == 1`, `p0 == p1` after normalization) come first and do not throw. |
+| Rationale | Plan decision: moving the positions of other sequences is surprising; overflow is undefined behaviour in llama.cpp. |
+| Test | `KvCacheUnified.SeqAddOnSharedCellIsUnsupported`, `KvCacheSeqAdd.OverflowIsRejectedBeforeAnyChange` |
+
+### S-22 Sequence ids of the sequence operations (M3)
+
+| Field | Content |
+|---|---|
+| Topic | Valid `seq_id` arguments of `kv_cache` |
+| llama.cpp | Only `seq_rm` accepts a negative id, and only `-1`; `seq_cp`, `seq_keep`, `seq_add`, `seq_div`, `seq_pos_min/max` assert `seq_id >= 0`. The upper bound is `seq_to_stream.size()`, i.e. `LLAMA_MAX_SEQ` (256) for a unified cache and `n_seq_max` otherwise (llama-verification.md part 1, 1.3). |
+| babe_kv | Same lower bounds, but violations are `error(invalid_arg)` instead of an abort (also `seq_rm(-2, …)`, `can_seq_rm`, `seq_pos_min(-1)`). The upper bound is `n_seq_max` in both modes. The plan's "seq < 0 means all" applies to `seq_rm` only. |
+| Rationale | Errors instead of aborts; `batch_allocr` also validates against `n_seq_max` (S-16), so the cache and the batches agree. |
+| Test | `KvCacheSeqRm.InvalidSequenceIds`, `KvCacheSeqRm.AllSequencesWithMinusOne` |
+
+### S-23 A pending K-shift blocks `init_batch` and `state_write` (V5, M3)
+
+| Field | Content |
+|---|---|
+| Topic | `init_batch` / `init_ubatches` / `state_write` while `seq_add`/`seq_div` left a shift pending |
+| llama.cpp | `llama_context::decode` runs `memory_update(false)` before every `init_batch`, so a pending shift is never visible to the cache (llama-verification.md part 1, 1.5). |
+| babe_kv | `init_batch` returns a `failed_prepare` context and `state_write` throws `error(pending_update)` until `init_update(fn).apply()` has run. `init_update`: `no_update` without a pending shift; `failed_compute` if `get_can_shift()` is false or the spec has RoPE (and the cache has layers) but no `shift_fn` is given; otherwise `apply()` calls `fn` per layer for every stream with a pending shift (delta 0 for empty cells) and then resets the shifts. Without RoPE no `fn` is needed: the shift only moves positions (llama.cpp behaves the same). |
+| Rationale | Plan contract V5: babe has no graph that could apply the shift implicitly; silent miscalculation is ruled out. |
+| Test | `KvCacheShift.PendingShiftBlocksInitBatchUntilUpdate`, `KvCacheShift.WithoutRopeTheShiftIsMetadataOnly` |
+
+### S-24 I6 and positions merged by `seq_add` / `seq_div` (M3)
+
+| Field | Content |
+|---|---|
+| Topic | Invariant I6 ("no `(seq, pos)` pair twice") |
+| llama.cpp | Tolerates repeated positions of a sequence in different cells (`seq_pos` is a set of `(pos, cell)` pairs); they arise from `seq_cp` into a non-empty `dst`, from batches with repeated positions and from `seq_div`/`seq_add` merging positions (self-extend divides a range so that neighbouring positions coincide) (llama-verification.md part 1, 2.1). |
+| babe_kv | Placement never duplicates a pair: batches with repeated positions are rejected (S-09), `seq_cp` removes the range first (S-19). `seq_add`/`seq_div` may merge positions like llama.cpp; `kv_cells` then marks the sequence as merged (`seq_merged`) until it loses its last cell, and `check_invariants` checks I6 only for unmarked sequences. The per-sequence index is `std::set<std::pair<pos, cell>>` as in llama.cpp (the plan's `map<pos, count>` cannot remove a position range in O(log n + k)). |
+| Rationale | The plan's I6 cannot hold for `seq_div` without breaking self-extend; the exemption is tracked precisely instead of dropping the check. |
+| Test | `KvCells.MergedPositionsAreExemptFromI6`, `KvCellsInvariants.I6DuplicatePosition`, `KvCacheSeqDiv.ShiftSignAndHeadUntouched` |
+
+### S-25 Errors and guards instead of asserts in `kv_cells` / `kv_cache` (M3)
+
+| Field | Content |
+|---|---|
+| Topic | Preconditions of the cell operations, degenerate SWA windows, stale contexts, malformed ubatches |
+| llama.cpp | `GGML_ASSERT`/`assert` (e.g. `seq_add` on an empty cell or a cell that already has the sequence, `pos_set` on an occupied cell); `is_masked_swa` divides by zero for `chunked` with `n_swa == 0`; a memory context applied after the cache was modified uses stale slots; `find_slot` asserts the group layout of multi-stream ubatches. |
+| babe_kv | `kv_cells` throws `error(invalid_arg)` for every violated precondition (index, sequence id, occupied/empty cell, missing sequence, overflow of position or shift). `is_masked_swa` with `n_swa == 0` masks everything for `standard` (like llama.cpp) and for `chunked` (instead of dividing by zero); the constructor rejects `swa != none` with `n_swa == 0` anyway. `kv_cache` counts mutations (`generation()`); a context whose cache changed since `init_*` refuses `apply()` (L1). `init_ubatches`/`prepare` validate every ubatch (seq ids in `[0, n_seq_max)`, positions `>= 0`, no repeated id in a token, multi-stream groups of exactly one sequence each) and throw `error(invalid_batch)`; the sequence of a group is taken from its first token, not from `seq_id_unq[g]`. The reservation context of `init_full` (n_kv = size, one reserve ubatch of `n_ubatch / n_stream` tokens per stream) cannot be applied. |
+| Rationale | No undefined behaviour in the core; contract violations surface as errors. |
+| Test | `KvCells.PreconditionsThrow`, `KvCacheMask.IsMaskedSwaBoundaries`, `KvCachePrepare.StaleContextRefusesApply`, `KvCachePrepare.MalformedUbatchIsRejected`, `KvCacheContext.InitFullIsAReservation` |
+
+### S-26 One SWA window per `kv_cache` (M3)
+
+| Field | Content |
+|---|---|
+| Topic | Construction of `kv_cache` with SWA layers |
+| llama.cpp | Every `llama_kv_cache` gets `n_swa`/`swa_type` from its creator; the iSWA cache passes them to the SWA child only. |
+| babe_kv | The window applies to every layer of a cache: `swa != none` requires `n_swa >= 1` and only `attn_swa` layers; `attn_full` and `attn_swa` layers mixed in one cache are `error(invalid_arg)` (that is `kv_cache_iswa`, M8). If no window is passed and every selected layer is `attn_swa` (a pure SWA model, S-13), the window of the spec is used. |
+| Rationale | Prevents a full-attention layer from silently getting an SWA mask and vice versa. |
+| Test | `KvCache.SwaConfiguration` |
+
 ## Corrected plan expectations
 
 ### S-16 Batch validation rules of plan 4.4 (M2)
@@ -202,3 +292,12 @@ Test: `AllTypes/ShiftRowsTest.ShiftsOnlyRowsWithDelta`.
 | llama.cpp | `src/llama-context.cpp:395-410`: `n_ctx = GGML_PAD(n_ctx, 256)`; unified `n_ctx_seq = n_ctx`, otherwise `n_ctx_seq = GGML_PAD(n_ctx / n_seq_max, 256)` (llama-verification.md part 1, 3.8; part 3, 15). |
 | babe_kv | Plan 10.2 had `unified ? n_ctx : n_ctx / n_seq_max`. The helper now takes a `pad` parameter with llama.cpp's 256 as the default (`policies::llama_n_ctx_pad`); `pad = 1` gives the plan formula. Board values (`n_ctx` 4096/8192, 1 or 2 sequences) are identical for both; e.g. `(4096, 3, false)` gives 1536 with the default and 1365 with `pad = 1`. A result of 0 cells is `error(invalid_arg)` (llama.cpp throws as well). |
 | Test | `KvSizeFromNCtx.*` |
+
+### S-27 Verified corrections of plan 6.1 / 6.2 (M3)
+
+| Field | Content |
+|---|---|
+| Topic | Plan statements on `kv_cells` / `kv_cache` that verification against `32da68d` showed to be wrong (D4) |
+| llama.cpp | llama-verification.md part 1, sections 2 and 3 |
+| babe_kv | (1) **SWA reuse of shared cells:** a cell with several sequences is reusable when it is SWA-masked for **every** owner (each with its own `seq_pos_max + 1`); the I7 purge then runs for all owners. The plan's "known limitation" (shared cells are never reused) is dropped. (2) **`seq_div` does not move the head**; only `seq_add` resets it (first freed cell, else 0), and only after the early returns for `shift == 0` and `p0 == p1`. (3) **`get_can_shift() = (n_pos_per_token == 1)`**, no RoPE requirement. (4) **`init_batch` split:** `n_stream == 1` → `split_simple`; otherwise `split_seq` with `embd_all`, else `split_equal(n_ubatch, true)`. (5) The reserved `cell_ext` has the fields `x, y, tok` (12 bytes). (6) `GGML_KQ_MASK_PAD` no longer exists; the mask has no padding rows and `row_stride` is chosen by the caller. (7) `prepare()` side-effect free is a babe deviation, not llama.cpp behaviour (S-18). |
+| Test | `KvCacheUnified.SwaReusesSharedCellsMaskedForEveryOwner`, `KvCacheUnified.SwaSharedCellNotMaskedForOneOwnerIsKept`, `KvCacheSeqDiv.ShiftSignAndHeadUntouched`, `KvCacheSeqAdd.ShiftAndHeadReset`, `KvCacheShift.WithoutRopeTheShiftIsMetadataOnly`, `KvCacheStreams.EmbdAllUsesSplitSeq`, `KvCacheMask.RowStrideAndArguments` |

@@ -1,0 +1,1110 @@
+// Unit tests for the kv_cache metadata side (docs/plan.md 6.2, 13.2).
+#include <gtest/gtest.h>
+
+#include <babe_kv/allocator.hpp>
+#include <babe_kv/batch_allocr.hpp>
+#include <babe_kv/error.hpp>
+#include <babe_kv/kv_cache.hpp>
+#include <babe_kv/memory.hpp>
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "batch_builder.hpp"
+#include "kv_test_util.hpp"
+
+namespace babe::kv::test {
+
+// White-box access to corrupt internals (declared as friend in kv_cache.hpp).
+struct kv_cache_access {
+  static std::vector<uint32_t>& heads(kv_cache& kv) { return kv.v_heads_; }
+  static std::vector<kv_cells>& cells(kv_cache& kv) { return kv.v_cells_; }
+  static std::vector<pos_t>& swa_floor(kv_cache& kv) { return kv.swa_floor_; }
+};
+
+namespace {
+
+using vec = std::vector<uint32_t>;
+constexpr float neg_inf = -std::numeric_limits<float>::infinity();
+
+errc code_of(const std::function<void()>& f) {
+  try {
+    f();
+  } catch (const error& e) {
+    return e.code();
+  }
+  return errc::ok;
+}
+
+std::string invariant_message(const kv_cache& kv) {
+  try {
+    kv.check_invariants();
+  } catch (const error& e) {
+    EXPECT_EQ(e.code(), errc::internal);
+    return e.what();
+  }
+  return {};
+}
+
+vec iota(uint32_t a, uint32_t n) {
+  vec v(n);
+  for (uint32_t i = 0; i < n; ++i) {
+    v[i] = a + i;
+  }
+  return v;
+}
+
+// Cells of stream s that hold sequence q, ascending.
+vec cells_of(const kv_cache& kv, uint32_t s, seq_id_t q) {
+  vec out;
+  const kv_cells& c = kv.cells(s);
+  for (uint32_t i = 0; i < c.size(); ++i) {
+    if (!c.is_empty(i) && c.seq_has(i, q)) {
+      out.push_back(i);
+    }
+  }
+  return out;
+}
+
+model_memory_spec swa_spec(swa_type t, uint32_t n_swa, uint32_t n_layer = 2) {
+  model_memory_spec spec = small_spec(n_layer);
+  for (auto& l : spec.layers) {
+    l.kind = layer_kind::attn_swa;
+  }
+  spec.swa = t;
+  spec.n_swa = n_swa;
+  return spec;
+}
+
+// --- construction -----------------------------------------------------------
+
+TEST(KvCache, ConstructionInfoAndLayout) {
+  memory_params p = small_params(16, 3);
+  kv_cache kv(small_spec(3), p);
+  EXPECT_EQ(kv.n_stream(), 3u);
+  EXPECT_EQ(kv.get_size(), 16u);
+  EXPECT_EQ(kv.info().name, "kv");
+  EXPECT_EQ(kv.info().origin, "builtin");
+  EXPECT_EQ(kv.info().kind, memory_kind::attention);
+  EXPECT_EQ(kv.info().n_stream, 3u);
+  EXPECT_FALSE(kv.info().unified);
+  EXPECT_NE(kv.info().caps & cap_attn_full, 0u);
+  EXPECT_NE(kv.info().caps & cap_seq_add, 0u);
+  EXPECT_NE(kv.info().caps & cap_composable, 0u);
+  EXPECT_EQ(kv.info().caps & cap_attn_swa, 0u);
+  EXPECT_EQ(kv.seq_to_stream(2), 2u);
+  EXPECT_EQ(kv.layer_ids(), (std::vector<int32_t>{0, 1, 2}));
+  // K [8, 16, 3], V same (rows)
+  const tensor_view k = kv.k_tensor(1);
+  EXPECT_EQ(k.ne, (std::array<int64_t, 4>{8, 16, 3, 1}));
+  EXPECT_EQ(kv.v_tensor(1).ne, (std::array<int64_t, 4>{8, 16, 3, 1}));
+  EXPECT_EQ(kv.k_tensor(7).data, nullptr);
+  const memory_breakdown b = kv.get_breakdown();
+  EXPECT_EQ(b.k_bytes, 3u * 8 * 16 * 3 * 4);
+  EXPECT_EQ(b.v_bytes, b.k_bytes);
+  EXPECT_EQ(b.per_layer.size(), 3u);
+  EXPECT_EQ(b.cells_total, 48u);
+  EXPECT_EQ(b.cells_used, 0u);
+  EXPECT_EQ(b.head_per_stream, (vec{0, 0, 0}));
+  EXPECT_EQ(b.k_bytes + b.v_bytes, small_spec(3).estimate_bytes(p));
+  // zeroed
+  const auto* bytes = static_cast<const unsigned char*>(k.data);
+  for (size_t i = 0; i < static_cast<size_t>(k.nb[3]); ++i) {
+    ASSERT_EQ(bytes[i], 0);
+  }
+  kv.check_invariants();
+}
+
+TEST(KvCache, UnifiedAndTransposedV) {
+  memory_params p = small_params(16, 4, true);
+  p.v_trans = true;
+  kv_cache kv(small_spec(), p);
+  EXPECT_EQ(kv.n_stream(), 1u);
+  EXPECT_TRUE(kv.info().unified);
+  for (seq_id_t s = 0; s < 4; ++s) {
+    EXPECT_EQ(kv.seq_to_stream(s), 0u);
+  }
+  EXPECT_EQ(kv.v_tensor(0).ne, (std::array<int64_t, 4>{16, 8, 1, 1}));
+}
+
+TEST(KvCache, LayerFilterAndKvSizeOverride) {
+  kv_cache kv(small_spec(4), small_params(16), [](int32_t il) { return il % 2 == 1; }, 8);
+  EXPECT_EQ(kv.layer_ids(), (std::vector<int32_t>{1, 3}));
+  EXPECT_TRUE(kv.has_layer(3));
+  EXPECT_FALSE(kv.has_layer(2));
+  EXPECT_EQ(kv.get_size(), 8u);
+}
+
+TEST(KvCache, SwaConfiguration) {
+  // pure SWA model: the window of the spec is taken
+  kv_cache pure(swa_spec(swa_type::standard, 4), small_params(16));
+  EXPECT_EQ(pure.swa(), swa_type::standard);
+  EXPECT_EQ(pure.n_swa(), 4u);
+  EXPECT_NE(pure.info().caps & cap_attn_swa, 0u);
+  EXPECT_EQ(pure.info().kind, memory_kind::attention);
+  // explicit window
+  kv_cache expl(swa_spec(swa_type::standard, 4), small_params(16), {}, 0, 2, swa_type::chunked);
+  EXPECT_EQ(expl.swa(), swa_type::chunked);
+  EXPECT_EQ(expl.n_swa(), 2u);
+  // invalid combinations
+  model_memory_spec mixed = small_spec(2);
+  mixed.layers[1].kind = layer_kind::attn_swa;
+  mixed.swa = swa_type::standard;
+  mixed.n_swa = 4;
+  EXPECT_EQ(code_of([&] { kv_cache k(mixed, small_params(16)); }), errc::invalid_arg);
+  EXPECT_EQ(code_of([&] { kv_cache k(small_spec(), small_params(16), {}, 0, 4); }),
+            errc::invalid_arg);  // n_swa without type
+  EXPECT_EQ(code_of([&] {
+              kv_cache k(swa_spec(swa_type::standard, 4), small_params(16), {}, 0, 0,
+                         swa_type::standard);
+            }),
+            errc::invalid_arg);  // type without n_swa
+  EXPECT_EQ(
+      code_of([&] { kv_cache k(small_spec(), small_params(16), {}, 0, 4, swa_type::standard); }),
+      errc::invalid_arg);  // window on attn_full layers
+  // mixed spec through a filter: only the SWA layers
+  kv_cache swa_child(
+      mixed, small_params(16), [&](int32_t il) { return il == 1; }, 0, 4, swa_type::standard);
+  EXPECT_EQ(swa_child.layer_ids(), (std::vector<int32_t>{1}));
+}
+
+TEST(KvCache, InvalidParamsThrow) {
+  memory_params p = small_params(16);
+  p.n_seq_max = 0;
+  EXPECT_EQ(code_of([&] { kv_cache k(small_spec(), p); }), errc::invalid_arg);
+}
+
+// --- find_slot ----------------------------------------------------------------
+
+TEST(KvCacheFindSlot, EmptyCacheGivesContiguousSlotAtZero) {
+  kv_cache kv(small_spec(), small_params(16));
+  batch_allocr balloc;
+  const auto r = decode_run(kv, balloc, 0, 0, 5);
+  ASSERT_EQ(r.status, memory_status::success);
+  ASSERT_EQ(r.slots.size(), 1u);
+  EXPECT_EQ(r.slots[0].idxs[0], iota(0, 5));
+  EXPECT_TRUE(r.slots[0].is_contiguous());
+  EXPECT_EQ(kv.head(0), 5u);
+  EXPECT_EQ(kv.cells(0).get_used(), 5u);
+  EXPECT_EQ(r.n_kv[0], 5u);
+}
+
+TEST(KvCacheFindSlot, FullCacheFailsWithoutChange) {
+  kv_cache kv(small_spec(), small_params(8));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 8).status, memory_status::success);
+  EXPECT_EQ(kv.head(0), 8u);
+  const uint64_t d = kv.state_digest();
+  EXPECT_EQ(decode_run(kv, balloc, 0, 8, 1).status, memory_status::failed_prepare);
+  EXPECT_EQ(kv.state_digest(), d);
+  kv.check_invariants();
+}
+
+TEST(KvCacheFindSlot, UbatchLargerThanCacheFails) {
+  kv_cache kv(small_spec(), small_params(8));
+  batch_allocr balloc;
+  EXPECT_EQ(decode_run(kv, balloc, 0, 0, 9).status, memory_status::failed_prepare);
+  EXPECT_EQ(kv.cells(0).get_used(), 0u);
+}
+
+TEST(KvCacheFindSlot, FragmentedSlotIsNonContiguous) {
+  kv_cache kv(small_spec(), small_params(8, 2, true));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 4).status, memory_status::success);  // cells 0..3
+  ASSERT_EQ(decode_run(kv, balloc, 1, 0, 4).status, memory_status::success);  // cells 4..7
+  ASSERT_TRUE(kv.seq_rm(0, 1, 2));                                            // frees cell 1
+  ASSERT_TRUE(kv.seq_rm(0, 3, 4));                                            // frees cell 3
+  EXPECT_EQ(kv.head(0), 1u);
+  const auto r = decode_run(kv, balloc, 1, 4, 2);
+  ASSERT_EQ(r.status, memory_status::success);
+  EXPECT_EQ(r.slots[0].idxs[0], (vec{1, 3}));
+  EXPECT_FALSE(r.slots[0].is_contiguous());
+  EXPECT_EQ(kv.head(0), 4u);
+}
+
+TEST(KvCacheFindSlot, RequireContiguousRejectsFragments) {
+  memory_params p = small_params(8, 2, true);
+  p.require_contiguous = true;
+  kv_cache kv(small_spec(), p);
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 4).status, memory_status::success);
+  ASSERT_EQ(decode_run(kv, balloc, 1, 0, 4).status, memory_status::success);
+  ASSERT_TRUE(kv.seq_rm(0, 1, 2));
+  ASSERT_TRUE(kv.seq_rm(0, 3, 4));
+  const uint64_t d = kv.state_digest();
+  EXPECT_EQ(decode_run(kv, balloc, 1, 4, 2).status, memory_status::failed_prepare);
+  EXPECT_EQ(kv.state_digest(), d);
+  // a single token still fits
+  const auto r = decode_run(kv, balloc, 1, 4, 1);
+  ASSERT_EQ(r.status, memory_status::success);
+  EXPECT_EQ(r.slots[0].idxs[0], (vec{1}));
+  // the white-box find_slot with cont = true behaves the same without the policy
+  kv_cache plain(small_spec(), small_params(8, 2, true));
+  ASSERT_EQ(decode_run(plain, balloc, 0, 0, 4).status, memory_status::success);
+  ASSERT_EQ(decode_run(plain, balloc, 1, 0, 4).status, memory_status::success);
+  ASSERT_TRUE(plain.seq_rm(0, 1, 2));
+  ASSERT_TRUE(plain.seq_rm(0, 3, 4));
+  batch_builder b;
+  b.add_run(1, 4, 2);
+  balloc.init(b.view(), &plain, 2, false);
+  const ubatch ub = balloc.split_simple(8);
+  EXPECT_TRUE(plain.find_slot(ub, true).empty());
+  EXPECT_EQ(plain.find_slot(ub, false).idxs[0], (vec{1, 3}));
+}
+
+TEST(KvCacheFindSlot, HeadHeuristicRestartsAtZero) {
+  kv_cache kv(small_spec(), small_params(32));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 2).status, memory_status::success);  // cells 0, 1
+  // head far behind the used cells: head 20 > used 2 + 2 * 4 -> search from 0
+  kv_cache_access::heads(kv)[0] = 20;
+  auto r = decode_run(kv, balloc, 0, 2, 4);
+  ASSERT_EQ(r.status, memory_status::success);
+  EXPECT_EQ(r.slots[0].idxs[0], iota(2, 4));
+  // head 10 == used 6 + 2 * 2: not strictly greater -> search from the head
+  kv_cache_access::heads(kv)[0] = 10;
+  r = decode_run(kv, balloc, 0, 6, 2);
+  ASSERT_EQ(r.status, memory_status::success);
+  EXPECT_EQ(r.slots[0].idxs[0], (vec{10, 11}));
+  EXPECT_EQ(kv.head(0), 12u);
+}
+
+TEST(KvCacheFindSlot, RingWrapAroundWithoutSwa) {
+  kv_cache kv(small_spec(), small_params(8));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 6).status, memory_status::success);  // 0..5
+  ASSERT_TRUE(kv.seq_rm(0, 0, 2));    // frees 0, 1 -> head 0
+  kv_cache_access::heads(kv)[0] = 6;  // continue at the head (4 used, 6 <= 4 + 2*3)
+  const auto r = decode_run(kv, balloc, 0, 6, 3);
+  ASSERT_EQ(r.status, memory_status::success);
+  EXPECT_EQ(r.slots[0].idxs[0], (vec{6, 7, 0}));
+  EXPECT_EQ(kv.head(0), 1u);  // behind the last cell in token order
+  EXPECT_EQ(kv.cells(0).used_max_p1(), 8u);
+}
+
+TEST(KvCacheFindSlot, RingWrapAroundWithSwaReuse) {
+  // standard window 2: the cells of positions <= max - 1 are reusable
+  kv_cache kv(swa_spec(swa_type::standard, 2), small_params(8));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 6).status, memory_status::success);  // cells 0..5
+  auto r = decode_run(kv, balloc, 0, 6, 4);  // 6, 7, then wrap to 0, 1
+  ASSERT_EQ(r.status, memory_status::success);
+  EXPECT_EQ(r.slots[0].idxs[0], (vec{6, 7, 0, 1}));
+  EXPECT_EQ(kv.head(0), 2u);
+  EXPECT_EQ(kv.cells(0).pos_get(0), 8);
+  EXPECT_EQ(kv.seq_pos_min(0), 2);
+  // single tokens around the ring: cell index follows the position
+  for (pos_t p = 10; p < 40; ++p) {
+    r = decode_run(kv, balloc, 0, p, 1);
+    ASSERT_EQ(r.status, memory_status::success);
+    EXPECT_EQ(r.slots[0].idxs[0][0], static_cast<uint32_t>(p % 8));
+    EXPECT_LE(kv.cells(0).get_used(), 8u);
+  }
+  EXPECT_EQ(kv.seq_pos_max(0), 39);
+}
+
+// --- prepare / V1 -------------------------------------------------------------
+
+TEST(KvCachePrepare, SuccessfulInitBatchChangesNothing) {
+  kv_cache kv(small_spec(), small_params(16));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 3).status, memory_status::success);
+  const uint64_t d = kv.state_digest();
+  batch_builder b;
+  b.add_run(0, 3, 9);
+  balloc.init(b.view(), &kv, 1, false);
+  auto ctx = kv.init_batch(balloc, 4, false);  // 3 ubatches
+  ASSERT_EQ(ctx->get_status(), memory_status::success);
+  EXPECT_EQ(kv.state_digest(), d);  // V1
+  int n = 0;
+  do {
+    ASSERT_TRUE(ctx->apply());
+    ++n;
+  } while (ctx->next());
+  EXPECT_EQ(n, 3);
+  EXPECT_EQ(kv.seq_pos_max(0), 11);
+  EXPECT_EQ(kv.head(0), 12u);
+}
+
+TEST(KvCachePrepare, SwaReuseIsRestoredExactly) {
+  // llama.cpp leaks the I7 purge of prepare(); babe restores everything.
+  // unified, window 4: seq 1 holds cells 0..3 (pos 0..3), seq 0 cells 4, 5 (pos 0, 1)
+  kv_cache kv(swa_spec(swa_type::standard, 4), small_params(6, 2, true));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 1, 0, 4).status, memory_status::success);
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 2).status, memory_status::success);
+  const uint64_t d = kv.state_digest();
+  const kv_cells before = kv.cells(0);
+  // one token fits by reusing cell 0 (pos 0 of seq 1 is outside its window)
+  batch_builder ok;
+  ok.add_run(0, 2, 1);
+  balloc.init(ok.view(), &kv, 2, false);
+  auto ctx = kv.init_batch(balloc, 1, false);
+  ASSERT_EQ(ctx->get_status(), memory_status::success);
+  EXPECT_EQ(dynamic_cast<kv_cache_context*>(ctx.get())->slot().idxs[0], (vec{0}));
+  EXPECT_EQ(kv.state_digest(), d);  // V1
+  EXPECT_TRUE(kv.cells(0) == before);
+  // two single-token ubatches: the first reuses cell 0, the second finds nothing
+  batch_builder bad;
+  bad.add_run(0, 2, 2);
+  balloc.init(bad.view(), &kv, 2, false);
+  auto ctx2 = kv.init_batch(balloc, 1, false);
+  EXPECT_EQ(ctx2->get_status(), memory_status::failed_prepare);
+  EXPECT_EQ(kv.state_digest(), d);
+  EXPECT_TRUE(kv.cells(0) == before);
+  EXPECT_EQ(kv.head(0), 6u);
+  kv.check_invariants();
+  // applying the successful case really evicts and records the I7 floor
+  ASSERT_EQ(decode_run(kv, balloc, 0, 2, 1).status, memory_status::success);
+  EXPECT_EQ(kv.seq_pos_min(1), 1);
+  EXPECT_EQ(kv_cache_access::swa_floor(kv)[1], 0);
+}
+
+TEST(KvCachePrepare, StaleContextRefusesApply) {
+  kv_cache kv(small_spec(), small_params(16));
+  batch_allocr balloc;
+  batch_builder b;
+  b.add_run(0, 0, 4);
+  balloc.init(b.view(), &kv, 1, false);
+  auto ctx = kv.init_batch(balloc, 64, false);
+  ASSERT_EQ(ctx->get_status(), memory_status::success);
+  kv.clear(false);  // mutation after init_batch
+  EXPECT_FALSE(ctx->apply());
+  EXPECT_EQ(kv.cells(0).get_used(), 0u);
+}
+
+TEST(KvCachePrepare, InitBatchArguments) {
+  kv_cache kv(small_spec(), small_params(16));
+  batch_allocr balloc;
+  batch_builder b;
+  b.add_run(0, 0, 4);
+  balloc.init(b.view(), &kv, 1, false);
+  EXPECT_EQ(code_of([&] { (void)kv.init_batch(balloc, 65, false); }), errc::invalid_arg);
+  EXPECT_EQ(code_of([&] { (void)kv.init_batch(balloc, 0, false); }), errc::invalid_arg);
+  EXPECT_EQ(kv.init_ubatches({})->get_status(), memory_status::failed_prepare);
+}
+
+TEST(KvCachePrepare, MalformedUbatchIsRejected) {
+  kv_cache kv(small_spec(), small_params(16, 2));
+  batch_allocr balloc;
+  batch_builder b;
+  b.add(0, {0}).add(0, {1});
+  balloc.init(b.view(), &kv, 2, false);
+  const ubatch simple = balloc.split_simple(8);  // two sequences, not grouped by stream
+  ASSERT_EQ(simple.n_tokens, 2u);
+  const std::vector<ubatch> ubs{simple};
+  // fine: 2 tokens, 2 sequences, one token per group
+  EXPECT_EQ(kv.init_ubatches(ubs)->get_status(), memory_status::success);
+  batch_builder c;
+  c.add(0, {0}).add(1, {0}).add(0, {1});
+  balloc.init(c.view(), &kv, 2, false);
+  const std::vector<ubatch> bad{balloc.split_simple(8)};  // 3 tokens, 2 sequences
+  EXPECT_EQ(code_of([&] { (void)kv.init_ubatches(bad); }), errc::invalid_batch);
+}
+
+// --- multi-stream -----------------------------------------------------------------
+
+TEST(KvCacheStreams, BatchWithTwoSequencesUsesEqualSplit) {
+  kv_cache kv(small_spec(), small_params(16, 2));
+  batch_allocr balloc;
+  batch_builder b;
+  b.add_run(0, 0, 6).add_run(1, 0, 3);
+  const auto r = decode(kv, balloc, b.view());
+  ASSERT_EQ(r.status, memory_status::success);
+  ASSERT_EQ(r.slots.size(), 2u);  // {3 + 3}, {3}
+  EXPECT_EQ(r.slots[0].n_groups(), 2u);
+  EXPECT_EQ(r.slots[0].strm, (vec{0, 1}));
+  EXPECT_EQ(r.slots[0].s0, 0u);
+  EXPECT_EQ(r.slots[0].s1, 1u);
+  EXPECT_EQ(cells_of(kv, 0, 0), iota(0, 6));
+  EXPECT_EQ(cells_of(kv, 1, 1), iota(0, 3));
+  EXPECT_EQ(kv.head(0), 6u);
+  EXPECT_EQ(kv.head(1), 3u);
+}
+
+TEST(KvCacheStreams, EmbdAllUsesSplitSeq) {
+  kv_cache kv(small_spec(), small_params(16, 2));
+  batch_allocr balloc;
+  batch_builder b;
+  b.add_run(0, 0, 3).add_run(1, 0, 3);
+  const auto r = decode(kv, balloc, b.view(), 64, true);
+  ASSERT_EQ(r.status, memory_status::success);
+  ASSERT_EQ(r.slots.size(), 2u);  // one sequence per ubatch
+  EXPECT_EQ(r.slots[0].n_groups(), 1u);
+  EXPECT_EQ(r.slots[1].n_groups(), 1u);
+}
+
+TEST(KvCacheStreams, OperationsOnOneSequenceLeaveOtherStreamsAlone) {
+  kv_cache kv(small_spec(), small_params(16, 3));
+  batch_allocr balloc;
+  for (seq_id_t s = 0; s < 3; ++s) {
+    ASSERT_EQ(decode_run(kv, balloc, s, 0, 5).status, memory_status::success);
+  }
+  const uint64_t d1 = kv.cells(1).digest();
+  const uint64_t d2 = kv.cells(2).digest();
+  ASSERT_TRUE(kv.seq_rm(0, 2, -1));
+  kv.seq_add(0, 0, -1, 3);
+  kv.seq_keep(0);
+  kv.seq_div(0, 0, -1, 2);
+  EXPECT_EQ(kv.cells(1).digest(), d1);
+  EXPECT_EQ(kv.cells(2).digest(), d2);
+  EXPECT_EQ(kv.head(1), 5u);
+  kv.check_invariants();
+}
+
+TEST(KvCacheStreams, CrossStreamCopyIsImmediateAndWhole) {
+  kv_cache kv(small_spec(), small_params(8, 2));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 5).status, memory_status::success);
+  ASSERT_EQ(decode_run(kv, balloc, 1, 0, 2).status, memory_status::success);
+  // write a pattern into stream 0 of every layer
+  for (const int32_t il : kv.layer_ids()) {
+    for (const tensor_view& t : {kv.k_tensor(il), kv.v_tensor(il)}) {
+      auto* p = static_cast<float*>(t.data);
+      for (int64_t i = 0; i < t.ne[0] * t.ne[1]; ++i) {
+        p[i] = static_cast<float>(static_cast<int64_t>(il) * 1000 + i);
+      }
+    }
+  }
+  // partial range across streams: unsupported, nothing changed
+  const uint64_t d = kv.state_digest();
+  EXPECT_EQ(code_of([&] { kv.seq_cp(0, 1, 2, -1); }), errc::unsupported);
+  EXPECT_EQ(code_of([&] { kv.seq_cp(0, 1, 0, 4); }), errc::unsupported);
+  EXPECT_EQ(kv.state_digest(), d);
+  EXPECT_EQ(kv.check_seq_op({detail::seq_op::cp, 0, 1, 0, 4, 0}), errc::unsupported);
+  // a range covering the whole sequence is a whole copy
+  EXPECT_EQ(kv.check_seq_op({detail::seq_op::cp, 0, 1, 0, 5, 0}), errc::ok);
+  kv.seq_cp(0, 1, -1, -1);
+  kv.check_invariants();
+  EXPECT_EQ(cells_of(kv, 1, 1), iota(0, 5));
+  EXPECT_EQ(kv.seq_pos_max(1), 4);
+  EXPECT_EQ(kv.head(1), kv.head(0));
+  for (const int32_t il : kv.layer_ids()) {
+    for (const tensor_view& t : {kv.k_tensor(il), kv.v_tensor(il)}) {
+      const size_t stream_bytes = t.nb[2];
+      EXPECT_EQ(std::memcmp(static_cast<const char*>(t.data) + stream_bytes, t.data, stream_bytes),
+                0);
+    }
+  }
+  // seq 0 untouched
+  EXPECT_EQ(cells_of(kv, 0, 0), iota(0, 5));
+}
+
+TEST(KvCacheStreams, CrossStreamCopyKeepsPendingShift) {
+  kv_cache kv(small_spec(), small_params(8, 2));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 4).status, memory_status::success);
+  kv.seq_add(0, 2, -1, 3);  // pos 2, 3 -> 5, 6 with shift 3
+  kv.seq_cp(0, 1, -1, -1);
+  kv.check_invariants();
+  const kv_cells& c1 = kv.cells(1);
+  EXPECT_EQ(c1.pos_get(2), 5);
+  EXPECT_EQ(c1.get_shift(2), 3);
+  EXPECT_EQ(c1.get_shift(0), 0);
+  EXPECT_TRUE(c1.get_has_shift());
+}
+
+TEST(KvCacheStreams, SeqKeepActsOnTheStreamOfTheSequenceOnly) {
+  kv_cache kv(small_spec(), small_params(8, 2));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 3).status, memory_status::success);
+  ASSERT_EQ(decode_run(kv, balloc, 1, 0, 3).status, memory_status::success);
+  kv.seq_keep(0);
+  EXPECT_EQ(kv.seq_pos_max(1), 2);  // other stream untouched (llama.cpp)
+  EXPECT_EQ(kv.seq_pos_max(0), 2);
+  kv.check_invariants();
+}
+
+// --- unified mode ---------------------------------------------------------------
+
+TEST(KvCacheUnified, SharedPrefixViaSeqCp) {
+  kv_cache kv(small_spec(), small_params(32, 2, true));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 9).status, memory_status::success);
+  kv.seq_cp(0, 1, -1, -1);
+  kv.check_invariants();
+  EXPECT_EQ(kv.cells(0).get_used(), 9u);  // stored once
+  EXPECT_EQ(kv.seq_pos_min(1), 0);
+  EXPECT_EQ(kv.seq_pos_max(1), 8);
+  EXPECT_EQ(kv.cells(0).seq_count(4), 2);
+  // both continue on their own cells
+  batch_builder b;
+  b.add(9, {0}).add(9, {1}, true);
+  const auto r = decode(kv, balloc, b.view());
+  ASSERT_EQ(r.status, memory_status::success);
+  EXPECT_EQ(r.slots[0].idxs[0], (vec{9, 10}));
+  EXPECT_EQ(kv.cells(0).get_used(), 11u);
+  EXPECT_EQ(cells_of(kv, 0, 1), (vec{0, 1, 2, 3, 4, 5, 6, 7, 8, 10}));
+}
+
+TEST(KvCacheUnified, SeqCpIntoNonEmptyDestinationReplacesTheRange) {
+  // deliberate deviation: implicit seq_rm(dst, p0, p1) keeps I6
+  kv_cache kv(small_spec(), small_params(32, 2, true));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 4).status, memory_status::success);  // 0..3
+  ASSERT_EQ(decode_run(kv, balloc, 1, 0, 6).status, memory_status::success);  // 4..9
+  kv.seq_cp(0, 1, 0, 4);
+  kv.check_invariants();  // no duplicate (seq 1, pos) pair
+  EXPECT_EQ(cells_of(kv, 0, 1), (vec{0, 1, 2, 3, 8, 9}));
+  EXPECT_EQ(kv.cells(0).get_used(), 6u);
+  EXPECT_EQ(kv.head(0), 4u);  // implicit seq_rm moved the head back to the freed cell 4
+  // copy into itself: nothing
+  const uint64_t d = kv.state_digest();
+  kv.seq_cp(1, 1, -1, -1);
+  EXPECT_EQ(kv.state_digest(), d);
+}
+
+TEST(KvCacheUnified, SeqKeepRemovesAllOtherSequences) {
+  kv_cache kv(small_spec(), small_params(16, 3, true));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 3).status, memory_status::success);  // 0..2
+  kv.seq_cp(0, 2, -1, -1);
+  ASSERT_EQ(decode_run(kv, balloc, 1, 0, 3).status, memory_status::success);  // 3..5
+  ASSERT_EQ(decode_run(kv, balloc, 2, 3, 2).status, memory_status::success);  // 6..7
+  kv.seq_keep(2);
+  kv.check_invariants();
+  EXPECT_EQ(kv.seq_pos_max(0), -1);
+  EXPECT_EQ(kv.seq_pos_max(1), -1);
+  EXPECT_EQ(kv.seq_pos_max(2), 4);
+  EXPECT_EQ(kv.cells(0).get_used(), 5u);
+  EXPECT_EQ(kv.cells(0).seq_count(0), 1);
+  EXPECT_EQ(kv.head(0), 3u);  // first freed cell
+}
+
+TEST(KvCacheUnified, SeqAddOnSharedCellIsUnsupported) {
+  kv_cache kv(small_spec(), small_params(16, 2, true));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 4).status, memory_status::success);
+  kv.seq_cp(0, 1, 0, 2);  // cells 0, 1 shared
+  const uint64_t d = kv.state_digest();
+  EXPECT_EQ(code_of([&] { kv.seq_add(0, 0, -1, 2); }), errc::unsupported);
+  EXPECT_EQ(code_of([&] { kv.seq_div(1, 0, -1, 2); }), errc::unsupported);
+  EXPECT_EQ(kv.state_digest(), d);  // V2
+  EXPECT_EQ(kv.check_seq_op({detail::seq_op::add, 0, 0, -1, -1, 2}), errc::unsupported);
+  // outside the shared cells it works
+  kv.seq_add(0, 2, -1, 5);
+  EXPECT_EQ(kv.seq_pos_max(0), 8);
+  kv.check_invariants();
+}
+
+TEST(KvCacheUnified, SwaReusesSharedCellsMaskedForEveryOwner) {
+  // verified part 1, 3.2: the plan's "known limitation" does not exist in 32da68d
+  memory_params p = small_params(8, 2, true);
+  kv_cache kv(swa_spec(swa_type::standard, 2), p);
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 4).status, memory_status::success);  // cells 0..3
+  kv.seq_cp(0, 1, -1, -1);                                                    // all shared
+  ASSERT_EQ(decode_run(kv, balloc, 0, 4, 2).status, memory_status::success);  // cells 4, 5
+  ASSERT_EQ(decode_run(kv, balloc, 1, 4, 2).status, memory_status::success);  // cells 6, 7
+  // full; seq 0 max 5, seq 1 max 5: shared cells 0..3 (pos 0..3) are masked
+  // for both owners at the next position 6 (6 - p >= 2 for p <= 4)
+  const auto r = decode_run(kv, balloc, 0, 6, 2);
+  ASSERT_EQ(r.status, memory_status::success);
+  EXPECT_EQ(r.slots[0].idxs[0], (vec{0, 1}));
+  kv.check_invariants();
+  // I7 purge for both owners of the reused cells: positions <= 1 are gone
+  EXPECT_EQ(kv.seq_pos_min(0), 2);
+  EXPECT_EQ(kv.seq_pos_min(1), 2);
+}
+
+TEST(KvCacheUnified, SwaSharedCellNotMaskedForOneOwnerIsKept) {
+  kv_cache kv(swa_spec(swa_type::standard, 5), small_params(6, 2, true));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 2).status, memory_status::success);  // cells 0, 1
+  kv.seq_cp(0, 1, -1, -1);
+  ASSERT_EQ(decode_run(kv, balloc, 0, 2, 4).status, memory_status::success);  // cells 2..5
+  // seq 1 ends at 1: cells 0, 1 are visible for its next token (pos 2) ->
+  // the cache is full although seq 0 alone would allow reuse
+  EXPECT_EQ(decode_run(kv, balloc, 0, 6, 1).status, memory_status::failed_prepare);
+  kv.check_invariants();
+}
+
+// --- seq_rm / head rules ----------------------------------------------------------
+
+TEST(KvCacheSeqRm, HeadMovesBackOnlyToALowerFreedCell) {
+  kv_cache kv(small_spec(), small_params(16, 2, true));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 4).status, memory_status::success);  // 0..3
+  ASSERT_EQ(decode_run(kv, balloc, 1, 0, 4).status, memory_status::success);  // 4..7
+  ASSERT_TRUE(kv.seq_rm(1, 2, -1));  // frees 6, 7 (>= head 8? no: 6 < 8)
+  EXPECT_EQ(kv.head(0), 6u);
+  kv_cache_access::heads(kv)[0] = 2;
+  ASSERT_TRUE(kv.seq_rm(0, 3, -1));  // frees cell 3 > head 2: head stays
+  EXPECT_EQ(kv.head(0), 2u);
+  ASSERT_TRUE(kv.seq_rm(0, 0, 1));  // frees cell 0 < head 2
+  EXPECT_EQ(kv.head(0), 0u);
+  ASSERT_TRUE(kv.seq_rm(0, 50, 60));  // nothing freed
+  EXPECT_EQ(kv.head(0), 0u);
+}
+
+TEST(KvCacheSeqRm, AllSequencesWithMinusOne) {
+  kv_cache kv(small_spec(), small_params(16, 2));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 6).status, memory_status::success);
+  ASSERT_EQ(decode_run(kv, balloc, 1, 0, 6).status, memory_status::success);
+  EXPECT_TRUE(kv.can_seq_rm(-1, 2, 4));
+  ASSERT_TRUE(kv.seq_rm(-1, 2, 4));
+  EXPECT_EQ(cells_of(kv, 0, 0), (vec{0, 1, 4, 5}));
+  EXPECT_EQ(cells_of(kv, 1, 1), (vec{0, 1, 4, 5}));
+  EXPECT_EQ(kv.head(0), 2u);
+  EXPECT_EQ(kv.head(1), 2u);
+  ASSERT_TRUE(kv.seq_rm(-1, -1, -1));
+  EXPECT_EQ(kv.get_breakdown().cells_used, 0u);
+  kv.check_invariants();
+}
+
+TEST(KvCacheSeqRm, InvalidSequenceIds) {
+  kv_cache kv(small_spec(), small_params(16, 2));
+  EXPECT_EQ(code_of([&] { (void)kv.seq_rm(-2, 0, 1); }), errc::invalid_arg);
+  EXPECT_EQ(code_of([&] { (void)kv.can_seq_rm(-2, 0, 1); }), errc::invalid_arg);
+  EXPECT_EQ(code_of([&] { (void)kv.seq_rm(2, 0, 1); }), errc::invalid_arg);
+  EXPECT_EQ(code_of([&] { (void)kv.seq_pos_min(-1); }), errc::invalid_arg);
+  EXPECT_EQ(code_of([&] { (void)kv.seq_pos_max(2); }), errc::invalid_arg);
+  EXPECT_EQ(code_of([&] { kv.seq_cp(-1, 0, 0, 1); }), errc::invalid_arg);
+  EXPECT_EQ(code_of([&] { kv.seq_cp(0, 2, 0, 1); }), errc::invalid_arg);
+  EXPECT_EQ(code_of([&] { kv.seq_keep(-1); }), errc::invalid_arg);
+  EXPECT_EQ(code_of([&] { kv.seq_add(-1, 0, 1, 1); }), errc::invalid_arg);
+  EXPECT_EQ(code_of([&] { kv.seq_div(5, 0, 1, 2); }), errc::invalid_arg);
+  EXPECT_EQ(kv.check_seq_op({detail::seq_op::keep, 7, 0, -1, -1, 0}), errc::invalid_arg);
+  EXPECT_EQ(kv.check_seq_op({detail::seq_op::keep, 1, 0, -1, -1, 0}), errc::ok);
+}
+
+TEST(KvCacheSeqRm, ClearWithAndWithoutData) {
+  kv_cache kv(small_spec(), small_params(8));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 4).status, memory_status::success);
+  auto* k = static_cast<float*>(kv.k_tensor(0).data);
+  k[3] = 1.5f;
+  kv.clear(false);
+  EXPECT_EQ(kv.cells(0).get_used(), 0u);
+  EXPECT_EQ(kv.head(0), 0u);
+  EXPECT_EQ(k[3], 1.5f);
+  kv.clear(true);
+  EXPECT_EQ(k[3], 0.0f);
+}
+
+// --- seq_add / seq_div ------------------------------------------------------------
+
+TEST(KvCacheSeqAdd, ShiftAndHeadReset) {
+  kv_cache kv(small_spec(), small_params(16));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 8).status, memory_status::success);
+  EXPECT_EQ(kv.head(0), 8u);
+  kv.seq_add(0, 0, -1, 0);  // shift 0: early return, head unchanged
+  EXPECT_EQ(kv.head(0), 8u);
+  kv.seq_add(0, 3, 3, 5);  // empty range: early return
+  EXPECT_EQ(kv.head(0), 8u);
+  EXPECT_FALSE(kv.has_pending_shift());
+  kv.seq_add(0, 4, -1, 2);  // nothing freed -> head 0
+  EXPECT_EQ(kv.head(0), 0u);
+  EXPECT_EQ(kv.seq_pos_max(0), 9);
+  EXPECT_TRUE(kv.has_pending_shift());
+  kv_cache_access::heads(kv)[0] = 8;
+  kv.seq_add(0, 0, 4, -2);  // positions 0, 1 become negative: cells 0, 1 freed
+  EXPECT_EQ(kv.head(0), 0u);
+  EXPECT_EQ(kv.cells(0).get_used(), 6u);
+  EXPECT_EQ(kv.seq_pos_min(0), 0);  // pos 2 -> 0
+  kv.check_invariants();
+}
+
+TEST(KvCacheSeqAdd, ContextShiftPattern) {
+  // n_keep 2, n_discard 3: seq_rm(2, 5) + seq_add(5, inf, -3)
+  kv_cache kv(small_spec(), small_params(16));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 10).status, memory_status::success);
+  ASSERT_TRUE(kv.seq_rm(0, 2, 5));
+  kv.seq_add(0, 5, -1, -3);
+  kv.check_invariants();
+  EXPECT_EQ(kv.seq_pos_min(0), 0);
+  EXPECT_EQ(kv.seq_pos_max(0), 6);
+  EXPECT_EQ(kv.cells(0).get_used(), 7u);
+  EXPECT_EQ(kv.cells(0).get_shift(5), -3);
+}
+
+TEST(KvCacheSeqDiv, ShiftSignAndHeadUntouched) {
+  kv_cache kv(small_spec(), small_params(16));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 8).status, memory_status::success);
+  kv_cache_access::heads(kv)[0] = 5;
+  kv.seq_div(0, 4, -1, 1);  // d == 1: nothing
+  EXPECT_FALSE(kv.has_pending_shift());
+  kv.seq_div(0, 4, -1, 2);    // 4..7 -> 2, 2, 3, 3 (merged)
+  EXPECT_EQ(kv.head(0), 5u);  // seq_div does not touch the head (verified part 1, 3.12)
+  EXPECT_EQ(kv.cells(0).pos_get(7), 3);
+  EXPECT_EQ(kv.cells(0).get_shift(7), 3 - 7);  // new - old (S-08)
+  EXPECT_TRUE(kv.cells(0).seq_merged(0));
+  kv.check_invariants();
+  EXPECT_EQ(code_of([&] { kv.seq_div(0, 0, -1, 0); }), errc::invalid_arg);
+  EXPECT_EQ(code_of([&] { kv.seq_div(0, 0, -1, -2); }), errc::invalid_arg);
+  EXPECT_EQ(kv.check_seq_op({detail::seq_op::div, 0, 0, -1, -1, 0}), errc::invalid_arg);
+}
+
+TEST(KvCacheSeqAdd, OverflowIsRejectedBeforeAnyChange) {
+  kv_cache kv(small_spec(), small_params(16));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 4).status, memory_status::success);
+  const uint64_t d = kv.state_digest();
+  EXPECT_EQ(code_of([&] { kv.seq_add(0, 0, -1, std::numeric_limits<pos_t>::max()); }),
+            errc::invalid_arg);
+  EXPECT_EQ(kv.state_digest(), d);
+}
+
+// --- K-shift and V5 -----------------------------------------------------------
+
+TEST(KvCacheShift, PendingShiftBlocksInitBatchUntilUpdate) {
+  model_memory_spec spec = small_spec();
+  spec.rope = rope_spec{4, 0, 10000.0f, 1.0f};
+  kv_cache kv(spec, small_params(16));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 6).status, memory_status::success);
+  EXPECT_TRUE(kv.get_can_shift());
+  EXPECT_EQ(kv.init_update(nullptr, false)->get_status(), memory_status::no_update);
+  ASSERT_TRUE(kv.seq_rm(0, 1, 3));
+  kv.seq_add(0, 3, -1, -2);
+  // V5
+  EXPECT_EQ(decode_run(kv, balloc, 0, 4, 1).status, memory_status::failed_prepare);
+  buffer_writer w;
+  EXPECT_EQ(code_of([&] { kv.state_write(w); }), errc::pending_update);
+  EXPECT_EQ(kv.init_update(nullptr, false)->get_status(), memory_status::failed_compute);
+  // the engine's shift callback gets the accumulated deltas per stream and layer
+  std::vector<int32_t> layers_seen;
+  std::vector<pos_t> delta_seen;
+  const shift_fn fn = [&](int32_t il, uint32_t s, tensor_view k_rows, std::span<const pos_t> d,
+                          const rope_spec& r) {
+    EXPECT_EQ(s, 0u);
+    EXPECT_EQ(k_rows.ne[1], 16);
+    EXPECT_EQ(r.n_rot, 4);
+    layers_seen.push_back(il);
+    delta_seen.assign(d.begin(), d.end());
+  };
+  auto ctx = kv.init_update(&fn, false);
+  ASSERT_EQ(ctx->get_status(), memory_status::success);
+  EXPECT_EQ(ctx->attn(), nullptr);
+  EXPECT_TRUE(ctx->apply());
+  EXPECT_EQ(layers_seen, (std::vector<int32_t>{0, 1}));
+  ASSERT_EQ(delta_seen.size(), 16u);
+  EXPECT_EQ(delta_seen[0], 0);
+  EXPECT_EQ(delta_seen[1], 0);  // freed cell
+  EXPECT_EQ(delta_seen[3], -2);
+  EXPECT_EQ(delta_seen[5], -2);
+  EXPECT_EQ(delta_seen[6], 0);
+  EXPECT_FALSE(kv.has_pending_shift());
+  EXPECT_EQ(kv.seq_pos_max(0), 3);
+  EXPECT_EQ(decode_run(kv, balloc, 0, 4, 1).status, memory_status::success);
+}
+
+TEST(KvCacheShift, WithoutRopeTheShiftIsMetadataOnly) {
+  // get_can_shift does not require RoPE (verified part 1, 3.13)
+  kv_cache kv(small_spec(), small_params(16));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 4).status, memory_status::success);
+  EXPECT_TRUE(kv.get_can_shift());
+  kv.seq_add(0, 0, -1, 3);
+  auto ctx = kv.init_update(nullptr, false);
+  ASSERT_EQ(ctx->get_status(), memory_status::success);
+  EXPECT_TRUE(ctx->apply());
+  EXPECT_FALSE(kv.has_pending_shift());
+  EXPECT_EQ(kv.seq_pos_min(0), 3);
+}
+
+// --- mask --------------------------------------------------------------------------
+
+struct mask_fixture {
+  explicit mask_fixture(kv_cache& kv_) : kv(&kv_) {}
+  kv_cache* kv;
+  batch_allocr balloc;
+  memory_context_ptr ctx;
+
+  attn_context_i* start(const batch_view& v) {
+    balloc.init(v, kv, kv->n_seq_max(), false);
+    ctx = kv->init_batch(balloc, kv->params().n_ubatch, false);
+    EXPECT_EQ(ctx->get_status(), memory_status::success);
+    EXPECT_TRUE(ctx->apply());
+    return ctx->attn();
+  }
+};
+
+std::vector<float> mask_of(attn_context_i* a, uint32_t s, mask_flags f = {}) {
+  const uint32_t n_kv = a->get_n_kv(0);
+  const auto rows = a->stream_tokens(s).size();
+  std::vector<float> m(rows * n_kv, 1.0f);
+  EXPECT_TRUE(a->set_input_kq_mask(0, s, m.data(), n_kv, f));
+  return m;
+}
+
+TEST(KvCacheMask, OtherSequencesAndEmptyCellsAreMasked) {
+  kv_cache kv(small_spec(), small_params(16, 2, true));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 2).status, memory_status::success);  // cells 0, 1
+  ASSERT_EQ(decode_run(kv, balloc, 1, 0, 2).status, memory_status::success);  // cells 2, 3
+  ASSERT_TRUE(kv.seq_rm(1, 0, 1));                                            // cell 2 empty
+  mask_fixture mf(kv);
+  batch_builder b;
+  b.add(2, {0}).add(2, {1}, true);
+  attn_context_i* a = mf.start(b.view());
+  ASSERT_NE(a, nullptr);
+  EXPECT_EQ(a->slot_indices(0)[0], 2u);  // the freed cell is reused first
+  ASSERT_EQ(a->get_n_kv(0), 5u);
+  const auto m = mask_of(a, 0);
+  // row 0: seq 0 pos 2 -> cells 0, 1 (pos 0, 1) and 2 (itself)
+  const std::vector<float> r0{0, 0, 0, neg_inf, neg_inf};
+  // row 1: seq 1 pos 2 -> cell 3 (pos 1) and 4 (itself)
+  const std::vector<float> r1{neg_inf, neg_inf, neg_inf, 0, 0};
+  EXPECT_EQ(std::vector<float>(m.begin(), m.begin() + 5), r0);
+  EXPECT_EQ(std::vector<float>(m.begin() + 5, m.end()), r1);
+}
+
+TEST(KvCacheMask, CausalNonCausalAndAlibi) {
+  kv_cache kv(small_spec(), small_params(16));
+  mask_fixture mf(kv);
+  batch_builder b;
+  b.add_run(0, 0, 3, true);
+  attn_context_i* a = mf.start(b.view());
+  ASSERT_EQ(a->get_n_kv(0), 3u);
+  EXPECT_EQ(mask_of(a, 0), (std::vector<float>{0, neg_inf, neg_inf, 0, 0, neg_inf, 0, 0, 0}));
+  EXPECT_EQ(mask_of(a, 0, {false, false}), std::vector<float>(9, 0.0f));
+  EXPECT_EQ(mask_of(a, 0, {true, true}),
+            (std::vector<float>{0, neg_inf, neg_inf, -1, 0, neg_inf, -2, -1, 0}));
+  EXPECT_EQ(mask_of(a, 0, {false, true}), (std::vector<float>{0, -1, -2, -1, 0, -1, -2, -1, 0}));
+}
+
+TEST(KvCacheMask, RowStrideAndArguments) {
+  kv_cache kv(small_spec(), small_params(16));
+  mask_fixture mf(kv);
+  batch_builder b;
+  b.add_run(0, 0, 2, true);
+  attn_context_i* a = mf.start(b.view());
+  std::vector<float> m(size_t{8}, 7.0f);
+  ASSERT_TRUE(a->set_input_kq_mask(0, 0, m.data(), 4, {}));
+  EXPECT_EQ(m, (std::vector<float>{0, neg_inf, 7, 7, 0, 0, 7, 7}));  // padding untouched
+  EXPECT_FALSE(a->set_input_kq_mask(0, 0, m.data(), 1, {}));         // row_stride < n_kv
+  EXPECT_FALSE(a->set_input_kq_mask(9, 0, m.data(), 4, {}));         // unknown layer
+  EXPECT_FALSE(a->set_input_kq_mask(0, 1, m.data(), 4, {}));         // unknown stream
+  EXPECT_FALSE(a->set_input_kq_mask(0, 0, nullptr, 4, {}));
+  EXPECT_EQ(a->get_n_kv(9), 0u);
+  EXPECT_TRUE(a->has_layer(1));
+  EXPECT_EQ(a->n_stream(), 1u);
+}
+
+TEST(KvCacheMask, PaddedNKvMasksExtraCells) {
+  memory_params p = small_params(512);
+  p.n_kv_pad = 256;
+  kv_cache kv(small_spec(), p);
+  mask_fixture mf(kv);
+  batch_builder b;
+  b.add_run(0, 0, 3, true);
+  attn_context_i* a = mf.start(b.view());
+  ASSERT_EQ(a->get_n_kv(0), 256u);
+  const auto m = mask_of(a, 0);
+  size_t visible = 0;
+  for (const float v : m) {
+    visible += v == 0.0f ? 1 : 0;
+    EXPECT_TRUE(v == 0.0f || v == neg_inf);
+  }
+  EXPECT_EQ(visible, 6u);
+  // n_kv never exceeds the cache size
+  memory_params q = small_params(100);
+  q.n_kv_pad = 256;
+  kv_cache small(small_spec(), q);
+  batch_allocr balloc;
+  EXPECT_EQ(decode_run(small, balloc, 0, 0, 1).n_kv[0], 100u);
+}
+
+TEST(KvCacheMask, SwaWindowInMask) {
+  kv_cache kv(swa_spec(swa_type::standard, 2), small_params(16));
+  mask_fixture mf(kv);
+  batch_builder b;
+  b.add_run(0, 0, 4, true);
+  attn_context_i* a = mf.start(b.view());
+  const auto m = mask_of(a, 0);
+  // token p sees cells p-1 and p
+  const std::vector<float> want{0, neg_inf, neg_inf, neg_inf, 0,       0, neg_inf, neg_inf, neg_inf,
+                                0, 0,       neg_inf, neg_inf, neg_inf, 0, 0};
+  EXPECT_EQ(m, want);
+}
+
+TEST(KvCacheMask, IsMaskedSwaBoundaries) {
+  using k = kv_cache;
+  // standard: masked iff p_tok - p_cell >= n_swa
+  EXPECT_FALSE(k::is_masked_swa(4, swa_type::standard, 6, 9));
+  EXPECT_TRUE(k::is_masked_swa(4, swa_type::standard, 5, 9));
+  EXPECT_FALSE(k::is_masked_swa(4, swa_type::standard, 12, 9));  // future: not SWA's business
+  // chunked: masked iff p_cell < (p_tok / n_swa) * n_swa
+  EXPECT_TRUE(k::is_masked_swa(4, swa_type::chunked, 7, 9));
+  EXPECT_FALSE(k::is_masked_swa(4, swa_type::chunked, 8, 9));
+  EXPECT_FALSE(k::is_masked_swa(4, swa_type::chunked, 3, 3));
+  EXPECT_TRUE(k::is_masked_swa(4, swa_type::chunked, 3, 4));
+  // symmetric: masked iff |p_tok - p_cell| > n_swa / 2
+  EXPECT_FALSE(k::is_masked_swa(5, swa_type::symmetric, 7, 9));  // 2 <= 2
+  EXPECT_TRUE(k::is_masked_swa(5, swa_type::symmetric, 6, 9));
+  EXPECT_FALSE(k::is_masked_swa(5, swa_type::symmetric, 11, 9));
+  EXPECT_TRUE(k::is_masked_swa(5, swa_type::symmetric, 12, 9));
+  // none, and degenerate windows
+  EXPECT_FALSE(k::is_masked_swa(4, swa_type::none, 0, 1000));
+  EXPECT_TRUE(k::is_masked_swa(0, swa_type::standard, 3, 3));
+  EXPECT_TRUE(k::is_masked_swa(0, swa_type::chunked, 3, 3));
+}
+
+TEST(KvCacheMask, OtherStreamsNeverAppear) {
+  kv_cache kv(small_spec(), small_params(16, 3));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 2, 0, 5).status, memory_status::success);
+  mask_fixture mf(kv);
+  batch_builder b;
+  b.add_run(0, 0, 2, true);
+  attn_context_i* a = mf.start(b.view());
+  EXPECT_EQ(a->get_n_kv(0), 2u);  // only the streams of the ubatch count
+  EXPECT_TRUE(a->stream_tokens(1).empty());
+  EXPECT_TRUE(a->slot_indices(2).empty());
+  float dummy = 3.0f;
+  EXPECT_TRUE(a->set_input_kq_mask(0, 2, &dummy, 2, {}));  // nothing to write
+  EXPECT_EQ(dummy, 3.0f);
+  EXPECT_EQ(mask_of(a, 0), (std::vector<float>{0, neg_inf, 0, 0}));
+}
+
+// --- contexts ---------------------------------------------------------------------
+
+TEST(KvCacheContext, InitFullIsAReservation) {
+  memory_params p = small_params(16, 2);
+  p.n_ubatch = 8;
+  kv_cache kv(small_spec(), p);
+  auto ctx = kv.init_full();
+  ASSERT_EQ(ctx->get_status(), memory_status::success);
+  attn_context_i* a = ctx->attn();
+  ASSERT_NE(a, nullptr);
+  EXPECT_EQ(a->get_n_kv(0), 16u);
+  EXPECT_EQ(ctx->get_ubatch().n_tokens, 8u);
+  EXPECT_EQ(a->stream_tokens(0).size(), 4u);
+  EXPECT_EQ(a->stream_tokens(1).size(), 4u);
+  std::vector<float> m(size_t{64});
+  EXPECT_TRUE(a->set_input_kq_mask(0, 0, m.data(), 16, {}));
+  EXPECT_FALSE(ctx->apply());
+  EXPECT_FALSE(ctx->next());
+  EXPECT_EQ(kv.cells(0).get_used(), 0u);
+}
+
+TEST(KvCacheContext, FailedContextIsInert) {
+  kv_cache_context ctx(memory_status::failed_prepare);
+  EXPECT_EQ(ctx.get_status(), memory_status::failed_prepare);
+  EXPECT_FALSE(ctx.apply());
+  EXPECT_FALSE(ctx.next());
+  EXPECT_EQ(ctx.get_ubatch().n_tokens, 0u);
+  EXPECT_EQ(ctx.attn(), nullptr);
+  EXPECT_EQ(ctx.recr(), nullptr);
+}
+
+TEST(KvCacheContext, DataPathIsNotImplementedYet) {
+  kv_cache kv(small_spec(), small_params(16));
+  mask_fixture mf(kv);
+  batch_builder b;
+  b.add_run(0, 0, 2, true);
+  attn_context_i* a = mf.start(b.view());
+  float x[16] = {};
+  const tensor_view cur = tensor_view::contiguous(x, dtype::f32, {8, 2, 1, 1});
+  EXPECT_FALSE(a->cpy_k(0, cur));
+  EXPECT_FALSE(a->cpy_v(0, cur));
+  EXPECT_EQ(a->get_k(0, 0).data, nullptr);
+  EXPECT_EQ(a->get_v(0, 0).data, nullptr);
+  buffer_writer w;
+  EXPECT_EQ(code_of([&] { kv.state_write(w); }), errc::unsupported);
+  const std::vector<std::byte> none;
+  buffer_reader r(none);
+  EXPECT_EQ(code_of([&] { kv.state_read(r); }), errc::unsupported);
+  EXPECT_EQ(code_of([&] { (void)kv.state_size(); }), errc::unsupported);
+}
+
+// --- diagnostics ------------------------------------------------------------------
+
+TEST(KvCacheDiagnostics, DigestCoversMetadataAndData) {
+  kv_cache kv(small_spec(), small_params(8));
+  const uint64_t d0 = kv.state_digest();
+  static_cast<float*>(kv.v_tensor(1).data)[5] = 2.0f;
+  const uint64_t d1 = kv.state_digest();
+  EXPECT_NE(d0, d1);
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 1).status, memory_status::success);
+  EXPECT_NE(kv.state_digest(), d1);
+}
+
+TEST(KvCacheDiagnostics, DumpListsStreamsAndSequences) {
+  kv_cache kv(small_spec(), small_params(8, 2, true));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 3).status, memory_status::success);
+  kv.seq_cp(0, 1, 0, 1);
+  std::ostringstream os;
+  kv.dump(os);
+  const std::string s = os.str();
+  EXPECT_NE(s.find("stream 0: head 3, used 3"), std::string::npos) << s;
+  EXPECT_NE(s.find("seq 1: cells 1, pos [0, 0]"), std::string::npos) << s;
+  EXPECT_NE(s.find("M 0 0"), std::string::npos) << s;
+}
+
+TEST(KvCacheInvariants, I5SequenceOutsideItsStream) {
+  kv_cache kv(small_spec(), small_params(8, 2));
+  kv_cells& c0 = kv_cache_access::cells(kv)[0];
+  c0.pos_set(0, 0);
+  c0.seq_add(0, 1);  // sequence 1 belongs to stream 1
+  EXPECT_NE(invariant_message(kv).find("I5"), std::string::npos);
+}
+
+TEST(KvCacheInvariants, I7OlderPositionAfterReuse) {
+  kv_cache kv(swa_spec(swa_type::standard, 2), small_params(8));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 8).status, memory_status::success);
+  ASSERT_EQ(decode_run(kv, balloc, 0, 8, 2).status, memory_status::success);  // reuses 0, 1
+  EXPECT_EQ(kv_cache_access::swa_floor(kv)[0], 1);
+  EXPECT_EQ(invariant_message(kv), "");
+  kv_cache_access::swa_floor(kv)[0] = 5;  // pretend position 5 was evicted
+  EXPECT_NE(invariant_message(kv).find("I7"), std::string::npos);
+}
+
+TEST(KvCacheInvariants, CellLevelViolationIsReportedWithStream) {
+  kv_cache kv(small_spec(), small_params(8, 2));
+  kv_cache_access::cells(kv)[1].pos_set(3, 1);  // I1 in stream 1
+  const std::string msg = invariant_message(kv);
+  EXPECT_NE(msg.find("stream 1"), std::string::npos) << msg;
+  EXPECT_NE(msg.find("I1"), std::string::npos) << msg;
+}
+
+TEST(MemoryStatus, CombineAndNames) {
+  using ms = memory_status;
+  EXPECT_EQ(combine(ms::failed_prepare, ms::failed_compute), ms::failed_prepare);
+  EXPECT_EQ(combine(ms::success, ms::failed_compute), ms::failed_compute);
+  EXPECT_EQ(combine(ms::no_update, ms::success), ms::success);
+  EXPECT_EQ(combine(ms::no_update, ms::no_update), ms::no_update);
+  EXPECT_TRUE(is_fail(ms::failed_compute));
+  EXPECT_FALSE(is_fail(ms::no_update));
+  EXPECT_EQ(to_string(ms::failed_prepare), "failed_prepare");
+}
+
+TEST(Io, BufferWriterReaderAndCountingWriter) {
+  buffer_writer w;
+  const uint32_t a = 0x01020304;
+  w.write(&a, sizeof a);
+  w.write("xy", 2);
+  EXPECT_EQ(w.n_bytes(), 6u);
+  counting_writer c;
+  c.write(nullptr, 17);
+  EXPECT_EQ(c.n_bytes(), 17u);
+  const std::vector<std::byte> bytes = w.take();
+  EXPECT_EQ(w.n_bytes(), 0u);
+  buffer_reader r(bytes);
+  uint32_t b = 0;
+  r.read_to(&b, sizeof b);
+  EXPECT_EQ(b, a);
+  EXPECT_EQ(r.n_remaining(), 2u);
+  char xy[3] = {};
+  EXPECT_EQ(code_of([&] { r.read_to(xy, 3); }), errc::io);
+  r.read_to(xy, 2);
+  EXPECT_EQ(std::string(xy), "xy");
+  EXPECT_EQ(r.n_bytes(), 6u);
+}
+
+}  // namespace
+}  // namespace babe::kv::test

@@ -28,6 +28,14 @@ babe_kv_add_test(babe_kv_unit_batch
   LINK_LIBRARIES babe_kv)
 target_include_directories(babe_kv_unit_batch PRIVATE "${PROJECT_SOURCE_DIR}/tests/support")
 
+babe_kv_add_test(babe_kv_unit_kv
+  LABEL unit
+  SOURCES
+    kv_cache_test.cpp
+    kv_cells_test.cpp
+  LINK_LIBRARIES babe_kv)
+target_include_directories(babe_kv_unit_kv PRIVATE "${PROJECT_SOURCE_DIR}/tests/support")
+
 babe_kv_add_test(babe_kv_unit_policies
   LABEL unit
   SOURCES
