@@ -397,6 +397,11 @@ void kv_cache::validate_op(const detail::seq_op& op) const {
       const uint32_t s_src = seq_to_stream_[static_cast<size_t>(op.seq)];
       const uint32_t s_dst = seq_to_stream_[static_cast<size_t>(op.dst)];
       if (s_src != s_dst) {
+        if (shift_partial()) {
+          throw error(errc::pending_update,
+                      "kv_cache::seq_cp: a K-shift was applied to only some layers; run "
+                      "init_update().apply() again first");
+        }
         const kv_cells& c = v_cells_[s_src];
         const pos_t pmin = c.seq_pos_min(op.seq);
         const pos_t pmax = c.seq_pos_max(op.seq);
@@ -426,6 +431,12 @@ void kv_cache::validate_op(const detail::seq_op& op) const {
       normalize_range(p0, p1);
       if (p0 == p1) {
         return;
+      }
+      if (shift_partial()) {
+        throw error(errc::pending_update, std::string("kv_cache::") +
+                                              (is_add ? "seq_add" : "seq_div") +
+                                              ": a K-shift was applied to only some layers; run "
+                                              "init_update().apply() again first");
       }
       const kv_cells& c = v_cells_[seq_to_stream_[static_cast<size_t>(op.seq)]];
       for (const uint32_t i : c.seq_cells(op.seq, p0, p1)) {
@@ -839,7 +850,14 @@ bool kv_cache::update(const shift_fn* fn) {
     if (fn == nullptr || !*fn) {
       return false;
     }
+    // Every (stream, layer) is rotated at most once per shift: a call that
+    // throws is undone from a backup of that layer's K rows, and the pairs
+    // already done are remembered, so a retry neither skips nor repeats a
+    // rotation (semantics.md S-47).
+    const size_t n_layer = layers_.size();
+    shift_done_.resize(static_cast<size_t>(n_stream_) * n_layer, 0);
     std::vector<pos_t> delta(kv_size_);
+    std::vector<std::byte> backup;
     for (uint32_t s = 0; s < n_stream_; ++s) {
       const kv_cells& cells = v_cells_[s];
       if (!cells.get_has_shift()) {
@@ -848,16 +866,36 @@ bool kv_cache::update(const shift_fn* fn) {
       for (uint32_t i = 0; i < kv_size_; ++i) {
         delta[i] = cells.is_empty(i) ? 0 : cells.get_shift(i);
       }
-      for (const layer& l : layers_) {
-        (*fn)(l.il, s, l.k.stream(s), delta, *spec_.rope);
+      for (size_t li = 0; li < n_layer; ++li) {
+        uint8_t& done = shift_done_[static_cast<size_t>(s) * n_layer + li];
+        if (done != 0) {
+          continue;
+        }
+        const tensor_view k = layers_[li].k.stream(s);
+        auto* data = static_cast<std::byte*>(k.data);
+        const size_t bytes = static_cast<size_t>(kv_size_) * k.nb[1];
+        backup.assign(data, data + bytes);
+        try {
+          (*fn)(layers_[li].il, s, k, delta, *spec_.rope);
+        } catch (...) {
+          std::memcpy(data, backup.data(), bytes);
+          ++gen_;
+          return false;
+        }
+        done = 1;
       }
     }
   }
   for (auto& c : v_cells_) {
     c.reset_shift();
   }
+  shift_done_.clear();
   ++gen_;
   return true;
+}
+
+bool kv_cache::shift_partial() const noexcept {
+  return std::any_of(shift_done_.begin(), shift_done_.end(), [](uint8_t d) { return d != 0; });
 }
 
 // ---------------------------------------------------------------------------
@@ -902,6 +940,7 @@ void kv_cache::clear(bool data) {
   for (auto& c : v_cells_) {
     c.reset();
   }
+  shift_done_.clear();
   std::fill(v_heads_.begin(), v_heads_.end(), 0);
   std::fill(swa_floor_.begin(), swa_floor_.end(), -1);
   if (data) {
@@ -1243,6 +1282,11 @@ void kv_cache::state_read(io_read_i& io, seq_id_t seq, uint32_t flags) {
     check_seq(seq, "state_read");
   }
   check_state_flags(flags, "state_read");
+  if (shift_partial()) {
+    throw error(errc::pending_update,
+                "kv_cache::state_read: a K-shift was applied to only some layers; run "
+                "init_update().apply() again first");
+  }
   if ((flags & state_partial_only) != 0 && swa_ == swa_type::none) {
     io.commit_point();  // empty payload, nothing changes
     return;
@@ -1592,7 +1636,8 @@ void kv_cache::check_invariants() const {
 void kv_cache::dump(std::ostream& os) const {
   os << "kv_cache: n_stream " << n_stream_ << ", kv_size " << kv_size_ << ", layers "
      << layers_.size() << ", swa " << to_string(swa_) << " n_swa " << n_swa_ << ", pending shift "
-     << (has_pending_shift() ? "yes" : "no") << '\n';
+     << (has_pending_shift() ? (shift_partial() ? "yes (partially applied)" : "yes") : "no")
+     << '\n';
   for (uint32_t s = 0; s < n_stream_; ++s) {
     const kv_cells& c = v_cells_[s];
     os << "stream " << s << ": head " << v_heads_[s] << ", used " << c.get_used()

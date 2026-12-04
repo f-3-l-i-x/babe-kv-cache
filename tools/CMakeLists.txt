@@ -1,14 +1,15 @@
 # Tools (docs/plan.md 14): babe-kv-inspect and babe-kv-conformance, plus the
 # conformance suite library they share with tests/conformance.
 #
-#   babe_kv_conformance  static library: checks C-01..C-14 over memory_i
-#                        (depends on babe_kv_ref for the C-08 oracle)
+#   babe_kv_conformance  static library: checks C-01..C-15 over memory_i
+#                        (depends on babe_kv_ref for the C-08 / C-15 oracle and
+#                        on babe_kv_policies for C-15)
 
 add_library(babe_kv_conformance STATIC conformance/src/suite.cpp)
 add_library(babe_kv::babe_kv_conformance ALIAS babe_kv_conformance)
 target_include_directories(babe_kv_conformance PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/conformance/include>")
-target_link_libraries(babe_kv_conformance PUBLIC babe_kv babe_kv_ref)
+target_link_libraries(babe_kv_conformance PUBLIC babe_kv babe_kv_policies babe_kv_ref)
 target_compile_features(babe_kv_conformance PUBLIC cxx_std_20)
 babe_kv_set_warnings(babe_kv_conformance)
 

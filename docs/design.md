@@ -98,7 +98,8 @@ Core types in `include/babe_kv/` and `src/core/`, reference math in
   via `babe_kv_add_plugin` and loads it with `dlopen`, so that link problems with
   the plugin flags show up before M6.
 - **`ref::rope`** is already included in M1 (parameters as a separate struct
-  `ref::rope_params`); the overload with `rope_spec` as a `shift_fn` follows in M7.
+  `ref::rope_params`). The `shift_fn` of M7 is `babe::kv::rope_shift_fn` in
+  the core (see the M7 notes), checked against this oracle.
 - **G-12** compares against `tests/data/g12_attention.bin`, which
   `tests/data/gen_g12_attention.py` generates with numpy (float64). The inputs
   are exact in f32 and therefore reproducible.
@@ -418,6 +419,7 @@ plugin terminates the process) and S-42 (conformance suite and plugin tests).
   `babe_kv_conformance`): framework-free checks over `memory_i` and a
   `memory_factory`; GoogleTest instantiates the matrix
   {built-in, in-process ABI, dlopen loopback, c_minimal_kv} x C-01..C-14
+  (C-15 since M7)
   (`tests/conformance`), the tool runs it for any plugin. C-08 uses
   `ref::toy_transformer`, C-13 a placement-free cell model.
 - **Tools** (`tools/`): `babe-kv-inspect` and `babe-kv-conformance` share
@@ -430,3 +432,48 @@ plugin terminates the process) and S-42 (conformance suite and plugin tests).
   with `find_package(babe_kv)` builds a plugin with `babe_kv_add_plugin` and a
   host that loads it (C++ registry and C facade).
 - **Header checks** now also compile every C header as C11 and C++.
+
+### Implementation notes M7 (part B)
+
+K-shift and engine policies. The state I/O of part A is described in
+`state-format.md` and `semantics.md` S-44 to S-46; deviations of part B:
+S-47 to S-50; the helpers: `policies.md`.
+
+- **K-shift** (`kv_cache::update`, plan 6.2): `init_update(fn)` returns an
+  update context whose `apply()` calls `fn(il, stream, k_rows, delta, rope)`
+  per shifted stream and layer (`delta` = accumulated shift, 0 for empty
+  cells) and then resets the shifts, which lifts V5. Without RoPE in the spec
+  no `fn` is needed. A failing call is undone from a backup of that layer's
+  K rows and the rotated layers are remembered, so a retry completes the
+  shift without rotating a layer twice (S-47).
+- **Built-in shift** (`include/babe_kv/rope_shift.hpp`,
+  `src/core/rope_shift.cpp`): `rope_shift_rows` and `rope_shift_fn(spec)`,
+  bit-identical to the oracle `ref::rope_shift_rows` (implemented
+  separately in `babe_kv_ref`): f32 in place, f16 per rotated element, q8_0
+  dequantize -> rotate -> requantize of the whole row. In the core so that
+  the C facade (`babe_kv_update_rope`, `babe_kv_rope_shift_rows`) and plugin
+  hosts can use it; through the C ABI it reaches a plugin as the host's
+  shift callback.
+- **`babe_kv_policies`** (`policies/`): `prompt_cache.hpp`
+  (`common_prefix`, `similarity`, `first_visible`, `can_continue_at`,
+  `can_reuse_prefix`, `prompt_cache_reuse` with `reuse_options` /
+  `reuse_result`), `checkpoint_store.hpp`, `context_shift.hpp`
+  (`context_shift_discard`, `context_shift`), `rollback.hpp`
+  (`rollback_ubatch`, `rollback_batch`), the umbrella `policies.hpp`. They
+  use only `memory_i` (and `kv_cache::is_masked_swa`), so they work on every
+  implementation, plugins included; every helper either succeeds or leaves
+  the memory unchanged (the context shift without a dry run, S-48).
+- **Testkit:** `engine_sim` drives prompts and generation through the
+  policies (reuse, checkpoints, context shift, rollback of a failed ubatch
+  with a simulated computation, `set_compute`); `testkit::common_prefix` is
+  replaced by `policies::common_prefix`.
+- **Oracle:** `ref::toy_transformer::forward_at` accepts repeated and
+  unordered positions (mask by position, like the cache), the oracle of the
+  one-layer P-SHIFT cases (S-49).
+- **Tests:** P-SHIFT (`tests/property/prop_shift_test.cpp`), the built-in
+  shift against the oracle (`tests/numeric/rope_shift_test.cpp`), unit tests
+  of every policy (`tests/unit/policies_test.cpp`), `engine_sim` with the
+  policies (`tests/unit/testkit_test.cpp`), G-17 identical prompt for `kv`
+  (`tests/golden/g17_prompt_test.cpp`), G-14 with server checkpoints, the
+  conformance additions (C-08 K-shift part, C-15), the facade in C++ and
+  Python (`tests/python/test_shift.py`).

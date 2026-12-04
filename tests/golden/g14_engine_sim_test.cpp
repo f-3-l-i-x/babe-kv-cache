@@ -117,6 +117,48 @@ TEST_F(G14, SlotChosenBySimilarityAndPrefixReused) {
   kv_->check_invariants();
 }
 
+// The reuse goes through policies::prompt_cache_reuse: with the server's
+// context checkpoints (32, spacing 8192) the board flow is unchanged, and a
+// checkpoint of the 9 shared tokens is taken before the prefill round; when
+// the live state is lost, the next prompt restores it.
+TEST(G14Policies, BoardFlowWithServerCheckpoints) {
+  kv_cache kv(model_memory_spec::transformer(32, 8, 128), board_params(false));
+  engine_config ec = board_engine(false);
+  ec.n_ctx_checkpoints = 32;
+  ec.checkpoint_min_step = 8192;
+  engine_sim eng(kv, ec);
+  const std::vector<int32_t> slot0 = ids(1000, 60);
+  ASSERT_TRUE(eng.process_prompt(slot0, 0).ok);
+  eng.release(0);
+  ASSERT_TRUE(eng.process_prompt(ids(2000, 30), 1).ok);
+  eng.release(1);
+  EXPECT_EQ(eng.checkpoints().size(), 0u);  // the slots were empty before their rounds
+  std::vector<int32_t> prompt(slot0.begin(), slot0.begin() + 9);
+  for (const int32_t t : ids(5000, 12)) {
+    prompt.push_back(t);
+  }
+  const prompt_result r = eng.process_prompt(prompt);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(r.slot, 0);
+  EXPECT_EQ(r.n_past, 9);
+  EXPECT_FALSE(r.from_checkpoint);
+  EXPECT_FALSE(r.full_reprocess);
+  ASSERT_EQ(eng.checkpoints().checkpoints(0).size(), 1u);
+  EXPECT_EQ(eng.checkpoints().checkpoints(0)[0].pos_max, 8);
+  EXPECT_EQ(kv.seq_pos_max(0), 20);
+  eng.release(0);
+  // the live state of slot 0 is lost behind the engine's back
+  ASSERT_TRUE(kv.seq_rm(0, 3, -1));
+  const prompt_result again = eng.process_prompt(prompt);
+  ASSERT_TRUE(again.ok) << again.error;
+  EXPECT_EQ(again.slot, 0);
+  EXPECT_TRUE(again.from_checkpoint);
+  EXPECT_EQ(again.n_past, 8);  // min(20, max(0 + 1, 8)): token 8 is evaluated again
+  EXPECT_EQ(kv.seq_pos_max(0), 20);
+  EXPECT_EQ(eng.tokens(0), prompt);
+  kv.check_invariants();
+}
+
 TEST_F(G14, PromptLongerThanTheContextIsRefused) {
   const std::vector<int32_t> prompt = ids(9000, 5000);
   const uint64_t calls = eng_->n_decode_calls();

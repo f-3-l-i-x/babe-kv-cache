@@ -66,11 +66,112 @@ numbers are the same for both: `(4096, 2, false) = 2048`, `(4096, 2, true) =
 
 ## Prompt cache reuse (`prompt_cache_reuse`)
 
+`babe_kv/policies/prompt_cache.hpp`, modelled on llama-server
+(llama-verification.md part 3, items 9-12; deviations `semantics.md` S-48).
+Positions are token indices: the sequence holds prompt token `i` at
+position `i`.
+
+- `common_prefix(cached, prompt)`, `similarity(n_common, n_prompt)` (the
+  slot similarity, 9 / 21 = 0.43 on the board).
+- `can_continue_at(info, pos_min, pos_max, n_past)`: can a sequence holding
+  `[pos_min, pos_max]` keep `[0, n_past)` and evaluate the next token at
+  `n_past`?
+
+  | Memory | Rule |
+  |---|---|
+  | attention without a window | `pos_min <= 0` and `pos_max >= n_past - 1` |
+  | attention with a window | `pos_min <= first_visible(n_past)` and `pos_max >= n_past - 1`; `first_visible` is the first position the window does not mask (standard: `n_past - n_swa + 1`, at least 0) |
+  | recurrent, hybrid | `pos_max + 1 == n_past` (a recurrent state cannot be rolled back) |
+
+  `n_past <= 0` is always possible. `can_reuse_prefix(mem, seq, n_past)`
+  applies the rule to the live state.
+- `prompt_cache_reuse(mem, seq, cached, prompt, ckpt, opts) -> reuse_result`:
+  1. `n_past = common_prefix(cached, prompt)`;
+  2. optional chunk reuse (`opts.n_cache_reuse > 0`, with `opts.shift`, an
+     attention memory that holds every cached position and
+     `get_can_shift()`): after the prefix, every chunk of at least
+     `n_cache_reuse` cached tokens that appears at the current prompt
+     position is moved there (`seq_rm` of the gap, `seq_add`), like
+     llama-server; the K-shift is applied before the function returns;
+  3. a full hit (`n_past == prompt.size()`) keeps one token less, so that the
+     engine evaluates at least one token (logits);
+  4. if the live state can continue at `n_past` and `seq_rm(seq, n_past, -1)`
+     succeeds, it is kept;
+  5. otherwise `ckpt->restore_at_or_before(seq, n_past)` if a store is given
+     (`from_checkpoint`);
+  6. otherwise `seq_rm(seq, -1, -1)` and `n_past = 0` (`full_reprocess`
+     if some prefix was shared: the server's "forcing full prompt
+     re-processing").
+
+  Checkpoints of `seq` that hold positions that are no longer shared are
+  dropped. The engine then evaluates `prompt[n_past, ...)`. The plan's
+  signature `prompt_cache_reuse(mem, seq, cached, prompt, ckpt = nullptr)`
+  returns `n_past`.
+
 ## Context shift (`context_shift`)
+
+`babe_kv/policies/context_shift.hpp`, llama-server's context shift
+(llama-verification.md part 3, item 14):
+
+```
+n_left    = n_tokens - n_keep                       (n_tokens = seq_pos_max + 1)
+n_discard = n_discard ? n_discard : n_left / 2, clamped to [0, max(0, n_left - 1)]
+seq_rm (seq, n_keep, n_keep + n_discard)
+seq_add(seq, n_keep + n_discard, n_tokens, -n_discard)
+```
+
+`context_shift_discard(n_tokens, n_keep, n_discard)` computes the effective
+value, so the engine can drop the same tokens from its list. `n_keep` is the
+value the engine adjusted (the server adds 1 for BOS and limits it to
+`n_ctx - 4`). `context_shift(mem, seq, n_keep, n_discard, fn, ckpt)` then
+applies the K-shift at once (`init_update(&fn).apply()`, the server leaves it
+to the next decode) and drops the checkpoints of `seq` (the server clears
+them with the prompt). It returns `false` with the memory unchanged if
+`get_can_shift()` is false or the memory refuses the removal or the move
+(shared cells, S-21); it is atomic without a dry run of the memory (S-48).
+A missing or failing `fn` after the move is `error(internal)` with the shift
+pending (V5).
 
 ## Checkpoints (`checkpoint_store`)
 
+`babe_kv/policies/checkpoint_store.hpp`, llama-server's context checkpoints
+(llama-verification.md part 3, item 9).
+
+- `checkpoint_store(max_per_seq = 8, min_interval_tokens = 512)`; the server
+  uses 32 and 8192. `max_per_seq == 0` disables the store.
+- `maybe_checkpoint(mem, seq, pos_max)`: called before the engine decodes the
+  next batch, with the last position the sequence holds. It stores
+  `state_write(seq, state_partial_only)` (the window or recurrent part) with
+  `pos_min` / `pos_max`; a memory without a partial state (plain `kv`) stores
+  the whole sequence (`state_all`). No checkpoint closer than
+  `min_interval_tokens` to the newest earlier one; one of the same length is
+  replaced; the oldest is evicted when the sequence has `max_per_seq`.
+- `restore_at_or_before(mem, seq, target)`: the newest checkpoint with
+  `pos_max <= target` that can continue at
+  `n = min(target, max(pos_min + 1, pos_max))` (a window checkpoint
+  evaluates its last token again, a recurrent one continues after it) is
+  read with `state_read` (atomic; a checkpoint that does not load is
+  skipped), then `seq_rm(seq, n, -1)`. Returns `n` or `nullopt`.
+- `invalidate_after(seq, pos)` drops checkpoints holding a position `>= pos`;
+  `clear(seq)`, `checkpoints(seq)`, `size()`, `bytes()`.
+
 ## Rollback after a compute error (`rollback_batch`)
+
+`babe_kv/policies/rollback.hpp`. `llama_context::decode` applies ubatch after
+ubatch; when one fails, it removes, per sequence of that ubatch, the
+positions from the smallest one in the ubatch on (llama-verification.md part
+3, item 8).
+
+- `rollback_ubatch(mem, ub)`: this rule for the failed ubatch, with every
+  sequence id of a token (llama.cpp only uses the first, S-48).
+- `rollback_batch(mem, balloc)` (plan 5): `seq_rm(s, balloc.seq_pos_min(s),
+  -1)` for every sequence of the whole batch, also the ubatches computed
+  before the failure.
+
+Both return the sequences whose `seq_rm` was refused: recurrent and hybrid
+memories cannot remove a partial range, and their state was already written
+in place; the engine must call `seq_rm(s, -1, -1)` or restore a checkpoint
+for them.
 
 ## Chunking (`chunk_sizes`)
 

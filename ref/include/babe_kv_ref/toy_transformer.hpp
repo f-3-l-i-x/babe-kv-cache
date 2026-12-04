@@ -92,6 +92,17 @@ class toy_transformer {
   /// increasing). Returns the output of every token.
   [[nodiscard]] std::vector<std::vector<float>> forward_full(std::span<const int32_t> tokens,
                                                              std::span<const pos_t> pos) const;
+  /// Like forward_full, but the positions may repeat and need not increase
+  /// (as after seq_div or a context shift merges or moves positions): token
+  /// t attends to every token j with pos[j] <= pos[t] (and inside the window
+  /// of SWA layers), exactly the mask the cache builds from cell positions.
+  /// For a one-layer model, the output of a token decoded on a cache whose
+  /// positions were moved (K-shift) equals forward_at of the cached tokens
+  /// at their new positions, because K and V of layer 0 depend only on the
+  /// token and its position. Throws error(invalid_arg) for a negative
+  /// position or sizes that differ.
+  [[nodiscard]] std::vector<std::vector<float>> forward_at(std::span<const int32_t> tokens,
+                                                           std::span<const pos_t> pos) const;
   /// forward_full with positions 0, 1, 2, ...
   [[nodiscard]] std::vector<std::vector<float>> forward_full(std::span<const int32_t> tokens) const;
 

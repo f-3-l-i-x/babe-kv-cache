@@ -6,8 +6,13 @@
 #include <gtest/gtest.h>
 
 #include <babe_kv/c/babe_kv_host.h>
+#include <babe_kv/dtype.hpp>
 #include <babe_kv/fp16.hpp>
+#include <babe_kv/model_spec.hpp>
 #include <babe_kv/q8_0.hpp>
+#include <babe_kv/rope_shift.hpp>
+#include <babe_kv/tensor.hpp>
+#include <babe_kv/types.hpp>
 
 #include <cmath>
 #include <cstddef>
@@ -352,6 +357,68 @@ struct shift_counter {
   int calls = 0;
   int nonzero = 0;
 };
+
+// babe_kv_update_rope: the built-in RoPE K-shift, for the built-in kv and the
+// loopback plugin (through the C ABI's shift callback). The rows read back
+// equal babe::kv::rope_shift_rows of the written rows.
+TEST(HostFacade, UpdateRopeRotatesTheStoredK) {
+  for (const bool plugin : {false, true}) {
+    const registry_guard reg;
+    babe_kv_error err = make_err();
+    c_spec s(2, 2, 4, 32, 1);
+    babe_kv_handle* h = nullptr;
+    if (plugin) {
+      ASSERT_EQ(babe_kv_create_from_plugin(BABE_KV_LOOPBACK_PLUGIN, nullptr, &s.spec, &s.params, &h,
+                                           &err),
+                BABE_KV_OK)
+          << err.message;
+    } else {
+      ASSERT_EQ(babe_kv_create(reg.r, &s.spec, &s.params, nullptr, &h, &err), BABE_KV_OK)
+          << err.message;
+    }
+    ASSERT_EQ(decode(h, range(0, 8), 8), BABE_KV_OK);
+    int32_t status = -1;
+    ASSERT_EQ(babe_kv_update_rope(h, 0, &status, &err), BABE_KV_OK) << err.message;
+    EXPECT_EQ(status, BABE_KV_MS_NO_UPDATE);
+    ASSERT_EQ(babe_kv_seq_add(h, 0, 0, -1, 5, &err), BABE_KV_OK) << err.message;
+    ASSERT_EQ(babe_kv_update_rope(h, 0, &status, &err), BABE_KV_OK) << err.message;
+    EXPECT_EQ(status, BABE_KV_MS_SUCCESS);
+    // read the K rows through the view of the next ubatch
+    babe_kv_decode* d = nullptr;
+    const babe_kv_pos p13 = 13;
+    ASSERT_EQ(babe_kv_decode_begin(h, 1, &p13, nullptr, nullptr, nullptr, 8, &d, &err), BABE_KV_OK)
+        << err.message;
+    ASSERT_EQ(babe_kv_decode_apply(d, &err), BABE_KV_OK);
+    babe_kv_tensor_view k{};
+    k.struct_size = sizeof(k);
+    ASSERT_EQ(babe_kv_decode_get_kv(d, 0, BABE_KV_WHICH_K, 0, &k), BABE_KV_OK);
+    ASSERT_GE(k.ne[2], 8);
+    for (int64_t c = 0; c < 8; ++c) {
+      std::vector<float> want(8);
+      for (uint32_t e = 0; e < 8; ++e) {
+        want[e] = static_cast<float>(c) + 0.01F * static_cast<float>(e);
+      }
+      const std::vector<babe::kv::pos_t> delta{5};
+      babe::kv::rope_shift_rows(
+          babe::kv::tensor_view::contiguous(want.data(), babe::kv::dtype::f32, {8, 1, 1, 1}), 4,
+          delta, babe::kv::rope_spec{4, 0, 10000.0F, 1.0F});
+      for (int64_t hd = 0; hd < 2; ++hd) {
+        for (int64_t j = 0; j < 4; ++j) {
+          float got = 0.0F;
+          std::memcpy(&got,
+                      static_cast<const std::byte*>(k.data) + c * static_cast<int64_t>(k.nb[2]) +
+                          hd * static_cast<int64_t>(k.nb[1]) + j * static_cast<int64_t>(k.nb[0]),
+                      sizeof(got));
+          EXPECT_EQ(got, want[static_cast<size_t>(hd * 4 + j)])
+              << (plugin ? "plugin" : "builtin") << " cell " << c << " " << hd << " " << j;
+        }
+      }
+    }
+    babe_kv_decode_end(d);
+    EXPECT_EQ(babe_kv_update_rope(nullptr, 0, &status, &err), BABE_KV_E_INVALID);
+    babe_kv_destroy(h);
+  }
+}
 
 TEST(HostFacade, SequenceOperationsAndKShiftWithACCallback) {
   const registry_guard reg;

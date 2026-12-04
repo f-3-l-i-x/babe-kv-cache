@@ -51,7 +51,8 @@ if(BABE_KV_SANITIZE)
   endif()
 endif()
 
-foreach(file IN ITEMS test_layout test_fp16 test_q8_0 test_attention test_facade test_state)
+foreach(file IN ITEMS test_layout test_fp16 test_q8_0 test_attention test_facade test_state
+                     test_shift)
   add_test(NAME python.${file}
     COMMAND "${Python3_EXECUTABLE}" -m pytest -q -p no:cacheprovider
             "${CMAKE_CURRENT_SOURCE_DIR}/${file}.py"

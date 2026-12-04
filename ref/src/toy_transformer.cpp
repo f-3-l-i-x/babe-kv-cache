@@ -203,6 +203,19 @@ std::vector<std::vector<float>> toy_transformer::forward_full(std::span<const in
                   "toy_transformer::forward_full: positions must increase strictly");
     }
   }
+  return forward_at(tokens, pos);
+}
+
+std::vector<std::vector<float>> toy_transformer::forward_at(std::span<const int32_t> tokens,
+                                                            std::span<const pos_t> pos) const {
+  if (tokens.size() != pos.size()) {
+    throw error(errc::invalid_arg, "toy_transformer::forward_at: tokens and positions differ");
+  }
+  for (const pos_t p : pos) {
+    if (p < 0) {
+      throw error(errc::invalid_arg, "toy_transformer::forward_at: negative position");
+    }
+  }
   const auto n = static_cast<uint32_t>(tokens.size());
   const uint32_t n_embd = cfg_.n_embd;
   const uint32_t n_q = cfg_.n_head * cfg_.head_dim;

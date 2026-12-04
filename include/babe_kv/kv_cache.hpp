@@ -132,9 +132,17 @@ class BABE_KV_EXPORT kv_cache final : public memory_i, public detail::composable
   void apply_ubatch(const slot_info& sinfo, const ubatch& ub);
   /// Performs a pending K-shift (calls fn per layer and shifted stream if the
   /// spec has RoPE), then resets the shifts. false if nothing was pending or
-  /// the shift is not possible / fn is missing or throws.
+  /// the shift is not possible / fn is missing or throws. A call of fn that
+  /// throws is undone (the K rows of that layer and stream are restored);
+  /// the layers already rotated stay rotated and are skipped by the next
+  /// update, which completes the shift (semantics.md S-47).
   bool update(const shift_fn* fn);
   [[nodiscard]] bool has_pending_shift() const noexcept;
+  /// true after an update that failed once some layers were rotated: until
+  /// an update completes (or clear), seq_add, seq_div, seq_cp between
+  /// streams and state_read throw error(pending_update), because they would
+  /// mix rotated and unrotated layers.
+  [[nodiscard]] bool shift_partial() const noexcept;
   /// min(size, max(n_kv_pad, round_up(used_max_p1, n_kv_pad))), maximised
   /// over the streams of the slot; streams >= n_stream() are ignored (0 if
   /// the slot names no stream of this cache).
@@ -224,6 +232,9 @@ class BABE_KV_EXPORT kv_cache final : public memory_i, public detail::composable
   // I7 bookkeeping: highest position of sequence s evicted by SWA reuse since
   // s was last emptied, shifted or copied into (-1 = none).
   std::vector<pos_t> swa_floor_;
+  // update(): (stream, layer) pairs whose K rows the pending shift has
+  // already rotated (n_stream x n_layer, empty when no update is partial)
+  std::vector<uint8_t> shift_done_;
   uint64_t gen_ = 0;
 };
 

@@ -8,6 +8,7 @@
 #include <babe_kv/error.hpp>
 #include <babe_kv/kv_cache.hpp>
 #include <babe_kv/memory.hpp>
+#include <babe_kv/rope_shift.hpp>
 #include <babe_kv_testkit/engine_sim.hpp>
 #include <babe_kv_testkit/env.hpp>
 #include <babe_kv_testkit/kv_runner.hpp>
@@ -451,6 +452,142 @@ TEST_F(EngineSimSlots, FullHitRecomputesTheLastToken) {
   EXPECT_EQ(r.attempts[0].n_tokens, 1u);
   EXPECT_EQ(kv_->seq_pos_max(0), 4);
   EXPECT_EQ(eng_->tokens(0), same);
+}
+
+// ---------------------------------------------------------------------------
+// engine_sim through babe_kv_policies (rollback, context shift, checkpoints,
+// chunk reuse)
+
+class EngineSimPolicies : public ::testing::Test {
+ protected:
+  void make(const tk::engine_config& ec, bool with_fn = true) {
+    bk::model_memory_spec spec = bk::model_memory_spec::transformer(2, 2, 4);
+    spec.rope = bk::rope_spec{4, 0, 10000.0f, 1.0f};
+    bk::memory_params p;
+    p.kv_size = 64;
+    p.n_seq_max = ec.n_slots;
+    p.unified = true;
+    p.n_ubatch = ec.n_ubatch;
+    p.type_k = bk::dtype::f32;
+    p.type_v = bk::dtype::f32;
+    kv_ = std::make_unique<bk::kv_cache>(spec, p);
+    fn_ = bk::rope_shift_fn(spec);
+    eng_ = std::make_unique<tk::engine_sim>(*kv_, ec, with_fn ? &fn_ : nullptr);
+  }
+  static tk::engine_config config() {
+    tk::engine_config ec;
+    ec.n_slots = 2;
+    ec.n_ctx_slot = 32;
+    ec.n_batch = 8;
+    ec.n_ubatch = 4;
+    ec.unified = true;
+    return ec;
+  }
+  static std::vector<int32_t> toks(int32_t first, size_t n) {
+    std::vector<int32_t> v(n);
+    std::iota(v.begin(), v.end(), first);
+    return v;
+  }
+  std::unique_ptr<bk::kv_cache> kv_;
+  bk::shift_fn fn_;
+  std::unique_ptr<tk::engine_sim> eng_;
+};
+
+// llama_context::decode: the failing ubatch is rolled back, earlier ubatches
+// of the batch stay (policies::rollback_ubatch).
+TEST_F(EngineSimPolicies, ComputeFailureRollsBackTheFailingUbatch) {
+  make(config());
+  int n_ub = 0;
+  eng_->set_compute([&](bk::memory_context_i&, const bk::ubatch&) { return ++n_ub != 3; });
+  EXPECT_EQ(eng_->decode(0, 0, 12, true), -3);
+  EXPECT_EQ(kv_->seq_pos_max(0), 7);  // ubatches 0..3 and 4..7 stay
+  EXPECT_TRUE(eng_->last_rollback_refused().empty());
+  n_ub = 0;
+  eng_->set_compute({});
+  EXPECT_EQ(eng_->decode(0, 8, 4, true), 0);
+  EXPECT_EQ(kv_->seq_pos_max(0), 11);
+  kv_->check_invariants();
+}
+
+// The server's context shift when a generating slot is full: n_keep tokens
+// stay, half of the rest is discarded, the K-shift is applied at once.
+TEST_F(EngineSimPolicies, ContextShiftWhenTheSlotIsFull) {
+  tk::engine_config ec = config();
+  ec.ctx_shift = true;
+  ec.n_keep = 4;
+  make(ec);
+  const std::vector<int32_t> prompt = toks(1, 20);
+  ASSERT_TRUE(eng_->process_prompt(prompt, 0).ok);
+  for (int32_t t = 0; t < 30; ++t) {
+    ASSERT_EQ(eng_->generate(0, 100 + t), 0) << t;
+    ASSERT_EQ(kv_->seq_pos_max(0) + 1, static_cast<bk::pos_t>(eng_->tokens(0).size()));
+    ASSERT_LT(eng_->tokens(0).size(), 32u);
+  }
+  EXPECT_GE(eng_->n_ctx_shifts(), 1u);
+  EXPECT_EQ(std::vector<int32_t>(eng_->tokens(0).begin(), eng_->tokens(0).begin() + 4), toks(1, 4));
+  EXPECT_FALSE(kv_->has_pending_shift());
+  EXPECT_EQ(kv_->cells(0).seq_n_cells(0), eng_->tokens(0).size());
+  kv_->check_invariants();
+}
+
+TEST_F(EngineSimPolicies, FullSlotWithoutContextShiftStops) {
+  make(config());
+  ASSERT_TRUE(eng_->process_prompt(toks(1, 28), 0).ok);
+  EXPECT_EQ(eng_->generate(0, 7), 0);
+  EXPECT_EQ(eng_->generate(0, 8), 0);
+  EXPECT_EQ(eng_->generate(0, 9), 0);
+  EXPECT_EQ(eng_->generate(0, 10), tk::engine_sim::ret_ctx_full);  // 31 + 1 >= 32
+  EXPECT_FALSE(eng_->processing(0));
+  EXPECT_EQ(eng_->tokens(0).size(), 31u);
+  EXPECT_EQ(eng_->n_ctx_shifts(), 0u);
+}
+
+// Checkpoints are taken before every n_batch round; when the live state of
+// a slot cannot be kept, the newest usable one is restored.
+TEST_F(EngineSimPolicies, CheckpointRestoresWhenTheLiveStateIsLost) {
+  tk::engine_config ec = config();
+  ec.n_ctx_checkpoints = 4;
+  ec.checkpoint_min_step = 4;
+  make(ec);
+  const std::vector<int32_t> prompt = toks(1, 30);
+  ASSERT_TRUE(eng_->process_prompt(prompt, 0).ok);
+  eng_->release(0);
+  // rounds of 8: before rounds 2, 3 and 4 the slot holds 0..7, 0..15, 0..23
+  ASSERT_EQ(eng_->checkpoints().checkpoints(0).size(), 3u);
+  EXPECT_EQ(eng_->checkpoints().checkpoints(0).back().pos_max, 23);
+  ASSERT_TRUE(kv_->seq_rm(0, 5, -1));  // the live state is lost behind the engine's back
+  const tk::prompt_result r = eng_->process_prompt(prompt);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(r.slot, 0);
+  EXPECT_TRUE(r.from_checkpoint);
+  EXPECT_EQ(r.n_past, 23);  // min(29, max(1, 23)): the checkpoint's last token again
+  EXPECT_EQ(kv_->seq_pos_max(0), 29);
+  EXPECT_EQ(eng_->tokens(0), prompt);
+  kv_->check_invariants();
+}
+
+TEST_F(EngineSimPolicies, ChunkReuseMovesCachedTokens) {
+  tk::engine_config ec = config();
+  ec.n_cache_reuse = 4;
+  make(ec);
+  const std::vector<int32_t> a = toks(1, 6);
+  const std::vector<int32_t> b = toks(50, 5);
+  const std::vector<int32_t> c = toks(80, 10);
+  std::vector<int32_t> cached = a;
+  cached.insert(cached.end(), b.begin(), b.end());
+  cached.insert(cached.end(), c.begin(), c.end());
+  ASSERT_TRUE(eng_->process_prompt(cached, 0).ok);
+  eng_->release(0);
+  std::vector<int32_t> prompt = a;
+  prompt.insert(prompt.end(), c.begin(), c.end());
+  prompt.push_back(99);
+  const tk::prompt_result r = eng_->process_prompt(prompt, 0);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(r.n_chunks, 1u);
+  EXPECT_EQ(r.n_past, 16);
+  EXPECT_EQ(kv_->seq_pos_max(0), 16);
+  EXPECT_EQ(eng_->tokens(0), prompt);
+  EXPECT_FALSE(kv_->has_pending_shift());
 }
 
 }  // namespace

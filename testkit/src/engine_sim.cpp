@@ -1,4 +1,7 @@
 #include <babe_kv/error.hpp>
+#include <babe_kv/policies/context_shift.hpp>
+#include <babe_kv/policies/prompt_cache.hpp>
+#include <babe_kv/policies/rollback.hpp>
 #include <babe_kv_testkit/engine_sim.hpp>
 
 #include <algorithm>
@@ -8,16 +11,13 @@
 
 namespace babe::kv::testkit {
 
-size_t common_prefix(std::span<const int32_t> a, std::span<const int32_t> b) {
-  size_t n = 0;
-  while (n < a.size() && n < b.size() && a[n] == b[n]) {
-    ++n;
-  }
-  return n;
-}
+using policies::common_prefix;
 
 engine_sim::engine_sim(memory_i& mem, const engine_config& cfg, const shift_fn* fn)
-    : mem_(mem), cfg_(cfg), slots_(cfg.n_slots) {
+    : mem_(mem),
+      cfg_(cfg),
+      slots_(cfg.n_slots),
+      ckpt_(cfg.n_ctx_checkpoints, cfg.checkpoint_min_step) {
   if (cfg.n_slots == 0 || cfg.n_batch == 0 || cfg.n_ubatch == 0) {
     throw error(errc::invalid_arg, "engine_sim: n_slots, n_batch and n_ubatch must be >= 1");
   }
@@ -125,9 +125,14 @@ int engine_sim::decode(seq_id_t seq, pos_t p0, uint32_t n, bool last_output) {
   if (ctx->get_status() != memory_status::success) {
     return -2;
   }
+  rollback_refused_.clear();
   do {
-    if (!ctx->apply()) {
-      return -2;
+    const bool ok = ctx->apply();
+    const ubatch& ub = ctx->get_ubatch();
+    if (!ok || (compute_ && !compute_(*ctx, ub))) {
+      // llama_context::decode: remove the positions of the failed ubatch
+      rollback_refused_ = policies::rollback_ubatch(mem_, ub);
+      return -3;
     }
   } while (ctx->next());
   return 0;
@@ -183,23 +188,30 @@ prompt_result engine_sim::process_prompt(std::span<const int32_t> prompt, int id
     return res;
   }
 
-  // reuse the common prefix; a full hit recomputes the last token (logits)
-  size_t n_past = common_prefix(s.tokens, prompt);
-  if (n_past == prompt.size() && n_past > 0) {
-    --n_past;
-  }
-  if (!mem_.seq_rm(res.slot, static_cast<pos_t>(n_past), -1)) {
-    (void)mem_.seq_rm(res.slot, -1, -1);
-    n_past = 0;
-  }
+  // reuse what the slot holds (common prefix, chunks, checkpoints); a full
+  // hit recomputes the last token (logits)
+  policies::reuse_options ro;
+  ro.n_cache_reuse = cfg_.n_cache_reuse;
+  ro.shift = fn_ ? &*fn_ : nullptr;
+  const policies::reuse_result rr = policies::prompt_cache_reuse(
+      mem_, res.slot, s.tokens, prompt, cfg_.n_ctx_checkpoints > 0 ? &ckpt_ : nullptr, ro);
+  const auto n_past = static_cast<size_t>(rr.n_past);
   s.tokens.assign(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(n_past));
-  res.n_past = static_cast<pos_t>(n_past);
+  s.n_prompt = prompt.size();
+  res.n_past = rr.n_past;
+  res.from_checkpoint = rr.from_checkpoint;
+  res.full_reprocess = rr.full_reprocess;
+  res.n_chunks = rr.n_chunks;
 
   // prompt processing in n_batch rounds (server update_slots / decode)
   size_t off = n_past;
   uint32_t n_batch = cfg_.n_batch;
   while (off < prompt.size()) {
     const auto n = static_cast<uint32_t>(std::min<size_t>(n_batch, prompt.size() - off));
+    if (cfg_.n_ctx_checkpoints > 0 && !s.tokens.empty()) {
+      // the server checkpoints what the slot holds before llama_decode
+      (void)ckpt_.maybe_checkpoint(mem_, res.slot, mem_.seq_pos_max(res.slot));
+    }
     decode_attempt a;
     a.off = static_cast<uint32_t>(off);
     a.n_batch = n_batch;
@@ -254,6 +266,30 @@ prompt_result engine_sim::process_prompt(std::span<const int32_t> prompt, int id
 
 int engine_sim::generate(int slot, int32_t token) {
   slot_state& s = slots_.at(static_cast<size_t>(slot));
+  if (s.tokens.size() + 1 >= cfg_.n_ctx_slot) {
+    // server pre_decode: context shift of a full generating slot
+    bool shifted = false;
+    if (cfg_.ctx_shift) {
+      const auto n_ctx = static_cast<int64_t>(cfg_.n_ctx_slot);
+      int64_t n_keep = cfg_.n_keep < 0 ? static_cast<int64_t>(s.n_prompt) : cfg_.n_keep;
+      n_keep = std::max<int64_t>(0, std::min<int64_t>(n_ctx - 4, n_keep));
+      const auto n_tokens = static_cast<pos_t>(s.tokens.size());
+      const pos_t nd =
+          policies::context_shift_discard(n_tokens, static_cast<pos_t>(n_keep), cfg_.n_discard);
+      const shift_fn none;
+      shifted = policies::context_shift(mem_, slot, static_cast<pos_t>(n_keep), cfg_.n_discard,
+                                        fn_ ? *fn_ : none, &ckpt_);
+      if (shifted) {
+        const auto first = s.tokens.begin() + static_cast<std::ptrdiff_t>(n_keep);
+        s.tokens.erase(first, first + nd);
+        ++n_shift_;
+      }
+    }
+    if (!shifted || s.tokens.size() + 1 >= cfg_.n_ctx_slot) {
+      release(slot);
+      return ret_ctx_full;  // "context shift is disabled"
+    }
+  }
   const int ret = decode(slot, static_cast<pos_t>(s.tokens.size()), 1, true);
   if (ret == 0) {
     s.tokens.push_back(token);

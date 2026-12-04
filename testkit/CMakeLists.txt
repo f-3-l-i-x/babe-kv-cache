@@ -15,6 +15,6 @@ add_library(babe_kv_testkit STATIC
 add_library(babe_kv::babe_kv_testkit ALIAS babe_kv_testkit)
 target_include_directories(babe_kv_testkit PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
-target_link_libraries(babe_kv_testkit PUBLIC babe_kv)
+target_link_libraries(babe_kv_testkit PUBLIC babe_kv babe_kv_policies)
 target_compile_features(babe_kv_testkit PUBLIC cxx_std_20)
 babe_kv_set_warnings(babe_kv_testkit)

@@ -56,7 +56,9 @@ babe_kv_add_test(babe_kv_unit_policies
   LABEL unit
   SOURCES
     policies_sizing_test.cpp
-  LINK_LIBRARIES babe_kv_policies)
+    policies_test.cpp
+  LINK_LIBRARIES babe_kv babe_kv_policies babe_kv_ref)
+target_include_directories(babe_kv_unit_policies PRIVATE "${PROJECT_SOURCE_DIR}/tests/support")
 
 # Every public header must compile on its own (and twice: include guards).
 # One generated translation unit per header; a compile error fails the build.

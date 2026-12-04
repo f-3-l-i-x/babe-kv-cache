@@ -7,7 +7,9 @@
 
 #include <babe_kv/batch_allocr.hpp>
 #include <babe_kv/dtype.hpp>
+#include <babe_kv/error.hpp>
 #include <babe_kv/fp16.hpp>
+#include <babe_kv/io.hpp>
 #include <babe_kv/kv_cache.hpp>
 #include <babe_kv/memory.hpp>
 #include <babe_kv/q8_0.hpp>
@@ -16,7 +18,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
+#include <span>
+#include <stdexcept>
 #include <vector>
 
 #include "batch_builder.hpp"
@@ -24,6 +29,15 @@
 
 namespace babe::kv::test {
 namespace {
+
+errc code_of(const std::function<void()>& f) {
+  try {
+    f();
+  } catch (const error& e) {
+    return e.code();
+  }
+  return errc::ok;
+}
 
 // value of element d of the K (v = false) or V row of token (seq, pos) in layer il
 float val(seq_id_t seq, pos_t pos, int32_t il, uint32_t d, bool v = false) {
@@ -543,6 +557,93 @@ TEST(KvData, ShiftFnGetsTheStreamData) {
   ASSERT_TRUE(u->apply());
   ASSERT_EQ(seen.size(), 1u);
   EXPECT_EQ(seen[0], static_cast<const std::byte*>(kv.k_tensor(0).data) + kv.k_tensor(0).nb[2]);
+}
+
+// S-47: a shift_fn that throws is undone for its layer; the layers already
+// rotated are remembered, the next update completes the shift without
+// rotating any layer twice, and until then the operations that would mix
+// rotated and unrotated layers are refused.
+TEST(KvData, FailedShiftIsResumedWithoutRotatingALayerTwice) {
+  model_memory_spec spec = small_spec(3);
+  spec.rope = rope_spec{4, 0, 10000.0f, 1.0f};
+  kv_cache kv(spec, small_params(8, 2, false));
+  {
+    ctx_fixture f(kv);
+    batch_builder b;
+    b.add_run(0, 0, 3, true);
+    attn_context_i* a = f.start(b.view());
+    for (int32_t il = 0; il < 3; ++il) {
+      auto k = rows({{0, 0}, {0, 1}, {0, 2}}, 8, il);
+      ASSERT_TRUE(a->cpy_k(il, view2d(k, 8)));
+    }
+  }
+  kv.seq_add(0, 1, -1, 5);  // cells 1, 2: positions 6, 7, shift 5
+  // adds delta to every element of a shifted row; throws in layer 1 after
+  // writing (the write must be undone) as long as `fail` is set
+  bool fail = true;
+  std::array<int, 3> calls{};
+  const shift_fn fn = [&](int32_t il, uint32_t, tensor_view k, std::span<const pos_t> delta,
+                          const rope_spec&) {
+    ++calls[static_cast<size_t>(il)];
+    for (size_t c = 0; c < delta.size(); ++c) {
+      auto* row = reinterpret_cast<float*>(k.flat_row(static_cast<int64_t>(c)));
+      for (int j = 0; j < 8; ++j) {
+        row[j] += static_cast<float>(delta[c]);
+      }
+    }
+    if (il == 1 && fail) {
+      throw std::runtime_error("shift failed");
+    }
+  };
+  const uint64_t gen = kv.generation();
+  EXPECT_FALSE(kv.init_update(&fn, false)->apply());
+  EXPECT_NE(kv.generation(), gen);
+  EXPECT_TRUE(kv.has_pending_shift());
+  EXPECT_TRUE(kv.shift_partial());
+  const auto* k0 = static_cast<const float*>(kv.k_tensor(0).data);
+  const auto* k1 = static_cast<const float*>(kv.k_tensor(1).data);
+  EXPECT_EQ(k0[8 + 2], val(0, 1, 0, 2) + 5.0f);  // layer 0 rotated
+  EXPECT_EQ(k1[8 + 2], val(0, 1, 1, 2));         // layer 1 restored
+  // refused while the shift is partial; seq_rm and seq_keep are fine
+  EXPECT_EQ(code_of([&] { kv.seq_add(0, 0, -1, 1); }), errc::pending_update);
+  EXPECT_EQ(code_of([&] { kv.seq_div(0, 0, -1, 2); }), errc::pending_update);
+  EXPECT_EQ(code_of([&] { kv.seq_cp(0, 1, -1, -1); }), errc::pending_update);  // other stream
+  detail::seq_op add_op;
+  add_op.kind = detail::seq_op::add;
+  add_op.arg = 1;
+  EXPECT_EQ(kv.check_seq_op(add_op), errc::pending_update);
+  {
+    batch_allocr balloc;
+    EXPECT_EQ(decode_run(kv, balloc, 0, 8, 1).status, memory_status::failed_prepare);  // V5
+  }
+  std::vector<std::byte> blob(64, std::byte{0});
+  buffer_reader r(blob);
+  EXPECT_EQ(code_of([&] { kv.state_read(r, 1); }), errc::pending_update);
+  kv.seq_keep(0);
+  kv.check_invariants();
+  // the retry rotates layers 1 and 2 only
+  fail = false;
+  EXPECT_TRUE(kv.init_update(&fn, false)->apply());
+  EXPECT_FALSE(kv.has_pending_shift());
+  EXPECT_FALSE(kv.shift_partial());
+  EXPECT_EQ(calls, (std::array<int, 3>{1, 2, 1}));
+  const auto* k2 = static_cast<const float*>(kv.k_tensor(2).data);
+  for (int32_t il = 0; il < 3; ++il) {
+    const auto* k = static_cast<const float*>(kv.k_tensor(il).data);
+    EXPECT_EQ(k[2], val(0, 0, il, 2)) << il;              // cell 0: not shifted
+    EXPECT_EQ(k[16 + 2], val(0, 2, il, 2) + 5.0f) << il;  // cell 2: once
+  }
+  EXPECT_EQ(k2[8 + 2], val(0, 1, 2, 2) + 5.0f);
+  kv.seq_add(0, 0, -1, 1);  // allowed again
+  EXPECT_TRUE(kv.init_update(&fn, false)->apply());
+  // clear() also ends a partial shift
+  kv.seq_add(0, 0, -1, 2);
+  fail = true;
+  EXPECT_FALSE(kv.init_update(&fn, false)->apply());
+  EXPECT_TRUE(kv.shift_partial());
+  kv.clear(true);
+  EXPECT_FALSE(kv.shift_partial());
+  EXPECT_FALSE(kv.has_pending_shift());
 }
 
 }  // namespace

@@ -15,6 +15,7 @@
 #include <babe_kv/params.hpp>
 #include <babe_kv/q8_0.hpp>
 #include <babe_kv/registry.hpp>
+#include <babe_kv/rope_shift.hpp>
 #include <babe_kv/state.hpp>
 #include <babe_kv/tensor.hpp>
 
@@ -615,6 +616,23 @@ babe_kv_status babe_kv_update(babe_kv_handle* h, const babe_kv_shift_cb* shift, 
   });
 }
 
+babe_kv_status babe_kv_update_rope(babe_kv_handle* h, uint32_t optimize, int32_t* status,
+                                   babe_kv_error* err) {
+  return run(err, [&]() -> babe_kv_status {
+    require(h, "handle");
+    const shift_fn fn = rope_shift_fn(h->spec);
+    const memory_context_ptr ctx = h->mem->init_update(&fn, optimize != 0U);
+    const memory_status st = ctx->get_status();
+    if (status != nullptr) {
+      *status = static_cast<int32_t>(st);
+    }
+    if (st == memory_status::success && !ctx->apply()) {
+      return fail(err, BABE_KV_E_INTERNAL, "init_update: apply failed");
+    }
+    return BABE_KV_OK;
+  });
+}
+
 uint32_t babe_kv_get_can_shift(const babe_kv_handle* h) {
   if (h == nullptr) {
     return 0;
@@ -780,6 +798,24 @@ babe_kv_status babe_kv_dequantize_row_q8_0(const void* x, float* y, int64_t n) {
   }
   dequantize_row_q8_0(static_cast<const block_q8_0*>(x), y, n);
   return BABE_KV_OK;
+}
+
+babe_kv_status babe_kv_rope_shift_rows(const babe_kv_tensor_view* k_rows, uint32_t head_dim,
+                                       const babe_kv_pos* delta, uint32_t n_cells, int32_t n_rot,
+                                       int32_t mode, float freq_base, float freq_scale) {
+  if (k_rows == nullptr || (delta == nullptr && n_cells > 0)) {
+    return BABE_KV_E_INVALID;
+  }
+  try {
+    const tensor_view v = cabi::from_c(k_rows);
+    rope_shift_rows(v, head_dim, std::span<const pos_t>(delta, n_cells),
+                    rope_spec{n_rot, mode, freq_base, freq_scale});
+    return BABE_KV_OK;
+  } catch (const error&) {
+    return BABE_KV_E_INVALID;
+  } catch (...) {
+    return BABE_KV_E_INTERNAL;
+  }
 }
 
 }  // extern "C"

@@ -20,11 +20,12 @@ through a stable C ABI v1.
 
 ## Status
 
-Milestones **M0 to M6** and the state I/O of **M7** are done: scaffold and
+Milestones **M0 to M7** are done: scaffold and
 CI, core types and numerics, batch allocator, the standard KV cache
 (metadata and tensor data), the testkit with the property tests, a toy
 transformer that checks decoding through the cache against a cache-free
-reference, the plugin architecture of M6 and the state I/O of M7:
+reference, the plugin architecture of M6, and the state I/O, K-shift and
+engine policies of M7:
 
 - the memory registry, the plugin C ABI v1 with the SDK and
   `babe_kv_add_plugin()`, the `dlopen` loader and the loopback plugin (the
@@ -33,7 +34,7 @@ reference, the plugin architecture of M6 and the state I/O of M7:
   only, and negative / ABI-compatibility test plugins (`plugins/bad`);
 - the host C facade `babe_kv_host.h` (also as `libbabe_kv_host.so`) with
   Python tests through `ctypes`;
-- the conformance suite C-01..C-14 and the tools `babe-kv-inspect` and
+- the conformance suite C-01..C-15 and the tools `babe-kv-inspect` and
   `babe-kv-conformance`;
 - state I/O of the KV cache (M7): `state_write` / `state_read` with
   llama.cpp's payload layout, whole memory or one sequence (also into
@@ -41,9 +42,16 @@ reference, the plugin architecture of M6 and the state I/O of M7:
   `load_state` (model fingerprint, params digest, CRC-32) used by the C
   facade; the format is described in
   [`docs/state-format.md`](docs/state-format.md) and frozen by the golden
-  file `tests/data/state_v1.bin`.
+  file `tests/data/state_v1.bin`;
+- the K-shift (M7): `init_update(shift_fn)` rotates K of every layer by the
+  accumulated shifts (`seq_add` / `seq_div`), with the built-in RoPE rotation
+  `babe::kv::rope_shift_fn(spec)` for f32, f16 and q8_0 K (also through the
+  C ABI and as `babe_kv_update_rope` in the C facade);
+- `babe_kv_policies` (M7): prompt cache reuse (common prefix, llama-server's
+  chunk reuse `n_cache_reuse`), context shift, context checkpoints and the
+  decode rollback, as described in [`docs/policies.md`](docs/policies.md).
 
-The order of the remaining milestones (rest of M7 to M11, v0.1 scope) is described
+The order of the remaining milestones (M8 to M11, v0.1 scope) is described
 in [`docs/plan.md`](docs/plan.md), section 15.
 
 ## Build

@@ -1,4 +1,4 @@
-// Conformance suite (docs/plan.md 13.5): checks C-01..C-14 that every memory
+// Conformance suite (docs/plan.md 13.5): checks C-01..C-15 that every memory
 // implementation must pass, whatever its origin (built-in, in-process
 // through the C ABI, a dlopen plugin). The checks use only the public
 // memory_i interface and the memory_factory of the target; a check whose
@@ -12,7 +12,8 @@
 //
 // Configurations: a small transformer (2 layers, 2 KV heads of 8, RoPE) with
 // f32 K/V, tried as one unified stream and as one stream per sequence;
-// C-08 uses babe_kv_ref::toy_transformer (2 layers, 2 KV heads of 32).
+// C-08 uses babe_kv_ref::toy_transformer (2 layers, 2 KV heads of 32), C-15
+// the same model with one layer.
 //
 //   C-01 fresh memory                 C-08 equivalence oracle (toy model)
 //   C-02 positions after n tokens     C-09 seq_add / K-shift capabilities
@@ -21,6 +22,9 @@
 //   C-05 V2 / V3                      C-12 isolation of sequences
 //   C-06 invalid sequence ids         C-13 200 model-based operations
 //   C-07 seq_keep (stream scope)      C-14 V5 pending shift
+//                                     C-15 engine policies (babe_kv_policies)
+// C-08 also checks the built-in K-shift (rope_shift_fn) against the oracle;
+// C-15 is a babe extension of the plan's list (docs/semantics.md S-50).
 #pragma once
 
 #include <babe_kv/registry.hpp>
@@ -60,7 +64,7 @@ struct check_result {
   std::vector<std::string> notes;     // e.g. parts skipped for a missing capability
 };
 
-/// All checks in id order (C-01 .. C-14).
+/// All checks in id order (C-01 .. C-15).
 [[nodiscard]] const std::vector<check_info>& checks();
 
 /// Runs one check; an unknown id is a failure. Never throws: an unexpected

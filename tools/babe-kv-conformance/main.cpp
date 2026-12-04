@@ -1,5 +1,5 @@
 // babe-kv-conformance (docs/plan.md 13.5, 14 "Tools"): runs the conformance
-// suite C-01..C-14 against a built-in implementation or the implementations
+// suite C-01..C-15 against a built-in implementation or the implementations
 // of a plugin library (loaded only from the explicit path, logged).
 //
 // Exit code: 0 if no check failed (passed or skipped), 1 if a check failed,

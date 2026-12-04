@@ -1,4 +1,4 @@
-// Parameterized conformance suite (docs/plan.md 13.5): every check C-01..C-14
+// Parameterized conformance suite (docs/plan.md 13.5): every check C-01..C-15
 // of tools/conformance against every target:
 //   kv.builtin      the built-in kv_cache (registry "kv")
 //   kv.inprocess    the same cache through the C ABI without dlopen
@@ -92,7 +92,7 @@ INSTANTIATE_TEST_SUITE_P(Matrix, Conformance,
 // The expected skips are exactly the ones the capabilities explain: the
 // built-in kv on every path runs everything (C-10 since M7); c_minimal_kv
 // (no CAP_STATE_IO, CAP_SEQ_ADD, CAP_SHIFT) skips C-10 and C-14. Every check
-// id is covered (C-01..C-14), so a check that starts skipping is caught.
+// id is covered (C-01..C-15), so a check that starts skipping is caught.
 TEST(ConformanceCoverage, SkipsAreExplainedByCapabilities) {
   for (const std::string& key : target_keys()) {
     const target& t = targets().at(key);

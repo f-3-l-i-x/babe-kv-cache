@@ -10,8 +10,9 @@
 //   dims in [n_rot, head_dim) are left unchanged.
 // A K-shift rotates by the accumulated delta (rotations compose).
 //
-// TODO(M7): rope_shift_rows overload taking babe::kv::rope_spec (model_spec.hpp)
-// so that it can be passed directly as shift_fn.
+// This is the test oracle. The library's default shift_fn,
+// babe::kv::rope_shift_fn (include/babe_kv/rope_shift.hpp), is implemented
+// separately and checked bit for bit against it (docs/semantics.md S-50).
 #pragma once
 
 #include <babe_kv/tensor.hpp>

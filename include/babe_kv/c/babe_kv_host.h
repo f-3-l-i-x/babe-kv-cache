@@ -259,6 +259,12 @@ BABE_KV_HOST_API babe_kv_status babe_kv_update(babe_kv_handle* h, const babe_kv_
                                                uint32_t optimize, int32_t* status,
                                                babe_kv_error* err);
 BABE_KV_HOST_API uint32_t babe_kv_get_can_shift(const babe_kv_handle* h);
+/* babe_kv_update with the built-in RoPE K-shift (babe::kv::rope_shift_fn of
+ * the handle's model spec: f32, f16 and q8_0 K; q8_0 rows are dequantized,
+ * rotated and requantized like llama.cpp). Same statuses as babe_kv_update;
+ * a spec without RoPE needs no rotation (the shift only moves positions). */
+BABE_KV_HOST_API babe_kv_status babe_kv_update_rope(babe_kv_handle* h, uint32_t optimize,
+                                                    int32_t* status, babe_kv_error* err);
 
 /* ------------------------------------------------------------------------
  * sequences */
@@ -319,6 +325,16 @@ BABE_KV_HOST_API void babe_kv_fp32_to_fp16_row(const float* x, uint16_t* y, int6
 BABE_KV_HOST_API void babe_kv_fp16_to_fp32_row(const uint16_t* x, float* y, int64_t n);
 BABE_KV_HOST_API babe_kv_status babe_kv_quantize_row_q8_0(const float* x, void* y, int64_t n);
 BABE_KV_HOST_API babe_kv_status babe_kv_dequantize_row_q8_0(const void* x, float* y, int64_t n);
+/* The built-in K-shift on one stream (babe::kv::rope_shift_rows): rotates
+ * row c of k_rows (ne = {n_embd_k_gqa, n_cells, 1, 1}, f32 / f16 / q8_0,
+ * dense rows) by delta[c] with the RoPE parameters (mode 0 NORM, 2 NEOX);
+ * rows with delta 0 are unchanged. E_INVALID for invalid arguments (nothing
+ * changed then). */
+BABE_KV_HOST_API babe_kv_status babe_kv_rope_shift_rows(const babe_kv_tensor_view* k_rows,
+                                                        uint32_t head_dim, const babe_kv_pos* delta,
+                                                        uint32_t n_cells, int32_t n_rot,
+                                                        int32_t mode, float freq_base,
+                                                        float freq_scale);
 
 #ifdef __cplusplus
 } /* extern "C" */

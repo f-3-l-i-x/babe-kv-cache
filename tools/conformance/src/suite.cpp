@@ -1,4 +1,4 @@
-// Conformance suite C-01..C-14 (see suite.hpp and docs/plan.md 13.5).
+// Conformance suite C-01..C-15 (see suite.hpp and docs/plan.md 13.5).
 #include <babe_kv/batch.hpp>
 #include <babe_kv/batch_allocr.hpp>
 #include <babe_kv/c/babe_kv_types.h>
@@ -7,7 +7,12 @@
 #include <babe_kv/memory.hpp>
 #include <babe_kv/model_spec.hpp>
 #include <babe_kv/params.hpp>
+#include <babe_kv/policies/checkpoint_store.hpp>
+#include <babe_kv/policies/context_shift.hpp>
+#include <babe_kv/policies/prompt_cache.hpp>
+#include <babe_kv/policies/rollback.hpp>
 #include <babe_kv/registry.hpp>
+#include <babe_kv/rope_shift.hpp>
 #include <babe_kv/state.hpp>
 #include <babe_kv/tensor.hpp>
 #include <babe_kv/types.hpp>
@@ -831,15 +836,17 @@ void c08(ctx& c, const target& t) {
   batch_allocr balloc;
   ref::toy_run_options opt;
   opt.n_ubatch = 8;
-  const auto run = [&](int from, int to, const char* what) {
+  // decodes ids[from, to) at positions i + offset; with offset 0 the outputs
+  // are compared with forward_full
+  const auto run = [&](int from, int to, const char* what, int offset = 0) {
     std::vector<ref::toy_token> batch;
     for (int i = from; i < to; ++i) {
-      batch.push_back(ref::toy_token{ids[static_cast<size_t>(i)], i, {0}, true});
+      batch.push_back(ref::toy_token{ids[static_cast<size_t>(i)], i + offset, {0}, true});
     }
     const ref::toy_decode_result r = toy.decode(m, balloc, batch, opt);
     c.require(r.status == memory_status::success,
               std::string(what) + ": decode returned " + std::string(to_string(r.status)));
-    for (int i = from; i < to; ++i) {
+    for (int i = from; i < to && offset == 0; ++i) {
       const float err = max_err(r.out[static_cast<size_t>(i - from)], full[static_cast<size_t>(i)]);
       c.expect(err <= tol, std::string(what) + ": token " + std::to_string(i) + " differs from " +
                                "forward_full by " + std::to_string(err));
@@ -852,6 +859,26 @@ void c08(ctx& c, const target& t) {
   c.require(m.seq_rm(0, 12, -1), "seq_rm(0, 12, -1) refused");
   run(12, n, "prompt cache: recompute from 12");
   check_inv(c, m, "toy decode");
+
+  // K-shift with the built-in RoPE rotation (rope_shift_fn, also through the
+  // C ABI's shift callback): a prompt decoded at positions 10.. and moved to
+  // 0.. by seq_add equals forward_full at the new positions (P-SHIFT)
+  if (!has(t, BABE_KV_CAP_SEQ_ADD) || !has(t, BABE_KV_CAP_SHIFT) || !m.get_can_shift()) {
+    c.note("K-shift part not checked: needs CAP_SEQ_ADD, CAP_SHIFT and get_can_shift()");
+    return;
+  }
+  c.require(m.seq_rm(0, -1, -1), "seq_rm(0, -1, -1) refused");
+  run(0, 16, "prompt at positions 10..25", 10);
+  m.seq_add(0, -1, -1, -10);
+  c.expect(m.seq_pos_min(0) == 0 && m.seq_pos_max(0) == 15,
+           "seq_add(0, -1, -1, -10) of 10..25: " + pos_str(m, 0));
+  const shift_fn fn = rope_shift_fn(cfg.spec);
+  const memory_context_ptr u = m.init_update(&fn, false);
+  c.require(u->get_status() == memory_status::success,
+            "init_update(rope_shift_fn): " + std::string(to_string(u->get_status())));
+  c.require(u->apply(), "init_update(rope_shift_fn): apply() failed");
+  run(16, n, "decode after the K-shift");
+  check_inv(c, m, "K-shift");
 }
 
 // ---------------------------------------------------------------------------
@@ -1438,6 +1465,123 @@ void c10(ctx& c, const target& t) {
 
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// C-15 engine policies (babe_kv_policies) on the toy model
+
+void c15(ctx& c, const target& t) {
+  // one layer: K and V depend only on token and position, so the outputs
+  // after a context shift have an exact oracle (forward_at)
+  ref::toy_config tc;
+  tc.seed = 9;
+  tc.n_layer = 1;
+  const ref::toy_transformer toy(tc);
+  config cfg;
+  cfg.spec = toy.spec();
+  cfg.params.kv_size = 64;
+  cfg.params.n_seq_max = 1;
+  cfg.params.n_ubatch = 8;
+  cfg.params.type_k = dtype::f32;
+  cfg.params.type_v = dtype::f32;
+  cfg.name = "toy transformer (1 layer)";
+  std::string why;
+  auto mem = create(t, cfg, &why);
+  if (!mem) {
+    c.skip(why);
+  }
+  memory_i& m = *mem;
+  const float tol = 1e-5F;
+  batch_allocr balloc;
+  ref::toy_run_options opt;
+  opt.n_ubatch = 8;
+  std::vector<int32_t> cached;
+  for (int i = 0; i < 20; ++i) {
+    cached.push_back((i * 5 + 1) % static_cast<int32_t>(tc.n_vocab));
+  }
+  // decodes tokens[from, size) at positions pos[from..] and compares the
+  // outputs with forward_at(tokens, pos)
+  const auto run = [&](const std::vector<int32_t>& tokens, const std::vector<pos_t>& pos,
+                       size_t from, const std::string& what) {
+    std::vector<ref::toy_token> batch;
+    for (size_t i = from; i < tokens.size(); ++i) {
+      batch.push_back(ref::toy_token{tokens[i], pos[i], {0}, true});
+    }
+    const ref::toy_decode_result r = toy.decode(m, balloc, batch, opt);
+    c.require(r.status == memory_status::success,
+              what + ": decode returned " + std::string(to_string(r.status)));
+    const auto want = toy.forward_at(tokens, pos);
+    for (size_t i = from; i < tokens.size(); ++i) {
+      const float err = max_err(r.out[i - from], want[i]);
+      c.expect(err <= tol, what + ": token " + std::to_string(i) + " differs from the oracle by " +
+                               std::to_string(err));
+    }
+  };
+  const auto iota = [](size_t n) {
+    std::vector<pos_t> p(n);
+    for (size_t i = 0; i < n; ++i) {
+      p[i] = static_cast<pos_t>(i);
+    }
+    return p;
+  };
+  run(cached, iota(cached.size()), 0, "prompt of 20 tokens");
+
+  // prompt_cache_reuse: 12 shared tokens are kept
+  std::vector<int32_t> prompt(cached.begin(), cached.begin() + 12);
+  for (const int32_t x : {7, 8, 9, 10}) {
+    prompt.push_back(x);
+  }
+  pos_t n_past = policies::prompt_cache_reuse(m, 0, cached, prompt);
+  c.expect(n_past == 12 && m.seq_pos_max(0) == 11,
+           "prompt_cache_reuse of 12 shared tokens: n_past " + std::to_string(n_past) +
+               ", sequence " + pos_str(m, 0));
+  run(prompt, iota(prompt.size()), static_cast<size_t>(n_past), "prompt after the reuse");
+  // a full hit keeps one token less
+  n_past = policies::prompt_cache_reuse(m, 0, prompt, prompt);
+  c.expect(n_past == 15, "prompt_cache_reuse of the same prompt: n_past " + std::to_string(n_past));
+  run(prompt, iota(prompt.size()), static_cast<size_t>(n_past), "full hit");
+
+  // checkpoint_store: the live state is cut behind the engine's back, the
+  // checkpoint restores it
+  if (has(t, BABE_KV_CAP_STATE_IO)) {
+    policies::checkpoint_store store(4, 0);
+    c.expect(store.maybe_checkpoint(m, 0, 15), "maybe_checkpoint refused");
+    c.require(m.seq_rm(0, 3, -1), "seq_rm(0, 3, -1) refused");
+    const policies::reuse_result rr =
+        policies::prompt_cache_reuse(m, 0, prompt, prompt, &store, policies::reuse_options{});
+    c.expect(rr.from_checkpoint && rr.n_past == 15,
+             "restore from the checkpoint: n_past " + std::to_string(rr.n_past) +
+                 (rr.from_checkpoint ? "" : ", not from the checkpoint"));
+    run(prompt, iota(prompt.size()), static_cast<size_t>(rr.n_past), "after the restore");
+  } else {
+    c.note("checkpoint part not checked: no CAP_STATE_IO");
+  }
+
+  // rollback_batch: the last batch is removed again
+  {
+    std::vector<ref::toy_token> batch{{3, 16, {0}, true}, {4, 17, {0}, true}};
+    c.require(toy.decode(m, balloc, batch, opt).status == memory_status::success,
+              "decode before the rollback failed");
+    const std::vector<seq_id_t> refused = policies::rollback_batch(m, balloc);
+    c.expect(refused.empty() && m.seq_pos_max(0) == 15,
+             "rollback_batch: sequence " + pos_str(m, 0) + " (expected 0..15)");
+  }
+
+  // context_shift: keep 4, discard 6, the rest moves down by 6
+  if (!has(t, BABE_KV_CAP_SEQ_ADD) || !has(t, BABE_KV_CAP_SHIFT) || !m.get_can_shift()) {
+    c.note("context shift part not checked: needs CAP_SEQ_ADD, CAP_SHIFT and get_can_shift()");
+    check_inv(c, m, "policies");
+    return;
+  }
+  c.require(policies::context_shift(m, 0, 4, 6, rope_shift_fn(cfg.spec)), "context_shift refused");
+  c.expect(m.seq_pos_min(0) == 0 && m.seq_pos_max(0) == 9,
+           "context_shift(4, 6) of 0..15: " + pos_str(m, 0) + " (expected 0..9)");
+  std::vector<int32_t> kept(prompt.begin(), prompt.begin() + 4);
+  kept.insert(kept.end(), prompt.begin() + 10, prompt.end());
+  kept.push_back(11);
+  kept.push_back(12);
+  run(kept, iota(kept.size()), 10, "decode after the context shift");
+  check_inv(c, m, "policies");
+}
+
 struct entry {
   check_info info;
   void (*fn)(ctx&, const target&);
@@ -1459,6 +1603,7 @@ const std::vector<entry>& registry() {
       {{"C-12", "isolation of sequences"}, &c12},
       {{"C-13", "model-based operations"}, &c13},
       {{"C-14", "V5: pending shift blocks init_batch and state_write"}, &c14},
+      {{"C-15", "engine policies (prompt cache, checkpoints, rollback, context shift)"}, &c15},
   };
   return all;
 }

@@ -301,7 +301,8 @@ and serves as an example of a hand-written plugin:
   API is read only up to its `struct_size`;
 - the semantics match the built-in `kv` (`seq_cp` overwrite rule S-19, head
   jump-back, error codes), so it passes the attention parts of the
-  conformance suite (everything except C-10 and C-14).
+  conformance suite (everything except C-10 and C-14; C-15 runs without its
+  checkpoint and context-shift parts).
 
 ## Test plugins (`plugins/bad`)
 
@@ -325,7 +326,8 @@ plugin built with `babe_kv_add_plugin` (C and C++), and only `babe_kv_*` for
 
 ## Conformance suite and tools
 
-The checks C-01..C-14 of plan 13.5 live in the library
+The checks C-01..C-14 of plan 13.5 and C-15 (engine policies, semantics.md
+S-50) live in the library
 `babe_kv_conformance` (`tools/conformance`) and run against any
 `memory_factory`: in `ctest -L conformance` for the built-in `kv`, the
 in-process ABI path, the `dlopen` loopback and `c_minimal_kv`, and through
@@ -368,10 +370,10 @@ Deviations from the plan sketch: semantics.md S-40.
 | registry | `babe_kv_registry_create` (with built-ins), `_load_plugin` (explicit path, logged), `_count`, `_info` (`babe_kv_factory_info`), `_select` (chosen name and the rule / reasons), `_destroy` |
 | instances | `babe_kv_create(reg, spec, params, impl)`, `babe_kv_create_from_plugin(path, name, spec, params)`, `babe_kv_info` (`babe_kv_memory_info`), `babe_kv_breakdown_get`, `babe_kv_destroy` |
 | decode | `babe_kv_decode_begin` (`E_NO_SLOT` = `failed_prepare`), `_apply`, `_next`, `_ubatch`, `_end`; attention views `_has_attn_layer`, `_n_stream`, `_stream_tokens`, `_slot_indices`, `_get_n_kv`, `_cpy_kv`, `_get_kv`, `_set_input_kq_mask`; recurrent views `_has_recr_layer`, `_recr_cell`, `_get_rs` |
-| update | `babe_kv_update(handle, shift_cb, optimize, &status)` (init_update + apply), `babe_kv_get_can_shift` |
+| update | `babe_kv_update(handle, shift_cb, optimize, &status)` (init_update + apply), `babe_kv_update_rope(handle, optimize, &status)` (the same with the built-in RoPE K-shift `rope_shift_fn` of the handle's spec), `babe_kv_get_can_shift` |
 | sequences | `babe_kv_clear`, `_can_seq_rm` / `_seq_rm` (`OK` or `E_REFUSED`), `_seq_cp`, `_seq_keep`, `_seq_add`, `_seq_div`, `_seq_pos_range` |
 | state, diagnostics | `babe_kv_state_write` / `_read` (`babe_kv_io`; with the host envelope, `state-format.md`; reads are atomic and may target another sequence), `_state_size` (exact bytes of `_state_write`), `_state_digest`, `_check_invariants` |
-| numerics | `babe_kv_fp32_to_fp16_row`, `babe_kv_fp16_to_fp32_row`, `babe_kv_quantize_row_q8_0`, `babe_kv_dequantize_row_q8_0` |
+| numerics | `babe_kv_fp32_to_fp16_row`, `babe_kv_fp16_to_fp32_row`, `babe_kv_quantize_row_q8_0`, `babe_kv_dequantize_row_q8_0`, `babe_kv_rope_shift_rows` (the built-in K-shift of one stream) |
 
 Lifetimes: a handle keeps its plugin library alive (it may outlive the
 registry); a decode keeps its memory alive (`babe_kv_destroy` before

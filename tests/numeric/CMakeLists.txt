@@ -9,6 +9,7 @@ babe_kv_add_test(babe_kv_numeric
     fp16_test.cpp
     kv_poison_test.cpp
     q8_0_ref_test.cpp
+    rope_shift_test.cpp
     rope_test.cpp
     toy_transformer_test.cpp
   LINK_LIBRARIES babe_kv babe_kv_ref babe_kv_testkit)
