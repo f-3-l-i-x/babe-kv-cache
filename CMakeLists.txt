@@ -83,12 +83,31 @@ babe_kv_enable_coverage()
 # --------------------------------------------------------------------------
 # Library targets
 # --------------------------------------------------------------------------
-# M0 only provides the scaffold. The targets below are added by their
-# milestones (docs/plan.md section 15):
-#   babe_kv, babe_kv_static_pic (M1+), babe_kv_policies (M7), babe_kv_ref (M1),
-#   babe_kv_testkit (M4), babe_kv::plugin_sdk and plugins (M6), tools (M6).
-# Installation and the exported package (cmake/babe_kvConfig.cmake.in) are
-# wired up once the first installable target exists.
+# Milestones add further targets (docs/plan.md section 15):
+#   babe_kv_policies (M7), babe_kv_testkit (M4), babe_kv::plugin_sdk and
+#   plugins (M6), tools (M6).
+include(GNUInstallDirs)
+add_subdirectory(src)
+add_subdirectory(ref)
+
+# --------------------------------------------------------------------------
+# Installation
+# --------------------------------------------------------------------------
+set(BABE_KV_INSTALL_TARGETS babe_kv babe_kv_static_pic)
+if(BABE_KV_INSTALL_REF)
+  list(APPEND BABE_KV_INSTALL_TARGETS babe_kv_ref)
+  install(DIRECTORY "${PROJECT_SOURCE_DIR}/ref/include/babe_kv_ref"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+endif()
+install(TARGETS ${BABE_KV_INSTALL_TARGETS}
+  EXPORT babe_kvTargets
+  ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+  LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+  RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(DIRECTORY "${PROJECT_SOURCE_DIR}/include/babe_kv"
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+install(FILES "${PROJECT_BINARY_DIR}/include/babe_kv/export.h"
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/babe_kv")
 
 # --------------------------------------------------------------------------
 # Package config (generated into the build tree to validate the template)
@@ -108,6 +127,15 @@ configure_file("${PROJECT_SOURCE_DIR}/cmake/BabeKvPlugin.cmake"
   "${PROJECT_BINARY_DIR}/BabeKvPlugin.cmake" COPYONLY)
 configure_file("${PROJECT_SOURCE_DIR}/cmake/plugin.version.map"
   "${PROJECT_BINARY_DIR}/plugin.version.map" COPYONLY)
+install(EXPORT babe_kvTargets
+  NAMESPACE babe_kv::
+  DESTINATION "${BABE_KV_INSTALL_CMAKEDIR}")
+install(FILES
+  "${PROJECT_BINARY_DIR}/babe_kvConfig.cmake"
+  "${PROJECT_BINARY_DIR}/babe_kvConfigVersion.cmake"
+  "${PROJECT_SOURCE_DIR}/cmake/BabeKvPlugin.cmake"
+  "${PROJECT_SOURCE_DIR}/cmake/plugin.version.map"
+  DESTINATION "${BABE_KV_INSTALL_CMAKEDIR}")
 
 # --------------------------------------------------------------------------
 # Tests
