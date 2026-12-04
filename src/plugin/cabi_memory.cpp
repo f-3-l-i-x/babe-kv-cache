@@ -130,22 +130,24 @@ class cabi_mctx final : public memory_context_i {
         attn_(this),
         recr_(this) {}
 
-  ~cabi_mctx() override { b_->cvt.destroy(c_); }
+  ~cabi_mctx() override { plugin_call(b_->cvt.destroy, c_); }
   cabi_mctx(const cabi_mctx&) = delete;
   cabi_mctx& operator=(const cabi_mctx&) = delete;
 
-  [[nodiscard]] memory_status get_status() const override { return from_ms(b_->cvt.status(c_)); }
+  [[nodiscard]] memory_status get_status() const override {
+    return from_ms(plugin_call(b_->cvt.status, c_));
+  }
 
   [[nodiscard]] bool apply() noexcept override {
     if (epoch_.expired()) {
       return false;  // L2: the ubatches of this context are gone
     }
     babe_kv_error err = make_error();
-    return b_->cvt.apply(c_, &err) == BABE_KV_OK;
+    return plugin_call(b_->cvt.apply, c_, &err) == BABE_KV_OK;
   }
 
   bool next() override {
-    const int32_t rc = b_->cvt.next(c_);
+    const int32_t rc = plugin_call(b_->cvt.next, c_);
     if (rc < 0) {
       throw error(cabi::to_errc(rc),
                   b_->name + ": next failed (" + std::string(cabi::status_name(rc)) + ")");
@@ -157,7 +159,7 @@ class cabi_mctx final : public memory_context_i {
     if (epoch_.expired()) {
       return empty_;
     }
-    const int32_t idx = b_->cvt.ubatch_index(c_);
+    const int32_t idx = plugin_call(b_->cvt.ubatch_index, c_);
     const std::vector<ubatch>& list = splitter_ ? splitter_->ubatches() : ubatches_;
     if (idx < 0 || static_cast<size_t>(idx) >= list.size()) {
       return empty_;
@@ -177,9 +179,11 @@ class cabi_mctx final : public memory_context_i {
    public:
     explicit attn_view(cabi_mctx* o) noexcept : o_(o) {}
     [[nodiscard]] bool has_layer(int32_t il) const noexcept override {
-      return vt().has_attn_layer(c(), il) != 0;
+      return plugin_call(vt().has_attn_layer, c(), il) != 0;
     }
-    [[nodiscard]] uint32_t n_stream() const noexcept override { return vt().n_stream(c()); }
+    [[nodiscard]] uint32_t n_stream() const noexcept override {
+      return plugin_call(vt().n_stream, c());
+    }
     [[nodiscard]] std::span<const uint32_t> stream_tokens(uint32_t s) const noexcept override {
       return list(vt().stream_tokens, s);
     }
@@ -187,7 +191,7 @@ class cabi_mctx final : public memory_context_i {
       return list(vt().slot_indices, s);
     }
     [[nodiscard]] uint32_t get_n_kv(int32_t il) const noexcept override {
-      return vt().get_n_kv(c(), il);
+      return plugin_call(vt().get_n_kv, c(), il);
     }
     [[nodiscard]] bool cpy_k(int32_t il, const tensor_view& k_cur) noexcept override {
       return cpy(il, BABE_KV_WHICH_K, k_cur);
@@ -208,7 +212,7 @@ class cabi_mctx final : public memory_context_i {
       }
       const uint32_t f =
           (flags.causal ? BABE_KV_MASK_CAUSAL : 0U) | (flags.alibi ? BABE_KV_MASK_ALIBI : 0U);
-      return vt().set_input_kq_mask(c(), il, s, dst, row_stride, f) == BABE_KV_OK;
+      return plugin_call(vt().set_input_kq_mask, c(), il, s, dst, row_stride, f) == BABE_KV_OK;
     }
 
    private:
@@ -228,12 +232,12 @@ class cabi_mctx final : public memory_context_i {
         return false;
       }
       const babe_kv_tensor_view cv = cabi::to_c(v);
-      return vt().cpy_kv(c(), il, which, &cv) == BABE_KV_OK;
+      return plugin_call(vt().cpy_kv, c(), il, which, &cv) == BABE_KV_OK;
     }
     [[nodiscard]] tensor_view get(int32_t il, uint32_t which, uint32_t s) const noexcept {
       babe_kv_tensor_view out{};
       out.struct_size = sizeof(out);
-      if (vt().get_kv(c(), il, which, s, &out) != BABE_KV_OK) {
+      if (plugin_call(vt().get_kv, c(), il, which, s, &out) != BABE_KV_OK) {
         return {};
       }
       return cabi::from_c(&out);  // buffer_kind != 0 -> data == nullptr
@@ -245,7 +249,7 @@ class cabi_mctx final : public memory_context_i {
    public:
     explicit recr_view(cabi_mctx* o) noexcept : o_(o) {}
     [[nodiscard]] bool has_layer(int32_t il) const noexcept override {
-      return vt().has_recr_layer(c(), il) != 0;
+      return plugin_call(vt().has_recr_layer, c(), il) != 0;
     }
     [[nodiscard]] uint32_t n_seqs() const noexcept override {
       try {
@@ -257,7 +261,7 @@ class cabi_mctx final : public memory_context_i {
     [[nodiscard]] int32_t cell(uint32_t i_seq) const noexcept override {
       int32_t cell = -1;
       int32_t copy = -1;
-      return vt().recr_cell(c(), i_seq, &cell, &copy) == BABE_KV_OK ? cell : -1;
+      return plugin_call(vt().recr_cell, c(), i_seq, &cell, &copy) == BABE_KV_OK ? cell : -1;
     }
     [[nodiscard]] tensor_view get_r(int32_t il) const noexcept override {
       return get(il, BABE_KV_WHICH_R);
@@ -268,7 +272,7 @@ class cabi_mctx final : public memory_context_i {
     [[nodiscard]] int32_t s_copy(uint32_t i_seq) const noexcept override {
       int32_t cell = -1;
       int32_t copy = -1;
-      return vt().recr_cell(c(), i_seq, &cell, &copy) == BABE_KV_OK ? copy : -1;
+      return plugin_call(vt().recr_cell, c(), i_seq, &cell, &copy) == BABE_KV_OK ? copy : -1;
     }
 
    private:
@@ -277,7 +281,7 @@ class cabi_mctx final : public memory_context_i {
     [[nodiscard]] tensor_view get(int32_t il, uint32_t which) const noexcept {
       babe_kv_tensor_view out{};
       out.struct_size = sizeof(out);
-      if (vt().get_rs(c(), il, which, &out) != BABE_KV_OK) {
+      if (plugin_call(vt().get_rs, c(), il, which, &out) != BABE_KV_OK) {
         return {};
       }
       return cabi::from_c(&out);
@@ -319,10 +323,10 @@ class cabi_memory final : public memory_i, public detail::composable_i {
     const cabi::c_model_spec cs(spec_);
     const cabi::c_params cp(params_);
     babe_kv_error err = make_error();
-    const babe_kv_status st = b_->desc.create(cs.get(), cp.get(), &m_, &err);
+    const babe_kv_status st = plugin_call(b_->desc.create, cs.get(), cp.get(), &m_, &err);
     if (st != BABE_KV_OK) {
       if (m_ != nullptr) {
-        b_->mvt.destroy(m_);
+        plugin_call(b_->mvt.destroy, m_);
         m_ = nullptr;
       }
       fail(st, err, "create");
@@ -333,12 +337,12 @@ class cabi_memory final : public memory_i, public detail::composable_i {
     uint32_t n_stream = 1;
     uint64_t bytes = 0;
     uint32_t used = 0;
-    if (b_->mvt.get_info(m_, &n_stream, &bytes, &used) == BABE_KV_OK) {
+    if (plugin_call(b_->mvt.get_info, m_, &n_stream, &bytes, &used) == BABE_KV_OK) {
       info_.n_stream = n_stream;
     }
   }
 
-  ~cabi_memory() override { b_->mvt.destroy(m_); }
+  ~cabi_memory() override { plugin_call(b_->mvt.destroy, m_); }
   cabi_memory(const cabi_memory&) = delete;
   cabi_memory& operator=(const cabi_memory&) = delete;
 
@@ -348,8 +352,8 @@ class cabi_memory final : public memory_i, public detail::composable_i {
     auto splitter = std::make_unique<cabi::host_splitter>(balloc);
     babe_kv_error err = make_error();
     babe_kv_mctx* c = nullptr;
-    const babe_kv_status st =
-        b_->mvt.init_batch(m_, splitter->get(), n_ubatch, embd_all ? 1U : 0U, &c, &err);
+    const babe_kv_status st = plugin_call(b_->mvt.init_batch, m_, splitter->get(), n_ubatch,
+                                          embd_all ? 1U : 0U, &c, &err);
     return finish(st, c, err, "init_batch", std::move(splitter), {}, balloc.epoch(), nullptr);
   }
 
@@ -359,7 +363,7 @@ class cabi_memory final : public memory_i, public detail::composable_i {
     }
     babe_kv_error err = make_error();
     babe_kv_mctx* c = nullptr;
-    const babe_kv_status st = b_->mvt.init_full(m_, &c, &err);
+    const babe_kv_status st = plugin_call(b_->mvt.init_full, m_, &c, &err);
     return finish(st, c, err, "init_full", nullptr, {}, {}, nullptr);
   }
 
@@ -373,22 +377,22 @@ class cabi_memory final : public memory_i, public detail::composable_i {
     }
     babe_kv_error err = make_error();
     babe_kv_mctx* c = nullptr;
-    const babe_kv_status st =
-        b_->mvt.init_update(m_, shift ? shift->get() : nullptr, optimize ? 1U : 0U, &c, &err);
+    const babe_kv_status st = plugin_call(b_->mvt.init_update, m_, shift ? shift->get() : nullptr,
+                                          optimize ? 1U : 0U, &c, &err);
     return finish(st, c, err, "init_update", nullptr, {}, {}, std::move(shift));
   }
 
   [[nodiscard]] bool get_can_shift() const override {
-    return b_->has(BABE_KV_CAP_SHIFT) && b_->mvt.get_can_shift(m_) != 0;
+    return b_->has(BABE_KV_CAP_SHIFT) && plugin_call(b_->mvt.get_can_shift, m_) != 0;
   }
 
   void clear(bool data) override {
     babe_kv_error err = make_error();
-    check(b_->mvt.clear(m_, data ? 1U : 0U, &err), err, "clear");
+    check(plugin_call(b_->mvt.clear, m_, data ? 1U : 0U, &err), err, "clear");
   }
 
   [[nodiscard]] bool can_seq_rm(seq_id_t seq, pos_t p0, pos_t p1) const override {
-    const babe_kv_status st = b_->mvt.can_seq_rm(m_, seq, p0, p1);
+    const babe_kv_status st = plugin_call(b_->mvt.can_seq_rm, m_, seq, p0, p1);
     if (st == BABE_KV_E_REFUSED) {
       return false;
     }
@@ -399,7 +403,7 @@ class cabi_memory final : public memory_i, public detail::composable_i {
 
   bool seq_rm(seq_id_t seq, pos_t p0, pos_t p1) override {
     babe_kv_error err = make_error();
-    const babe_kv_status st = b_->mvt.seq_rm(m_, seq, p0, p1, &err);
+    const babe_kv_status st = plugin_call(b_->mvt.seq_rm, m_, seq, p0, p1, &err);
     if (st == BABE_KV_E_REFUSED) {
       return false;
     }
@@ -410,24 +414,24 @@ class cabi_memory final : public memory_i, public detail::composable_i {
   void seq_cp(seq_id_t src, seq_id_t dst, pos_t p0, pos_t p1) override {
     require(BABE_KV_CAP_SEQ_CP, "seq_cp");
     babe_kv_error err = make_error();
-    check(b_->mvt.seq_cp(m_, src, dst, p0, p1, &err), err, "seq_cp");
+    check(plugin_call(b_->mvt.seq_cp, m_, src, dst, p0, p1, &err), err, "seq_cp");
   }
 
   void seq_keep(seq_id_t seq) override {
     babe_kv_error err = make_error();
-    check(b_->mvt.seq_keep(m_, seq, &err), err, "seq_keep");
+    check(plugin_call(b_->mvt.seq_keep, m_, seq, &err), err, "seq_keep");
   }
 
   void seq_add(seq_id_t seq, pos_t p0, pos_t p1, pos_t shift) override {
     require(BABE_KV_CAP_SEQ_ADD, "seq_add");
     babe_kv_error err = make_error();
-    check(b_->mvt.seq_add(m_, seq, p0, p1, shift, &err), err, "seq_add");
+    check(plugin_call(b_->mvt.seq_add, m_, seq, p0, p1, shift, &err), err, "seq_add");
   }
 
   void seq_div(seq_id_t seq, pos_t p0, pos_t p1, int d) override {
     require(BABE_KV_CAP_SEQ_ADD, "seq_div");
     babe_kv_error err = make_error();
-    check(b_->mvt.seq_div(m_, seq, p0, p1, d, &err), err, "seq_div");
+    check(plugin_call(b_->mvt.seq_div, m_, seq, p0, p1, d, &err), err, "seq_div");
   }
 
   [[nodiscard]] pos_t seq_pos_min(seq_id_t seq) const override { return pos_range(seq).first; }
@@ -440,7 +444,7 @@ class cabi_memory final : public memory_i, public detail::composable_i {
     }
     uint64_t n = 0;
     babe_kv_error err = make_error();
-    check(b_->mvt.state_size(m_, seq, flags, &n), err, "state_size");
+    check(plugin_call(b_->mvt.state_size, m_, seq, flags, &n), err, "state_size");
     if (!cabi::fits_size(n)) {
       throw error(errc::internal, b_->name + ": state_size does not fit into size_t");
     }
@@ -451,21 +455,23 @@ class cabi_memory final : public memory_i, public detail::composable_i {
     require(BABE_KV_CAP_STATE_IO, "state_write");
     const cabi::host_io_writer w(io);
     babe_kv_error err = make_error();
-    check(b_->mvt.state_write(m_, w.get(), seq, flags, &err), err, "state_write", w.last_error());
+    check(plugin_call(b_->mvt.state_write, m_, w.get(), seq, flags, &err), err, "state_write",
+          w.last_error());
   }
 
   void state_read(io_read_i& io, seq_id_t seq, uint32_t flags) override {
     require(BABE_KV_CAP_STATE_IO, "state_read");
     const cabi::host_io_reader r(io);
     babe_kv_error err = make_error();
-    check(b_->mvt.state_read(m_, r.get(), seq, flags, &err), err, "state_read", r.last_error());
+    check(plugin_call(b_->mvt.state_read, m_, r.get(), seq, flags, &err), err, "state_read",
+          r.last_error());
   }
 
   [[nodiscard]] uint64_t state_digest() const override {
     if (b_->mvt.state_digest != nullptr) {
       uint64_t h = 0;
       babe_kv_error err = make_error();
-      check(b_->mvt.state_digest(m_, &h), err, "state_digest");
+      check(plugin_call(b_->mvt.state_digest, m_, &h), err, "state_digest");
       return h;
     }
     if (b_->has(BABE_KV_CAP_STATE_IO)) {
@@ -482,7 +488,7 @@ class cabi_memory final : public memory_i, public detail::composable_i {
     uint64_t bytes = 0;
     uint32_t used = 0;
     babe_kv_error err = make_error();
-    check(b_->mvt.get_info(m_, &n_stream, &bytes, &used), err, "get_info");
+    check(plugin_call(b_->mvt.get_info, m_, &n_stream, &bytes, &used), err, "get_info");
     memory_breakdown b;
     if (!cabi::fits_size(bytes)) {
       throw error(errc::internal, b_->name + ": get_info bytes do not fit into size_t");
@@ -497,14 +503,14 @@ class cabi_memory final : public memory_i, public detail::composable_i {
       return;
     }
     babe_kv_error err = make_error();
-    check(b_->mvt.check_invariants(m_, &err), err, "check_invariants");
+    check(plugin_call(b_->mvt.check_invariants, m_, &err), err, "check_invariants");
   }
 
   void dump(std::ostream& os) const override {
     uint32_t n_stream = 0;
     uint64_t bytes = 0;
     uint32_t used = 0;
-    const babe_kv_status st = b_->mvt.get_info(m_, &n_stream, &bytes, &used);
+    const babe_kv_status st = plugin_call(b_->mvt.get_info, m_, &n_stream, &bytes, &used);
     os << "cabi_memory " << b_->name << " " << b_->version << " (" << b_->origin
        << ") caps=" << caps_to_string(b_->caps);
     if (st == BABE_KV_OK) {
@@ -523,8 +529,8 @@ class cabi_memory final : public memory_i, public detail::composable_i {
     }
     babe_kv_error err = make_error();
     babe_kv_mctx* c = nullptr;
-    const babe_kv_status st =
-        b_->mvt.init_ubatches(m_, cub.data(), static_cast<uint32_t>(cub.size()), &c, &err);
+    const babe_kv_status st = plugin_call(b_->mvt.init_ubatches, m_, cub.data(),
+                                          static_cast<uint32_t>(cub.size()), &c, &err);
     return finish(st, c, err, "init_ubatches", nullptr,
                   std::vector<ubatch>(ubatches.begin(), ubatches.end()), {}, nullptr);
   }
@@ -572,7 +578,7 @@ class cabi_memory final : public memory_i, public detail::composable_i {
     babe_kv_pos lo = -1;
     babe_kv_pos hi = -1;
     babe_kv_error err = make_error();
-    check(b_->mvt.seq_pos_range(m_, seq, &lo, &hi), err, "seq_pos_range");
+    check(plugin_call(b_->mvt.seq_pos_range, m_, seq, &lo, &hi), err, "seq_pos_range");
     return {lo, hi};
   }
 
@@ -582,13 +588,13 @@ class cabi_memory final : public memory_i, public detail::composable_i {
                             std::unique_ptr<cabi::host_shift> shift) {
     if (st == BABE_KV_E_NO_SLOT) {
       if (c != nullptr) {
-        b_->cvt.destroy(c);
+        plugin_call(b_->cvt.destroy, c);
       }
       return std::make_unique<status_context>(memory_status::failed_prepare);
     }
     if (st != BABE_KV_OK) {
       if (c != nullptr) {
-        b_->cvt.destroy(c);
+        plugin_call(b_->cvt.destroy, c);
       }
       fail(st, err, op, splitter ? splitter->last_error() : std::string());
     }
@@ -739,8 +745,8 @@ bool plugin_supports(const plugin_binding& b, const model_memory_spec& spec,
   const cabi::c_model_spec cs(spec);
   const cabi::c_params cp(params);
   std::array<char, 512> buf{};
-  const int32_t rc =
-      b.desc.supports(cs.get(), cp.get(), buf.data(), static_cast<uint32_t>(buf.size()));
+  const int32_t rc = plugin_call(b.desc.supports, cs.get(), cp.get(), buf.data(),
+                                 static_cast<uint32_t>(buf.size()));
   if (rc == 1) {
     return true;
   }

@@ -25,6 +25,7 @@ endif()
 # --------------------------------------------------------------------------
 option(BABE_KV_BUILD_TESTS   "Build the test suite (GoogleTest)"                ${BABE_KV_IS_TOP_LEVEL})
 option(BABE_KV_SHARED        "Build babe_kv as a shared library"                OFF)
+option(BABE_KV_BUILD_TOOLS   "Build babe-kv-inspect and babe-kv-conformance"    ${BABE_KV_IS_TOP_LEVEL})
 option(BABE_KV_WERROR        "Treat compiler warnings as errors"                OFF)
 option(BABE_KV_COVERAGE      "Instrument for coverage (gcov/gcovr)"             OFF)
 option(BABE_KV_PYTHON_TESTS  "Register the Python (ctypes) tests with CTest"    OFF)
@@ -83,18 +84,21 @@ babe_kv_enable_coverage()
 # --------------------------------------------------------------------------
 # Library targets
 # --------------------------------------------------------------------------
-# Milestones add further targets (docs/plan.md section 15): tools (M6 part B);
 # babe_kv_policies starts in M2 (sizing) and is completed in M7.
 include(GNUInstallDirs)
 add_subdirectory(src)
 add_subdirectory(plugins)
 add_subdirectory(policies)
 add_subdirectory(ref)
+if(BABE_KV_BUILD_TOOLS)
+  add_subdirectory(tools)
+endif()
 
 # --------------------------------------------------------------------------
 # Installation
 # --------------------------------------------------------------------------
-set(BABE_KV_INSTALL_TARGETS babe_kv babe_kv_static_pic babe_kv_plugin_sdk babe_kv_policies)
+set(BABE_KV_INSTALL_TARGETS babe_kv babe_kv_static_pic babe_kv_plugin_sdk babe_kv_policies babe_kv_host
+  babe_kv_c_abi)
 if(BABE_KV_INSTALL_REF)
   list(APPEND BABE_KV_INSTALL_TARGETS babe_kv_ref)
   install(DIRECTORY "${PROJECT_SOURCE_DIR}/ref/include/babe_kv_ref"
@@ -161,5 +165,7 @@ if(BABE_KV_IS_TOP_LEVEL)
   message(STATUS "  sanitize        : '${BABE_KV_SANITIZE}'")
   message(STATUS "  coverage        : ${BABE_KV_COVERAGE}")
   message(STATUS "  shared          : ${BABE_KV_SHARED}")
+  message(STATUS "  tools           : ${BABE_KV_BUILD_TOOLS}")
+  message(STATUS "  python tests    : ${BABE_KV_PYTHON_TESTS}")
   message(STATUS "  install ref     : ${BABE_KV_INSTALL_REF}")
 endif()

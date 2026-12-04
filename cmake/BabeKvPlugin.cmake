@@ -1,7 +1,7 @@
 # BabeKvPlugin.cmake: babe_kv_add_plugin() for building dlopen plugins against
 # the C ABI v1 (docs/plan.md sections 11.2 rule 10 and 11.4 "SDK").
 #
-#   babe_kv_add_plugin(<target> SOURCES <src>... [LINK_LIBRARIES <lib>...])
+#   babe_kv_add_plugin(<target> [C_ONLY] SOURCES <src>... [LINK_LIBRARIES <lib>...])
 #
 # Creates a MODULE library that
 #   - is compiled with hidden visibility (-fvisibility=hidden,
@@ -11,13 +11,13 @@
 #     -Wl,--no-undefined,
 #   - links babe_kv::plugin_sdk if that target exists. The SDK target (M6)
 #     carries babe_kv_static_pic and BABE_KV_STATIC_DEFINE.
+#   - with C_ONLY: links only babe_kv::c_abi (the C ABI headers, no C++ core);
+#     for plugins written in plain C against babe_kv_plugin.h
+#     (plugins/c_minimal_kv).
 #
 # This file is used in-tree and from an installed package; the version script
 # is looked up next to this file.
 #
-# Status M0: stub. The function is complete with respect to compile/link
-# flags; the SDK target it links against is added in milestone M6.
-
 include_guard(GLOBAL)
 
 # -Wl,--no-undefined (plan 11.4) is skipped automatically when Clang builds
@@ -54,7 +54,7 @@ set(BABE_KV_PLUGIN_VERSION_MAP "${CMAKE_CURRENT_LIST_DIR}/plugin.version.map"
   CACHE INTERNAL "Version script for babe_kv plugins")
 
 function(babe_kv_add_plugin target)
-  cmake_parse_arguments(PARSE_ARGV 1 arg "" "" "SOURCES;LINK_LIBRARIES")
+  cmake_parse_arguments(PARSE_ARGV 1 arg "C_ONLY" "" "SOURCES;LINK_LIBRARIES")
   if(NOT arg_SOURCES)
     message(FATAL_ERROR "babe_kv_add_plugin(${target}): SOURCES is required")
   endif()
@@ -82,7 +82,11 @@ function(babe_kv_add_plugin target)
     target_link_options(${target} PRIVATE "LINKER:--no-undefined")
   endif()
 
-  if(TARGET babe_kv::plugin_sdk)
+  if(arg_C_ONLY)
+    if(TARGET babe_kv::c_abi)
+      target_link_libraries(${target} PRIVATE babe_kv::c_abi)
+    endif()
+  elseif(TARGET babe_kv::plugin_sdk)
     target_link_libraries(${target} PRIVATE babe_kv::plugin_sdk)
   endif()
   if(arg_LINK_LIBRARIES)

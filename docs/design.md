@@ -376,3 +376,42 @@ Registry, C ABI v1, SDK, loader and the loopback plugin. Interface details:
   three-path loopback equivalence). PL-01, PL-06 (unresolved symbol), PL-13
   and the `bad/` plugins of PL-03/04/05/08/15/16 follow with part B; their
   checks run in-process with modified descriptors here.
+
+### Implementation notes M6 (part B)
+
+The pure C plugin, the negative plugins, the host C facade, the tools and the
+conformance suite. Interface details: `abi.md`; deviations and refined
+expectations: `semantics.md` S-40 (facade), S-41 (an exception escaping a
+plugin terminates the process) and S-42 (conformance suite and plugin tests).
+
+- **`c_minimal_kv`** (`plugins/c_minimal_kv`): C11 against the ABI headers
+  only; the implementation lives in `c_minimal_kv_impl.h` so that the ABI
+  test plugins `frozen_v1_0` and `future_v1_1` reuse it.
+  `babe_kv_add_plugin(... C_ONLY ...)` links only `babe_kv::c_abi`.
+- **Test plugins** (`plugins/bad`, built with the tests): one shared object
+  per negative case (PL-03/05/06/08), the host-callback plugin (PL-15), the
+  frozen and future ABI versions (PL-04/16). `no_entry` and `undefined_sym`
+  are linked without the plugin flags on purpose.
+- **Host calls into plugins** go through `plugin_call` (terminates on an
+  escaping exception, S-41).
+- **C facade** (`include/babe_kv/c/babe_kv_host.h`, `src/cfacade/host.cpp`):
+  part of `babe_kv` and of `libbabe_kv_host.so` (only `babe_kv_*` exported,
+  `cmake/host.version.map`). Opaque registry / handle / decode objects; a
+  decode owns its batch copy, `batch_allocr` and context and shares the
+  memory.
+- **Conformance suite** (`tools/conformance`, library
+  `babe_kv_conformance`): framework-free checks over `memory_i` and a
+  `memory_factory`; GoogleTest instantiates the matrix
+  {built-in, in-process ABI, dlopen loopback, c_minimal_kv} x C-01..C-14
+  (`tests/conformance`), the tool runs it for any plugin. C-08 uses
+  `ref::toy_transformer`, C-13 a placement-free cell model.
+- **Tools** (`tools/`): `babe-kv-inspect` and `babe-kv-conformance` share
+  `tools/common/cli.hpp` (spec presets and options); both are installed.
+- **Python** (`tests/python`, `BABE_KV_PYTHON_TESTS`): `ctypes` bindings
+  (`babe_kv_ctypes.py`), fp16 against numpy (10^6 values), q8_0 against a
+  numpy port of `quantize_row_q8_0_ref`, the board attention through the
+  loopback and `c_minimal_kv` against numpy softmax with GQA, facade errors.
+- **Install test** (PL-13, `examples/plugin_example`): an external project
+  with `find_package(babe_kv)` builds a plugin with `babe_kv_add_plugin` and a
+  host that loads it (C++ registry and C facade).
+- **Header checks** now also compile every C header as C11 and C++.

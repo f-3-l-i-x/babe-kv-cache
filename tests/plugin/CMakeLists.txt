@@ -21,8 +21,8 @@ target_compile_definitions(babe_kv_plugin_link_smoke PRIVATE
 babe_kv_add_plugin(babe_kv_test_counter_plugin SOURCES counter_plugin.cpp)
 babe_kv_set_warnings(babe_kv_test_counter_plugin)
 
-# Registry, loader, C ABI adapters and the loopback plugin (PL-02..PL-16 of
-# part A; c_minimal_kv and the bad/ plugins follow in part B).
+# Registry, loader, C ABI adapters and the loopback plugin (PL-02..PL-16,
+# in-process and with the loopback / counter libraries).
 babe_kv_add_test(babe_kv_plugin_tests
   LABEL plugin
   SOURCES
@@ -43,10 +43,60 @@ target_compile_definitions(babe_kv_plugin_tests PRIVATE
   BABE_KV_COUNTER_PLUGIN="$<TARGET_FILE:babe_kv_test_counter_plugin>"
   BABE_KV_LINK_SMOKE_PLUGIN="$<TARGET_FILE:babe_kv_link_smoke_plugin>")
 
-# PL-14: the C++ plugins export only the entry point (nm -D --defined-only).
-foreach(plugin IN ITEMS babe_kv_loopback babe_kv_test_counter_plugin)
+# Real shared objects of plugins/bad and c_minimal_kv (PL-01, PL-03..PL-08,
+# PL-15, PL-16) and the host C facade (C++ and C11 callers).
+babe_kv_add_test(babe_kv_plugin_abi_tests
+  LABEL plugin
+  SOURCES
+    bad_plugin_test.cpp
+    host_facade_test.cpp
+    host_facade_c.c
+    ../support/sanitizer_options.cpp
+  LINK_LIBRARIES babe_kv babe_kv_conformance ${CMAKE_DL_LIBS})
+target_include_directories(babe_kv_plugin_abi_tests PRIVATE "${PROJECT_SOURCE_DIR}/tests/support")
+add_dependencies(babe_kv_plugin_abi_tests
+  babe_kv_loopback babe_kv_c_minimal_kv ${BABE_KV_BAD_PLUGINS})
+target_compile_definitions(babe_kv_plugin_abi_tests PRIVATE
+  BABE_KV_LOOPBACK_PLUGIN="$<TARGET_FILE:babe_kv_loopback>"
+  BABE_KV_C_MINIMAL_PLUGIN="$<TARGET_FILE:babe_kv_c_minimal_kv>")
+foreach(plugin IN LISTS BABE_KV_BAD_PLUGINS)
+  target_compile_definitions(babe_kv_plugin_abi_tests PRIVATE
+    BABE_KV_PLUGIN_${plugin}="$<TARGET_FILE:${plugin}>")
+endforeach()
+
+# PL-14: every plugin exports only the entry point (nm -D --defined-only),
+# C++ (SDK, statically linked core) as well as C. The negative plugins
+# no_entry and undefined_sym are built without the version script on purpose.
+set(BABE_KV_EXPORT_CHECKED_PLUGINS
+  babe_kv_loopback babe_kv_test_counter_plugin babe_kv_c_minimal_kv ${BABE_KV_BAD_PLUGINS})
+list(REMOVE_ITEM BABE_KV_EXPORT_CHECKED_PLUGINS babe_kv_bad_no_entry babe_kv_bad_undefined_sym)
+foreach(plugin IN LISTS BABE_KV_EXPORT_CHECKED_PLUGINS)
   add_test(NAME PluginExports.${plugin}
     COMMAND "${CMAKE_COMMAND}" -DNM=${CMAKE_NM} -DLIB=$<TARGET_FILE:${plugin}>
             -P "${CMAKE_CURRENT_SOURCE_DIR}/check_exports.cmake")
   set_tests_properties(PluginExports.${plugin} PROPERTIES LABELS plugin)
 endforeach()
+
+# The host facade library exports only the C facade (babe_kv_* symbols, no
+# C++ symbols of the statically linked core).
+add_test(NAME PluginExports.babe_kv_host
+  COMMAND "${CMAKE_COMMAND}" -DNM=${CMAKE_NM} -DLIB=$<TARGET_FILE:babe_kv_host> -DPREFIX=babe_kv_
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/check_exports.cmake")
+set_tests_properties(PluginExports.babe_kv_host PROPERTIES LABELS plugin)
+
+# PL-13: install, build examples/plugin_example against the installed
+# package and load its plugin. Needs the whole build (all targets) and a
+# configure + build of the example; not registered for sanitizer and
+# coverage builds, whose static libraries need the instrumentation flags
+# (the CI install-test job runs it in a plain build).
+if(NOT BABE_KV_SANITIZE AND NOT BABE_KV_COVERAGE)
+  add_test(NAME PluginInstall.ExternalProjectBuildsAndLoadsAPlugin
+    COMMAND "${CMAKE_COMMAND}"
+            -DBUILD_DIR=${PROJECT_BINARY_DIR} -DSOURCE_DIR=${PROJECT_SOURCE_DIR}
+            -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/install_test
+            -DGENERATOR=${CMAKE_GENERATOR} -DCC=${CMAKE_C_COMPILER} -DCXX=${CMAKE_CXX_COMPILER}
+            -DBUILD_TYPE=${CMAKE_BUILD_TYPE} -DNM=${CMAKE_NM}
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/install_test.cmake")
+  set_tests_properties(PluginInstall.ExternalProjectBuildsAndLoadsAPlugin PROPERTIES
+    LABELS plugin TIMEOUT 600 RUN_SERIAL TRUE)
+endif()

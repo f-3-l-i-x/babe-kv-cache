@@ -1,0 +1,1384 @@
+// Conformance suite C-01..C-14 (see suite.hpp and docs/plan.md 13.5).
+#include <babe_kv/batch.hpp>
+#include <babe_kv/batch_allocr.hpp>
+#include <babe_kv/c/babe_kv_types.h>
+#include <babe_kv/error.hpp>
+#include <babe_kv/io.hpp>
+#include <babe_kv/memory.hpp>
+#include <babe_kv/model_spec.hpp>
+#include <babe_kv/params.hpp>
+#include <babe_kv/registry.hpp>
+#include <babe_kv/tensor.hpp>
+#include <babe_kv/types.hpp>
+#include <babe_kv_ref/toy_transformer.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <functional>
+#include <map>
+#include <memory>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <babe_kv_conformance/suite.hpp>
+
+namespace babe::kv::conformance {
+
+std::string_view to_string(verdict v) noexcept {
+  switch (v) {
+    case verdict::pass:
+      return "PASS";
+    case verdict::fail:
+      return "FAIL";
+    case verdict::skip:
+      return "SKIP";
+  }
+  return "?";
+}
+
+uint32_t model_ops() {
+  const char* env = std::getenv("BABE_KV_CONFORMANCE_OPS");
+  if (env != nullptr && *env != '\0') {
+    const unsigned long v = std::strtoul(env, nullptr, 10);
+    if (v > 0 && v < 10'000'000UL) {
+      return static_cast<uint32_t>(v);
+    }
+  }
+  return 200;
+}
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// reporting
+
+struct skip_signal {
+  std::string why;
+};
+struct abort_signal {};
+
+class ctx {
+ public:
+  void expect(bool ok, const std::string& what) {
+    if (!ok) {
+      failures.push_back(prefix + what);
+    }
+  }
+  /// Like expect, but ends the check on failure.
+  void require(bool ok, const std::string& what) {
+    if (!ok) {
+      failures.push_back(prefix + what);
+      throw abort_signal{};
+    }
+  }
+  [[noreturn]] void skip(const std::string& why) { throw skip_signal{why}; }
+  void note(const std::string& n) { notes.push_back(prefix + n); }
+
+  std::string prefix;
+  std::vector<std::string> failures;
+  std::vector<std::string> notes;
+};
+
+template <class F>
+void expect_throws(ctx& c, errc code, const std::string& what, F&& f) {
+  try {
+    std::forward<F>(f)();
+    c.expect(false, what + ": no error (expected " + std::string(to_string(code)) + ")");
+  } catch (const error& e) {
+    c.expect(e.code() == code, what + ": error " + std::string(to_string(e.code())) +
+                                   " (expected " + std::string(to_string(code)) + "): " + e.what());
+  }
+}
+
+void check_inv(ctx& c, const memory_i& m, const std::string& when) {
+  try {
+    m.check_invariants();
+  } catch (const std::exception& e) {
+    c.expect(false, "invariants after " + when + ": " + e.what());
+  }
+}
+
+std::string range_str(seq_id_t s, pos_t p0, pos_t p1) {
+  return "(" + std::to_string(s) + ", " + std::to_string(p0) + ", " + std::to_string(p1) + ")";
+}
+
+std::string pos_str(const memory_i& m, seq_id_t s) {
+  return std::to_string(m.seq_pos_min(s)) + ".." + std::to_string(m.seq_pos_max(s));
+}
+
+bool has(const target& t, uint64_t cap) {
+  return (t.factory->caps & cap) != 0;
+}
+
+// ---------------------------------------------------------------------------
+// configurations
+
+struct config {
+  model_memory_spec spec;
+  memory_params params;
+  std::string name;
+};
+
+config make_config(uint32_t n_seq_max, bool unified, uint32_t kv_size) {
+  config cfg;
+  cfg.spec = model_memory_spec::transformer(2, 2, 8);
+  cfg.spec.arch = "conformance";
+  cfg.spec.rope = rope_spec{8, 0, 10000.0F, 1.0F};
+  cfg.params.kv_size = kv_size;
+  cfg.params.n_seq_max = n_seq_max;
+  cfg.params.n_ubatch = 8;
+  cfg.params.type_k = dtype::f32;
+  cfg.params.type_v = dtype::f32;
+  cfg.params.unified = unified;
+  cfg.name = unified ? "unified" : (n_seq_max > 1 ? "multi-stream" : "single stream");
+  return cfg;
+}
+
+/// nullptr (with the reason) if the target does not take the configuration:
+/// the host checks the capabilities before supports() (plan 11.1).
+std::unique_ptr<memory_i> create(const target& t, const config& cfg, std::string* why) {
+  const memory_factory& f = *t.factory;
+  const uint64_t miss = memory_registry::required_caps(cfg.spec, cfg.params) & ~f.caps;
+  if (miss != 0) {
+    *why = cfg.name + ": missing capabilities " + caps_to_string(miss);
+    return nullptr;
+  }
+  std::string reason;
+  if (f.supports && !f.supports(cfg.spec, cfg.params, &reason)) {
+    *why = cfg.name + ": not supported: " + reason;
+    return nullptr;
+  }
+  return f.create(cfg.spec, cfg.params);
+}
+
+std::unique_ptr<memory_i> create_or_fail(ctx& c, const target& t, const config& cfg) {
+  std::string why;
+  auto m = create(t, cfg, &why);
+  c.require(m != nullptr, "cannot create a second instance: " + why);
+  return m;
+}
+
+/// Runs fn(memory, config) for every stream layout the target supports:
+/// one unified stream and one stream per sequence (with n_seq_max == 1 only
+/// the single stream). Skips the check if no layout is supported.
+template <class F>
+void for_each_layout(ctx& c, const target& t, uint32_t n_seq_max, uint32_t kv_size, const F& fn) {
+  std::vector<std::string> why;
+  int ran = 0;
+  for (const bool unified : {true, false}) {
+    if (unified == (n_seq_max == 1)) {
+      continue;  // n_seq_max == 1: one non-unified stream; otherwise both layouts
+    }
+    const config cfg = make_config(n_seq_max, unified, kv_size);
+    std::string reason;
+    auto mem = create(t, cfg, &reason);
+    if (!mem) {
+      why.push_back(reason);
+      continue;
+    }
+    ++ran;
+    c.prefix = "[" + cfg.name + "] ";
+    fn(*mem, cfg);
+    c.prefix.clear();
+  }
+  if (ran == 0) {
+    std::string all;
+    for (const std::string& w : why) {
+      all += (all.empty() ? "" : "; ") + w;
+    }
+    c.skip("no supported layout (" + all + ")");
+  }
+  for (const std::string& w : why) {
+    c.note("layout skipped: " + w);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// engine: batches through init_batch / apply with K/V writes
+
+struct tok {
+  pos_t pos = 0;
+  std::vector<seq_id_t> seqs{0};
+};
+
+std::vector<tok> run_of(seq_id_t s, pos_t p0, uint32_t n) {
+  std::vector<tok> v;
+  for (uint32_t i = 0; i < n; ++i) {
+    v.push_back(tok{p0 + static_cast<pos_t>(i), {s}});
+  }
+  return v;
+}
+
+/// K/V value of element d of a token (first sequence s, position p) in
+/// layer il: unique per (s, p, il, d), so rows identify their token.
+float kv_value(seq_id_t s, pos_t p, int32_t il, uint32_t d, bool is_v) {
+  return static_cast<float>(s) * 100.0F + static_cast<float>(p) * 0.25F + static_cast<float>(il) +
+         static_cast<float>(d) * (is_v ? -0.125F : 0.0625F);
+}
+
+/// Deterministic K-shift: adds delta to the first element of each shifted
+/// f32 row (other dtypes: metadata only).
+void test_shift(int32_t /*il*/, uint32_t /*stream*/, tensor_view k, std::span<const pos_t> delta,
+                const rope_spec& /*rope*/) {
+  if (k.type != dtype::f32) {
+    return;
+  }
+  for (size_t cell = 0; cell < delta.size(); ++cell) {
+    if (delta[cell] != 0) {
+      float x = 0.0F;
+      std::byte* row = k.row(static_cast<int64_t>(cell));
+      std::memcpy(&x, row, sizeof(x));
+      x += static_cast<float>(delta[cell]);
+      std::memcpy(row, &x, sizeof(x));
+    }
+  }
+}
+
+float read_f32(const tensor_view& v, int64_t i0, int64_t i1, int64_t i2) {
+  float x = 0.0F;
+  const auto* p = static_cast<const std::byte*>(v.data) + static_cast<size_t>(i0) * v.nb[0] +
+                  static_cast<size_t>(i1) * v.nb[1] + static_cast<size_t>(i2) * v.nb[2];
+  std::memcpy(&x, p, sizeof(x));
+  return x;
+}
+
+class engine {
+ public:
+  engine(memory_i& m, const config& cfg) : m_(m), cfg_(cfg) {}
+
+  /// llama_context::decode without the model: init, init_batch, then per
+  /// ubatch apply() and the K/V writes. Returns the init_batch status.
+  memory_status decode(ctx& c, const std::vector<tok>& toks, uint32_t n_ubatch = 0) {
+    std::vector<pos_t> pos;
+    std::vector<int32_t> n_seq;
+    std::vector<const seq_id_t*> seq_ptr;
+    std::vector<int8_t> out;
+    for (const tok& t : toks) {
+      pos.push_back(t.pos);
+      n_seq.push_back(static_cast<int32_t>(t.seqs.size()));
+      seq_ptr.push_back(t.seqs.data());
+      out.push_back(1);
+    }
+    batch_view v;
+    v.n_tokens = static_cast<uint32_t>(toks.size());
+    v.pos = pos.data();
+    v.n_seq_id = n_seq.data();
+    v.seq_id = seq_ptr.data();
+    v.output = out.data();
+    balloc_.init(v, &m_, cfg_.params.n_seq_max, false);
+    auto mctx = m_.init_batch(balloc_, n_ubatch == 0 ? cfg_.params.n_ubatch : n_ubatch, false);
+    const memory_status st = mctx->get_status();
+    if (st != memory_status::success) {
+      return st;
+    }
+    do {
+      c.require(mctx->apply(), "apply() of a ubatch failed");
+      c.require(write_kv(*mctx), "cpy_k / cpy_v failed");
+    } while (mctx->next());
+    return st;
+  }
+
+  memory_status decode_run(ctx& c, seq_id_t s, pos_t p0, uint32_t n, uint32_t n_ubatch = 0) {
+    return decode(c, run_of(s, p0, n), n_ubatch);
+  }
+
+  /// Requires a successful decode.
+  void must_decode(ctx& c, seq_id_t s, pos_t p0, uint32_t n, uint32_t n_ubatch = 0) {
+    const memory_status st = decode_run(c, s, p0, n, n_ubatch);
+    c.require(st == memory_status::success, "decode of seq " + std::to_string(s) + " at " +
+                                                std::to_string(p0) + " (+" + std::to_string(n) +
+                                                ") returned " + std::string(to_string(st)));
+  }
+
+  struct probe_result {
+    bool ok = false;
+    uint32_t visible = 0;  // visible cells of the probe token in layer 0 (incl. its own)
+    uint64_t hash = 0;     // sorted K/V rows of every visible cell in every layer
+  };
+
+  /// Decodes one token of s at seq_pos_max(s) + 1, reads what it can see
+  /// (mask row, K/V rows of the visible cells) and removes it again.
+  probe_result probe(ctx& c, seq_id_t s) {
+    probe_result r;
+    const pos_t p = m_.seq_pos_max(s) + 1;
+    {
+      const std::vector<tok> toks = run_of(s, p, 1);
+      const pos_t pos = p;
+      const int32_t n_seq = 1;
+      const seq_id_t* seq_ptr = toks[0].seqs.data();
+      const int8_t out = 1;
+      batch_view v;
+      v.n_tokens = 1;
+      v.pos = &pos;
+      v.n_seq_id = &n_seq;
+      v.seq_id = &seq_ptr;
+      v.output = &out;
+      balloc_.init(v, &m_, cfg_.params.n_seq_max, false);
+      auto mctx = m_.init_batch(balloc_, cfg_.params.n_ubatch, false);
+      if (mctx->get_status() != memory_status::success) {
+        return r;
+      }
+      c.require(mctx->apply(), "probe: apply() failed");
+      c.require(write_kv(*mctx), "probe: cpy_k / cpy_v failed");
+      attn_context_i* a = mctx->attn();
+      c.require(a != nullptr, "probe: no attention view");
+      uint32_t strm = a->n_stream();
+      for (uint32_t s2 = 0; s2 < a->n_stream(); ++s2) {
+        if (!a->stream_tokens(s2).empty()) {
+          strm = s2;
+        }
+      }
+      c.require(strm < a->n_stream(), "probe: the token is in no stream");
+      std::vector<std::vector<float>> rows;
+      for (int32_t il = 0; il < static_cast<int32_t>(cfg_.spec.layers.size()); ++il) {
+        if (!a->has_layer(il)) {
+          continue;
+        }
+        const uint32_t n_kv = a->get_n_kv(il);
+        std::vector<float> mask(n_kv);
+        c.require(a->set_input_kq_mask(il, strm, mask.data(), n_kv, mask_flags{true, false}),
+                  "probe: set_input_kq_mask failed");
+        const tensor_view k = a->get_k(il, strm);
+        const tensor_view vv = a->get_v(il, strm);
+        c.require(k.data != nullptr && vv.data != nullptr && k.type == dtype::f32 &&
+                      vv.type == dtype::f32 && k.ne[2] >= n_kv && vv.ne[2] >= n_kv,
+                  "probe: get_k / get_v returned no f32 view of n_kv cells");
+        for (uint32_t j = 0; j < n_kv; ++j) {
+          if (mask[j] != 0.0F) {
+            continue;
+          }
+          if (il == 0) {
+            ++r.visible;
+          }
+          std::vector<float> row;
+          row.push_back(static_cast<float>(il));
+          for (const tensor_view* t : {&k, &vv}) {
+            for (int64_t h = 0; h < t->ne[1]; ++h) {
+              for (int64_t d = 0; d < t->ne[0]; ++d) {
+                row.push_back(read_f32(*t, d, h, j));
+              }
+            }
+          }
+          rows.push_back(std::move(row));
+        }
+      }
+      std::sort(rows.begin(), rows.end());
+      uint64_t h = 0xCBF29CE484222325ULL;
+      for (const auto& row : rows) {
+        for (const float x : row) {
+          uint32_t bits = 0;
+          std::memcpy(&bits, &x, sizeof(bits));
+          for (int b = 0; b < 4; ++b) {
+            h = (h ^ ((bits >> (8 * b)) & 0xFFU)) * 0x100000001B3ULL;
+          }
+        }
+      }
+      r.hash = h;
+      r.ok = true;
+    }
+    c.require(m_.seq_rm(s, p, -1), "probe: seq_rm of the probe token was refused");
+    return r;
+  }
+
+  /// init_update(test_shift) and apply(); returns the update status.
+  memory_status update(ctx& c) {
+    const shift_fn fn = &test_shift;
+    auto u = m_.init_update(&fn, false);
+    const memory_status st = u->get_status();
+    if (st == memory_status::success) {
+      c.require(u->apply(), "init_update: apply() failed");
+    }
+    return st;
+  }
+
+  batch_allocr& balloc() { return balloc_; }
+
+ private:
+  bool write_kv(memory_context_i& mctx) {
+    attn_context_i* a = mctx.attn();
+    if (a == nullptr) {
+      return true;  // no attention layers (recurrent)
+    }
+    const ubatch& ub = mctx.get_ubatch();
+    for (int32_t il = 0; il < static_cast<int32_t>(cfg_.spec.layers.size()); ++il) {
+      if (!a->has_layer(il)) {
+        continue;
+      }
+      for (const bool is_v : {false, true}) {
+        const uint32_t n_embd = is_v ? cfg_.spec.n_embd_v_gqa(il) : cfg_.spec.n_embd_k_gqa(il);
+        std::vector<float> rows(static_cast<size_t>(n_embd) * ub.n_tokens);
+        for (uint32_t t = 0; t < ub.n_tokens; ++t) {
+          for (uint32_t d = 0; d < n_embd; ++d) {
+            rows[static_cast<size_t>(t) * n_embd + d] =
+                kv_value(ub.seq_id[t][0], ub.pos[t], il, d, is_v);
+          }
+        }
+        const tensor_view v = tensor_view::contiguous(
+            rows.data(), dtype::f32, {static_cast<int64_t>(n_embd), ub.n_tokens, 1, 1});
+        if (!(is_v ? a->cpy_v(il, v) : a->cpy_k(il, v))) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  memory_i& m_;
+  const config& cfg_;
+  batch_allocr balloc_;
+};
+
+/// state_digest, or a skip if the target provides none.
+uint64_t digest_or_skip(ctx& c, const memory_i& m) {
+  try {
+    return m.state_digest();
+  } catch (const error& e) {
+    if (e.code() == errc::unsupported) {
+      c.skip(std::string("state_digest is not available: ") + e.what());
+    }
+    throw;
+  }
+}
+
+/// state_digest, or nullopt-like 0/false if the target provides none.
+bool try_digest(const memory_i& m, uint64_t* out) {
+  try {
+    *out = m.state_digest();
+    return true;
+  } catch (const error& e) {
+    if (e.code() == errc::unsupported) {
+      return false;
+    }
+    throw;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// C-01 fresh memory
+
+void c01(ctx& c, const target& t) {
+  for_each_layout(c, t, 2, 32, [&](memory_i& m, const config& cfg) {
+    for (seq_id_t s = 0; s < static_cast<seq_id_t>(cfg.params.n_seq_max); ++s) {
+      c.expect(m.seq_pos_min(s) == -1 && m.seq_pos_max(s) == -1,
+               "seq " + std::to_string(s) + " of a fresh memory is " + pos_str(m, s));
+    }
+    c.expect(m.get_breakdown().cells_used == 0, "a fresh memory has used cells");
+    c.expect(m.info().name == t.factory->name,
+             "info().name '" + m.info().name + "' != factory '" + t.factory->name + "'");
+    c.expect(m.info().kind == cfg.spec.classify(), "info().kind differs from the spec's class");
+    c.expect(m.can_seq_rm(-1, -1, -1), "can_seq_rm(-1, -1, -1) of a fresh memory is false");
+    check_inv(c, m, "creation");
+  });
+}
+
+// ---------------------------------------------------------------------------
+// C-02 positions after n tokens, per memory class
+
+void c02(ctx& c, const target& t) {
+  for_each_layout(c, t, 1, 32, [&](memory_i& m, const config& cfg) {
+    engine e(m, cfg);
+    e.must_decode(c, 0, 0, 10, 4);  // three ubatches
+    e.must_decode(c, 0, 10, 1);
+    e.must_decode(c, 0, 11, 3);
+    const pos_t n = 14;
+    const memory_info& info = m.info();
+    if (info.kind == memory_kind::recurrent || info.kind == memory_kind::hybrid) {
+      c.expect(m.seq_pos_min(0) == n - 1 && m.seq_pos_max(0) == n - 1,
+               "recurrent / hybrid after 14 tokens: " + pos_str(m, 0) + " (expected 13..13)");
+    } else {
+      c.expect(m.seq_pos_max(0) == n - 1, "pos_max after 14 tokens: " + pos_str(m, 0));
+      if (info.swa == swa_type::none) {
+        c.expect(m.seq_pos_min(0) == 0, "pos_min after 14 tokens: " + pos_str(m, 0));
+      } else {
+        c.expect(m.seq_pos_min(0) >= 0 && m.seq_pos_min(0) <= n - 1,
+                 "SWA pos_min after 14 tokens: " + pos_str(m, 0));
+      }
+    }
+    check_inv(c, m, "decode");
+  });
+}
+
+// ---------------------------------------------------------------------------
+// C-03 full seq_rm and clear
+
+void c03(ctx& c, const target& t) {
+  for_each_layout(c, t, 2, 32, [&](memory_i& m, const config& cfg) {
+    engine e(m, cfg);
+    e.must_decode(c, 0, 0, 6);
+    e.must_decode(c, 1, 0, 4);
+    c.expect(m.seq_rm(0, -1, -1), "seq_rm(0, -1, -1) refused");
+    c.expect(m.seq_pos_max(0) == -1, "seq 0 not empty after seq_rm(0, -1, -1): " + pos_str(m, 0));
+    c.expect(m.seq_pos_max(1) == 3, "seq_rm(0, -1, -1) changed seq 1: " + pos_str(m, 1));
+    check_inv(c, m, "seq_rm(0, -1, -1)");
+    e.must_decode(c, 0, 0, 2);
+    c.expect(m.seq_rm(-1, -1, -1), "seq_rm(-1, -1, -1) refused");
+    c.expect(m.seq_pos_max(0) == -1 && m.seq_pos_max(1) == -1,
+             "not empty after seq_rm(-1, -1, -1)");
+    c.expect(m.get_breakdown().cells_used == 0, "cells used after seq_rm(-1, -1, -1)");
+    check_inv(c, m, "seq_rm(-1, -1, -1)");
+    e.must_decode(c, 0, 0, 5);
+    e.must_decode(c, 1, 0, 5);
+    m.clear(false);
+    c.expect(m.seq_pos_max(0) == -1 && m.seq_pos_max(1) == -1, "not empty after clear(false)");
+    c.expect(m.get_breakdown().cells_used == 0, "cells used after clear(false)");
+    check_inv(c, m, "clear(false)");
+    e.must_decode(c, 1, 7, 3);  // an empty sequence may start anywhere
+    m.clear(true);
+    c.expect(m.seq_pos_max(1) == -1, "not empty after clear(true)");
+    check_inv(c, m, "clear(true)");
+    e.must_decode(c, 0, 0, 3);
+    c.expect(m.seq_pos_max(0) == 2, "decode after clear: " + pos_str(m, 0));
+  });
+}
+
+// ---------------------------------------------------------------------------
+// C-04 V1: init_batch changes nothing (state_digest)
+
+void c04(ctx& c, const target& t) {
+  for_each_layout(c, t, 2, 16, [&](memory_i& m, const config& cfg) {
+    engine e(m, cfg);
+    e.must_decode(c, 0, 0, 5);
+    e.must_decode(c, 1, 0, 3);
+    const uint64_t d0 = digest_or_skip(c, m);
+    {
+      std::vector<pos_t> pos{5, 6, 7, 8};
+      batch_view v;
+      v.n_tokens = 4;
+      v.pos = pos.data();
+      e.balloc().init(v, &m, cfg.params.n_seq_max, false);
+      auto mctx = m.init_batch(e.balloc(), cfg.params.n_ubatch, false);
+      c.expect(mctx->get_status() == memory_status::success, "init_batch of 4 tokens failed");
+      c.expect(m.state_digest() == d0, "init_batch without apply changed the state (V1)");
+    }
+    c.expect(m.state_digest() == d0, "destroying an unapplied context changed the state (V1)");
+    // no room: 12 more tokens do not fit into 16 cells
+    const memory_status st = e.decode_run(c, 0, 5, 12);
+    c.expect(st == memory_status::failed_prepare,
+             "12 tokens into a full cache: " + std::string(to_string(st)) +
+                 " (expected failed_prepare)");
+    c.expect(m.state_digest() == d0, "failed_prepare changed the state (V1)");
+    // invalid n_ubatch
+    expect_throws(c, errc::invalid_arg, "init_batch with n_ubatch > params.n_ubatch", [&] {
+      std::vector<pos_t> pos{5};
+      batch_view v;
+      v.n_tokens = 1;
+      v.pos = pos.data();
+      e.balloc().init(v, &m, cfg.params.n_seq_max, false);
+      static_cast<void>(m.init_batch(e.balloc(), cfg.params.n_ubatch + 1, false));
+    });
+    expect_throws(c, errc::invalid_arg, "init_batch with n_ubatch 0",
+                  [&] { static_cast<void>(m.init_batch(e.balloc(), 0, false)); });
+    c.expect(m.state_digest() == d0, "a refused init_batch changed the state (V1)");
+    check_inv(c, m, "V1 checks");
+  });
+}
+
+// ---------------------------------------------------------------------------
+// C-05 V2 / V3: seq_rm == can_seq_rm; refused or throwing ops change nothing
+
+std::set<pos_t> after_rm(const std::set<pos_t>& in, pos_t p0, pos_t p1) {
+  if (p0 < 0) {
+    p0 = 0;
+  }
+  if (p1 < 0) {
+    p1 = INT32_MAX;
+  }
+  std::set<pos_t> out;
+  for (const pos_t p : in) {
+    if (p < p0 || p >= p1) {
+      out.insert(p);
+    }
+  }
+  return out;
+}
+
+void c05(ctx& c, const target& t) {
+  struct rm_case {
+    seq_id_t s;
+    pos_t p0;
+    pos_t p1;
+  };
+  const std::vector<rm_case> cases = {{0, 3, -1}, {0, -1, 2},   {0, 2, 4}, {0, -1, -1},
+                                      {0, 7, 9},  {0, 12, 20},  {0, 5, 5}, {0, 6, 2},
+                                      {-1, 2, 6}, {-1, -1, -1}, {1, 0, 3}, {1, 4, -1}};
+  for_each_layout(c, t, 2, 32, [&](memory_i& /*unused*/, const config& cfg) {
+    bool digest = false;
+    for (const rm_case& rc : cases) {
+      auto mem = create_or_fail(c, t, cfg);
+      memory_i& m = *mem;
+      engine e(m, cfg);
+      e.must_decode(c, 0, 0, 8);
+      e.must_decode(c, 1, 0, 6);
+      uint64_t d0 = 0;
+      digest = try_digest(m, &d0);
+      const std::string what = "seq_rm" + range_str(rc.s, rc.p0, rc.p1);
+      const bool can = m.can_seq_rm(rc.s, rc.p0, rc.p1);
+      const bool did = m.seq_rm(rc.s, rc.p0, rc.p1);
+      c.expect(can == did, what + ": can_seq_rm " + std::to_string(can) + " != seq_rm " +
+                               std::to_string(did) + " (V3)");
+      uint64_t d1 = 0;
+      if (!did && digest && try_digest(m, &d1)) {
+        c.expect(d1 == d0, what + " returned false but changed the state (V2)");
+      }
+      if (did) {
+        std::set<pos_t> s0;
+        std::set<pos_t> s1;
+        for (pos_t p = 0; p < 8; ++p) {
+          s0.insert(p);
+        }
+        for (pos_t p = 0; p < 6; ++p) {
+          s1.insert(p);
+        }
+        if (rc.s == 0 || rc.s == -1) {
+          s0 = after_rm(s0, rc.p0, rc.p1);
+        }
+        if (rc.s == 1 || rc.s == -1) {
+          s1 = after_rm(s1, rc.p0, rc.p1);
+        }
+        const auto lo = [](const std::set<pos_t>& s) { return s.empty() ? -1 : *s.begin(); };
+        const auto hi = [](const std::set<pos_t>& s) { return s.empty() ? -1 : *s.rbegin(); };
+        if (m.info().kind == memory_kind::attention && m.info().swa == swa_type::none) {
+          c.expect(m.seq_pos_min(0) == lo(s0) && m.seq_pos_max(0) == hi(s0),
+                   what + ": seq 0 is " + pos_str(m, 0));
+          c.expect(m.seq_pos_min(1) == lo(s1) && m.seq_pos_max(1) == hi(s1),
+                   what + ": seq 1 is " + pos_str(m, 1));
+        }
+      }
+      check_inv(c, m, what);
+    }
+    // operations that throw leave the state unchanged (V2)
+    auto mem = create_or_fail(c, t, cfg);
+    memory_i& m = *mem;
+    engine e(m, cfg);
+    e.must_decode(c, 0, 0, 8);
+    e.must_decode(c, 1, 0, 6);
+    uint64_t d0 = 0;
+    if (!try_digest(m, &d0)) {
+      c.note("V2 for throwing operations not checked: no state_digest");
+      return;
+    }
+    const auto unchanged = [&](const std::string& what, const std::function<void()>& op) {
+      try {
+        op();
+      } catch (const error& /*e*/) {
+        c.expect(m.state_digest() == d0, what + " threw but changed the state (V2)");
+        check_inv(c, m, what);
+        return;
+      }
+      d0 = m.state_digest();  // the operation succeeded: new reference
+    };
+    unchanged("seq_keep(99)", [&] { m.seq_keep(99); });
+    unchanged("seq_rm(-2, 0, 1)", [&] { static_cast<void>(m.seq_rm(-2, 0, 1)); });
+    if (has(t, BABE_KV_CAP_SEQ_CP)) {
+      unchanged("seq_cp(0, 99)", [&] { m.seq_cp(0, 99, -1, -1); });
+      unchanged("seq_cp(0, 1, 2, 4)", [&] { m.seq_cp(0, 1, 2, 4); });
+    }
+    if (has(t, BABE_KV_CAP_SEQ_ADD)) {
+      unchanged("seq_add(99, ...)", [&] { m.seq_add(99, 0, -1, 2); });
+      unchanged("seq_div(0, 0, -1, 0)", [&] { m.seq_div(0, 0, -1, 0); });
+    } else {
+      unchanged("seq_add without CAP_SEQ_ADD", [&] { m.seq_add(0, 0, -1, 2); });
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// C-06 invalid sequence ids: an error, no crash
+
+void c06(ctx& c, const target& t) {
+  for_each_layout(c, t, 2, 32, [&](memory_i& m, const config& cfg) {
+    engine e(m, cfg);
+    e.must_decode(c, 0, 0, 4);
+    const auto n = static_cast<seq_id_t>(cfg.params.n_seq_max);
+    for (const seq_id_t s : {n, n + 5, seq_id_t{-2}, seq_id_t{BABE_KV_MAX_SEQ}}) {
+      const std::string id = "(" + std::to_string(s) + ")";
+      expect_throws(c, errc::invalid_arg, "seq_rm" + id,
+                    [&] { static_cast<void>(m.seq_rm(s, 0, -1)); });
+      expect_throws(c, errc::invalid_arg, "can_seq_rm" + id,
+                    [&] { static_cast<void>(m.can_seq_rm(s, 0, -1)); });
+      expect_throws(c, errc::invalid_arg, "seq_keep" + id, [&] { m.seq_keep(s); });
+      expect_throws(c, errc::invalid_arg, "seq_pos_min" + id,
+                    [&] { static_cast<void>(m.seq_pos_min(s)); });
+      expect_throws(c, errc::invalid_arg, "seq_pos_max" + id,
+                    [&] { static_cast<void>(m.seq_pos_max(s)); });
+      if (has(t, BABE_KV_CAP_SEQ_CP)) {
+        expect_throws(c, errc::invalid_arg, "seq_cp(0, " + std::to_string(s) + ")",
+                      [&] { m.seq_cp(0, s, -1, -1); });
+        expect_throws(c, errc::invalid_arg, "seq_cp(" + std::to_string(s) + ", 0)",
+                      [&] { m.seq_cp(s, 0, -1, -1); });
+      }
+      if (has(t, BABE_KV_CAP_SEQ_ADD)) {
+        expect_throws(c, errc::invalid_arg, "seq_add" + id, [&] { m.seq_add(s, 0, -1, 1); });
+        expect_throws(c, errc::invalid_arg, "seq_div" + id, [&] { m.seq_div(s, 0, -1, 2); });
+      }
+      expect_throws(c, errc::invalid_batch, "batch with seq " + std::to_string(s),
+                    [&] { static_cast<void>(e.decode_run(c, s, 0, 1)); });
+    }
+    expect_throws(c, errc::invalid_arg, "seq_pos_min(-1)",
+                  [&] { static_cast<void>(m.seq_pos_min(-1)); });
+    check_inv(c, m, "invalid ids");
+    c.expect(m.seq_pos_max(0) == 3, "invalid ids changed seq 0: " + pos_str(m, 0));
+    e.must_decode(c, 0, 4, 2);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// C-07 seq_keep: unified and per stream
+
+void c07(ctx& c, const target& t) {
+  for_each_layout(c, t, 3, 32, [&](memory_i& m, const config& cfg) {
+    engine e(m, cfg);
+    e.must_decode(c, 0, 0, 4);
+    e.must_decode(c, 1, 0, 3);
+    e.must_decode(c, 2, 0, 2);
+    m.seq_keep(0);
+    check_inv(c, m, "seq_keep(0)");
+    c.expect(m.seq_pos_min(0) == 0 && m.seq_pos_max(0) == 3, "seq_keep(0) changed seq 0");
+    if (cfg.params.unified) {
+      c.expect(m.seq_pos_max(1) == -1 && m.seq_pos_max(2) == -1,
+               "unified: seq_keep(0) kept other sequences: seq 1 " + pos_str(m, 1) + ", seq 2 " +
+                   pos_str(m, 2));
+      c.expect(m.get_breakdown().cells_used == 4, "unified: cells used after seq_keep(0)");
+      if (has(t, BABE_KV_CAP_SEQ_CP)) {
+        m.seq_cp(0, 1, -1, -1);
+        m.seq_keep(1);
+        check_inv(c, m, "seq_cp(0, 1) + seq_keep(1)");
+        c.expect(m.seq_pos_max(0) == -1, "seq_keep(1) kept seq 0 of shared cells");
+        c.expect(m.seq_pos_min(1) == 0 && m.seq_pos_max(1) == 3,
+                 "seq_keep(1) lost shared cells: " + pos_str(m, 1));
+        c.expect(m.get_breakdown().cells_used == 4, "seq_keep(1) freed shared cells");
+      }
+    } else {
+      // stream scope (llama.cpp): only the stream of seq 0 is affected
+      c.expect(m.seq_pos_max(1) == 2 && m.seq_pos_max(2) == 1,
+               "multi-stream: seq_keep(0) changed other streams: seq 1 " + pos_str(m, 1) +
+                   ", seq 2 " + pos_str(m, 2));
+      c.expect(m.get_breakdown().cells_used == 9, "multi-stream: cells used after seq_keep(0)");
+    }
+    e.must_decode(c, 0, 4, 1);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// C-08 equivalence oracle (shortened P-EQ-1): toy transformer
+
+float max_err(const std::vector<float>& a, const std::vector<float>& b) {
+  if (a.size() != b.size()) {
+    return INFINITY;
+  }
+  float m = 0.0F;
+  for (size_t i = 0; i < a.size(); ++i) {
+    const float d = std::fabs(a[i] - b[i]);
+    m = std::isnan(d) ? INFINITY : std::max(m, d);
+  }
+  return m;
+}
+
+void c08(ctx& c, const target& t) {
+  ref::toy_config tc;
+  tc.seed = 7;
+  const ref::toy_transformer toy(tc);
+  config cfg;
+  cfg.spec = toy.spec();
+  cfg.params.kv_size = 64;
+  cfg.params.n_seq_max = 1;
+  cfg.params.n_ubatch = 8;
+  cfg.params.type_k = dtype::f32;
+  cfg.params.type_v = dtype::f32;
+  cfg.name = "toy transformer";
+  std::string why;
+  auto mem = create(t, cfg, &why);
+  if (!mem) {
+    c.skip(why);
+  }
+  memory_i& m = *mem;
+  constexpr int n = 24;
+  std::vector<int32_t> ids;
+  for (int i = 0; i < n; ++i) {
+    ids.push_back((i * 7 + 3) % static_cast<int32_t>(tc.n_vocab));
+  }
+  const auto full = toy.forward_full(ids);
+  const float tol = 1e-5F;
+  batch_allocr balloc;
+  ref::toy_run_options opt;
+  opt.n_ubatch = 8;
+  const auto run = [&](int from, int to, const char* what) {
+    std::vector<ref::toy_token> batch;
+    for (int i = from; i < to; ++i) {
+      batch.push_back(ref::toy_token{ids[static_cast<size_t>(i)], i, {0}, true});
+    }
+    const ref::toy_decode_result r = toy.decode(m, balloc, batch, opt);
+    c.require(r.status == memory_status::success,
+              std::string(what) + ": decode returned " + std::string(to_string(r.status)));
+    for (int i = from; i < to; ++i) {
+      const float err = max_err(r.out[static_cast<size_t>(i - from)], full[static_cast<size_t>(i)]);
+      c.expect(err <= tol, std::string(what) + ": token " + std::to_string(i) + " differs from " +
+                               "forward_full by " + std::to_string(err));
+    }
+  };
+  run(0, 16, "prompt of 16 tokens");
+  for (int i = 16; i < n; ++i) {
+    run(i, i + 1, "single-token decode");
+  }
+  c.require(m.seq_rm(0, 12, -1), "seq_rm(0, 12, -1) refused");
+  run(12, n, "prompt cache: recompute from 12");
+  check_inv(c, m, "toy decode");
+}
+
+// ---------------------------------------------------------------------------
+// C-09 seq_add / K-shift capabilities
+
+void c09(ctx& c, const target& t) {
+  for_each_layout(c, t, 1, 32, [&](memory_i& m, const config& cfg) {
+    engine e(m, cfg);
+    e.must_decode(c, 0, 0, 8);
+    if (!has(t, BABE_KV_CAP_SEQ_ADD)) {
+      expect_throws(c, errc::unsupported, "seq_add without CAP_SEQ_ADD",
+                    [&] { m.seq_add(0, 4, -1, 3); });
+      expect_throws(c, errc::unsupported, "seq_div without CAP_SEQ_ADD",
+                    [&] { m.seq_div(0, 0, -1, 2); });
+      if (!has(t, BABE_KV_CAP_SHIFT)) {
+        c.expect(e.update(c) == memory_status::no_update,
+                 "init_update without CAP_SHIFT is not no_update");
+      }
+      c.note("seq_add / seq_div not supported (no CAP_SEQ_ADD)");
+      return;
+    }
+    const bool can = m.get_can_shift();
+    m.seq_add(0, 4, -1, 3);
+    c.expect(m.seq_pos_min(0) == 0 && m.seq_pos_max(0) == 10,
+             "seq_add(0, 4, -1, 3) of 0..7: " + pos_str(m, 0));
+    check_inv(c, m, "seq_add");
+    const memory_status st = e.update(c);
+    if (m.info().kind == memory_kind::recurrent) {
+      c.expect(st == memory_status::no_update,
+               "recurrent: init_update is " + std::string(to_string(st)));
+      return;
+    }
+    if (!can) {
+      c.expect(st == memory_status::failed_compute, "get_can_shift() == false: init_update is " +
+                                                        std::string(to_string(st)) +
+                                                        " (expected failed_compute)");
+      return;
+    }
+    c.expect(st == memory_status::success,
+             "init_update after seq_add: " + std::string(to_string(st)) + " (expected success)");
+    c.expect(e.update(c) == memory_status::no_update, "second init_update is not no_update");
+    e.must_decode(c, 0, 11, 1);
+    m.seq_div(0, 0, -1, 2);
+    c.expect(m.seq_pos_max(0) == 5, "seq_div(0, 0, -1, 2) of 0..11: " + pos_str(m, 0));
+    c.expect(e.update(c) == memory_status::success, "init_update after seq_div");
+    check_inv(c, m, "seq_div");
+  });
+}
+
+// ---------------------------------------------------------------------------
+// C-11 breakdown == estimate_bytes
+
+void c11(ctx& c, const target& t) {
+  for_each_layout(c, t, 2, 32, [&](memory_i& m, const config& cfg) {
+    const memory_breakdown b = m.get_breakdown();
+    const uint64_t total = b.k_bytes + b.v_bytes + b.r_bytes + b.s_bytes;
+    const uint64_t est = cfg.spec.estimate_bytes(cfg.params);
+    c.expect(total == est, "breakdown " + std::to_string(total) + " bytes != estimate_bytes " +
+                               std::to_string(est));
+    c.expect(b.cells_used == 0, "cells used in a fresh memory");
+    engine e(m, cfg);
+    e.must_decode(c, 0, 0, 5);
+    e.must_decode(c, 1, 0, 2);
+    c.expect(m.get_breakdown().cells_used == 7,
+             "cells used after 7 tokens: " + std::to_string(m.get_breakdown().cells_used));
+    const memory_breakdown b2 = m.get_breakdown();
+    c.expect(b2.k_bytes + b2.v_bytes + b2.r_bytes + b2.s_bytes == total,
+             "the byte count changed after a decode");
+  });
+}
+
+// ---------------------------------------------------------------------------
+// C-12 isolation: operations on A change nothing B can see
+
+void c12(ctx& c, const target& t) {
+  for_each_layout(c, t, 3, 48, [&](memory_i& m, const config& cfg) {
+    engine e(m, cfg);
+    const seq_id_t a = 0;
+    const seq_id_t b = 1;
+    e.must_decode(c, a, 0, 6);
+    e.must_decode(c, b, 0, 6);
+    const auto ref = e.probe(c, b);
+    c.require(ref.ok, "probe of B failed");
+    c.expect(ref.visible == 7,
+             "probe of B sees " + std::to_string(ref.visible) + " cells (expected 6 + itself)");
+    const auto same = [&](const std::string& after) {
+      const auto p = e.probe(c, b);
+      c.expect(p.ok && p.visible == ref.visible && p.hash == ref.hash,
+               "after " + after + " B sees other cells or bytes (visible " +
+                   std::to_string(p.visible) + ")");
+      c.expect(m.seq_pos_min(b) == 0 && m.seq_pos_max(b) == 5,
+               "after " + after + " B is " + pos_str(m, b));
+      check_inv(c, m, after);
+    };
+    c.expect(m.seq_rm(a, 2, 4), "seq_rm(A, 2, 4) refused");
+    same("seq_rm(A, 2, 4)");
+    e.must_decode(c, a, 6, 4);
+    same("decode of A");
+    if (has(t, BABE_KV_CAP_SEQ_CP)) {
+      m.seq_cp(a, 2, -1, -1);
+      same("seq_cp(A, C)");
+      e.must_decode(c, 2, m.seq_pos_max(2) + 1, 2);
+      same("decode of the copy C");
+    }
+    if (has(t, BABE_KV_CAP_SEQ_ADD) && m.get_can_shift()) {
+      if (has(t, BABE_KV_CAP_SEQ_CP)) {
+        c.expect(m.seq_rm(2, -1, -1), "seq_rm(C) refused");  // A's cells unshared
+      }
+      m.seq_add(a, 0, -1, 5);
+      c.expect(e.update(c) == memory_status::success, "init_update after seq_add(A)");
+      same("seq_add(A) + K-shift");
+    }
+    m.seq_keep(b);
+    c.expect(m.seq_pos_max(b) == 5, "seq_keep(B) changed B");
+    same("seq_keep(B)");
+    c.expect(m.seq_rm(a, -1, -1), "seq_rm(A, -1, -1) refused");
+    same("seq_rm(A, -1, -1)");
+  });
+}
+
+// ---------------------------------------------------------------------------
+// C-13 model-based operations
+
+class splitmix {
+ public:
+  explicit splitmix(uint64_t seed) : s_(seed) {}
+  uint64_t next() {
+    uint64_t z = (s_ += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31U);
+  }
+  uint32_t below(uint32_t n) { return n == 0 ? 0 : static_cast<uint32_t>(next() % n); }
+
+ private:
+  uint64_t s_;
+};
+
+/// Cells of a KV memory without SWA, modelled without their placement: a
+/// list of (position, owners) per stream.
+class kv_model {
+ public:
+  kv_model(bool unified, uint32_t n_seq_max, uint32_t kv_size)
+      : unified_(unified), kv_size_(kv_size), streams_(unified ? 1 : n_seq_max) {}
+
+  struct cell {
+    pos_t pos;
+    std::set<seq_id_t> seqs;
+  };
+
+  [[nodiscard]] uint32_t stream_of(seq_id_t s) const {
+    return unified_ ? 0U : static_cast<uint32_t>(s);
+  }
+  [[nodiscard]] uint32_t free_in(seq_id_t s) const {
+    return kv_size_ - static_cast<uint32_t>(streams_[stream_of(s)].size());
+  }
+  [[nodiscard]] std::vector<pos_t> positions(seq_id_t s) const {
+    std::vector<pos_t> v;
+    for (const cell& c : streams_[stream_of(s)]) {
+      if (c.seqs.contains(s)) {
+        v.push_back(c.pos);
+      }
+    }
+    std::sort(v.begin(), v.end());
+    return v;
+  }
+  [[nodiscard]] pos_t pmin(seq_id_t s) const {
+    const auto v = positions(s);
+    return v.empty() ? -1 : v.front();
+  }
+  [[nodiscard]] pos_t pmax(seq_id_t s) const {
+    const auto v = positions(s);
+    return v.empty() ? -1 : v.back();
+  }
+  [[nodiscard]] uint32_t used() const {
+    size_t n = 0;
+    for (const auto& st : streams_) {
+      n += st.size();
+    }
+    return static_cast<uint32_t>(n);
+  }
+
+  void add(seq_id_t s, pos_t p0, uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) {
+      streams_[stream_of(s)].push_back(cell{p0 + static_cast<pos_t>(i), {s}});
+    }
+  }
+  void rm(seq_id_t s, pos_t p0, pos_t p1) {
+    norm(p0, p1);
+    for (uint32_t st = 0; st < streams_.size(); ++st) {
+      if (s >= 0 && st != stream_of(s)) {
+        continue;
+      }
+      auto& cells = streams_[st];
+      for (cell& c : cells) {
+        if (c.pos >= p0 && c.pos < p1) {
+          if (s < 0) {
+            c.seqs.clear();
+          } else {
+            c.seqs.erase(s);
+          }
+        }
+      }
+      prune(cells);
+    }
+  }
+  void cp(seq_id_t src, seq_id_t dst, pos_t p0, pos_t p1) {
+    if (src == dst) {
+      return;
+    }
+    if (stream_of(src) == stream_of(dst)) {
+      rm(dst, p0, p1);
+      norm(p0, p1);
+      for (cell& c : streams_[stream_of(src)]) {
+        if (c.pos >= p0 && c.pos < p1 && c.seqs.contains(src)) {
+          c.seqs.insert(dst);
+        }
+      }
+      return;
+    }
+    std::vector<cell> copy;
+    for (const cell& c : streams_[stream_of(src)]) {
+      if (c.seqs.contains(src)) {
+        copy.push_back(cell{c.pos, {dst}});
+      }
+    }
+    streams_[stream_of(dst)] = std::move(copy);
+  }
+  void keep(seq_id_t s) {
+    auto& cells = streams_[stream_of(s)];
+    for (cell& c : cells) {
+      if (c.seqs.contains(s)) {
+        c.seqs = {s};
+      } else {
+        c.seqs.clear();
+      }
+    }
+    prune(cells);
+  }
+  /// true if a cell of s with a position in [p0, p1) has another owner
+  [[nodiscard]] bool shared(seq_id_t s, pos_t p0, pos_t p1) const {
+    norm(p0, p1);
+    for (const cell& c : streams_[stream_of(s)]) {
+      if (c.pos >= p0 && c.pos < p1 && c.seqs.contains(s) && c.seqs.size() > 1) {
+        return true;
+      }
+    }
+    return false;
+  }
+  void shift(seq_id_t s, pos_t p0, pos_t p1, pos_t d) {
+    norm(p0, p1);
+    auto& cells = streams_[stream_of(s)];
+    for (cell& c : cells) {
+      if (c.pos >= p0 && c.pos < p1 && c.seqs.contains(s)) {
+        c.pos += d;
+        if (c.pos < 0) {
+          c.seqs.clear();
+        }
+      }
+    }
+    prune(cells);
+  }
+  void clear() {
+    for (auto& st : streams_) {
+      st.clear();
+    }
+  }
+
+ private:
+  static void norm(pos_t& p0, pos_t& p1) {
+    if (p0 < 0) {
+      p0 = 0;
+    }
+    if (p1 < 0) {
+      p1 = INT32_MAX;
+    }
+  }
+  static void prune(std::vector<cell>& cells) {
+    std::erase_if(cells, [](const cell& c) { return c.seqs.empty(); });
+  }
+
+  bool unified_;
+  uint32_t kv_size_;
+  std::vector<std::vector<cell>> streams_;
+};
+
+void c13(ctx& c, const target& t) {
+  const uint32_t n_ops = model_ops();
+  for_each_layout(c, t, 3, 16, [&](memory_i& m, const config& cfg) {
+    if (m.info().kind != memory_kind::attention || m.info().swa != swa_type::none) {
+      c.skip(
+          "the C-13 model covers attention memories without SWA (iSWA, recurrent and "
+          "hybrid models follow with M8-M10)");
+    }
+    engine e(m, cfg);
+    const auto n_seq = cfg.params.n_seq_max;
+    kv_model model(cfg.params.unified, n_seq, cfg.params.kv_size);
+    splitmix rng(0xC013ULL + (cfg.params.unified ? 1U : 0U));
+    const bool can_cp = has(t, BABE_KV_CAP_SEQ_CP);
+    const bool can_add = has(t, BABE_KV_CAP_SEQ_ADD) && m.get_can_shift();
+    uint64_t ok_decodes = 0;
+    for (uint32_t i = 0; i < n_ops; ++i) {
+      const std::string at = "op #" + std::to_string(i) + " ";
+      const uint32_t w = rng.below(100);
+      const auto s = static_cast<seq_id_t>(rng.below(n_seq));
+      std::string what;
+      if (w < 45) {
+        uint32_t n = 1 + rng.below(6);
+        const uint32_t free = model.free_in(s);
+        if (free < 8 && rng.below(3) == 0) {
+          n = std::max(free + rng.below(2), 1U);  // the capacity boundary: fits / one too many
+        }
+        const pos_t p0 = model.pmax(s) + 1;
+        what = "decode seq " + std::to_string(s) + " at " + std::to_string(p0) + " +" +
+               std::to_string(n);
+        const bool fits = model.free_in(s) >= n;
+        const memory_status st = e.decode_run(c, s, p0, n);
+        c.require(st == (fits ? memory_status::success : memory_status::failed_prepare),
+                  at + what + ": " + std::string(to_string(st)) + " with " +
+                      std::to_string(model.free_in(s)) + " free cells in the stream");
+        if (fits) {
+          model.add(s, p0, n);
+          ++ok_decodes;
+        }
+      } else if (w < 65) {
+        const seq_id_t rs = rng.below(8) == 0 ? -1 : s;
+        const pos_t top = std::max<pos_t>(model.pmax(std::max(rs, 0)), 0) + 2;
+        const pos_t p0 =
+            rng.below(4) == 0 ? -1 : static_cast<pos_t>(rng.below(static_cast<uint32_t>(top)));
+        const pos_t p1 =
+            rng.below(3) == 0 ? -1 : std::max<pos_t>(p0, 0) + 1 + static_cast<pos_t>(rng.below(5));
+        what = "seq_rm" + range_str(rs, p0, p1);
+        const bool can = m.can_seq_rm(rs, p0, p1);
+        const bool did = m.seq_rm(rs, p0, p1);
+        c.require(can && did, at + what + ": refused (can " + std::to_string(can) + ")");
+        model.rm(rs, p0, p1);
+      } else if (w < 75 && can_cp) {
+        auto dst = static_cast<seq_id_t>(rng.below(n_seq));
+        if (dst == s) {
+          dst = static_cast<seq_id_t>((static_cast<uint32_t>(s) + 1U) % n_seq);
+        }
+        pos_t p0 = -1;
+        pos_t p1 = -1;
+        if (cfg.params.unified && rng.below(2) == 0) {
+          p0 = static_cast<pos_t>(rng.below(static_cast<uint32_t>(model.pmax(s) + 2)));
+          p1 = p0 + 1 + static_cast<pos_t>(rng.below(6));
+        }
+        what = "seq_cp(" + std::to_string(s) + ", " + std::to_string(dst) + ", " +
+               std::to_string(p0) + ", " + std::to_string(p1) + ")";
+        m.seq_cp(s, dst, p0, p1);
+        model.cp(s, dst, p0, p1);
+      } else if (w < 79) {
+        what = "seq_keep(" + std::to_string(s) + ")";
+        m.seq_keep(s);
+        model.keep(s);
+      } else if (w < 92 && can_add && model.pmax(s) >= 0) {
+        const auto pos = model.positions(s);
+        const pos_t p0 = pos[rng.below(static_cast<uint32_t>(pos.size()))];
+        pos_t d = 1 + static_cast<pos_t>(rng.below(3));
+        if (rng.below(2) == 0) {
+          // a negative shift only where it cannot merge positions
+          bool clash = false;
+          for (const pos_t p : pos) {
+            clash = clash || (p < p0 && p >= p0 - d);
+          }
+          d = clash ? d : -d;
+        }
+        what = "seq_add" + range_str(s, p0, -1) + " by " + std::to_string(d);
+        if (model.shared(s, p0, -1)) {
+          expect_throws(c, errc::unsupported, at + what + " on shared cells",
+                        [&] { m.seq_add(s, p0, -1, d); });
+        } else {
+          m.seq_add(s, p0, -1, d);
+          model.shift(s, p0, -1, d);
+          const memory_status st = e.update(c);
+          c.require(st == memory_status::success,
+                    at + what + ": init_update returned " + std::string(to_string(st)));
+        }
+      } else if (w < 93) {
+        what = "clear";
+        m.clear(rng.below(2) == 0);
+        model.clear();
+      } else {
+        what = "probe";
+        for (seq_id_t q = 0; q < static_cast<seq_id_t>(n_seq); ++q) {
+          if (model.free_in(q) == 0) {
+            continue;
+          }
+          const auto p = e.probe(c, q);
+          const auto expect = static_cast<uint32_t>(model.positions(q).size()) + 1U;
+          c.require(p.ok && p.visible == expect, at + "probe of seq " + std::to_string(q) +
+                                                     " sees " + std::to_string(p.visible) +
+                                                     " cells (model: " + std::to_string(expect) +
+                                                     ")");
+        }
+      }
+      for (seq_id_t q = 0; q < static_cast<seq_id_t>(n_seq); ++q) {
+        c.require(m.seq_pos_min(q) == model.pmin(q) && m.seq_pos_max(q) == model.pmax(q),
+                  at + "after " + what + ": seq " + std::to_string(q) + " is " + pos_str(m, q) +
+                      ", model " + std::to_string(model.pmin(q)) + ".." +
+                      std::to_string(model.pmax(q)));
+      }
+      c.require(m.get_breakdown().cells_used == model.used(),
+                at + "after " + what + ": " + std::to_string(m.get_breakdown().cells_used) +
+                    " cells used, model " + std::to_string(model.used()));
+      try {
+        m.check_invariants();
+      } catch (const std::exception& ex) {
+        c.require(false, at + "after " + what + ": invariants: " + ex.what());
+      }
+    }
+    c.expect(ok_decodes > n_ops / 10, "too few successful decodes (" + std::to_string(ok_decodes) +
+                                          "): the run did no work");
+  });
+}
+
+// ---------------------------------------------------------------------------
+// C-14 V5: a pending shift blocks init_batch and state_write
+
+void c14(ctx& c, const target& t) {
+  if (!has(t, BABE_KV_CAP_SEQ_ADD) || !has(t, BABE_KV_CAP_SHIFT)) {
+    c.skip("needs CAP_SEQ_ADD and CAP_SHIFT");
+  }
+  for_each_layout(c, t, 1, 32, [&](memory_i& m, const config& cfg) {
+    if (!m.get_can_shift()) {
+      c.skip("get_can_shift() is false");
+    }
+    engine e(m, cfg);
+    e.must_decode(c, 0, 0, 6);
+    m.seq_add(0, 2, -1, 2);
+    uint64_t d0 = 0;
+    const bool digest = try_digest(m, &d0);
+    const memory_status st = e.decode_run(c, 0, 8, 1);
+    c.expect(st == memory_status::failed_prepare,
+             "init_batch with a pending shift: " + std::string(to_string(st)) +
+                 " (expected failed_prepare)");
+    uint64_t d1 = 0;
+    if (digest && try_digest(m, &d1)) {
+      c.expect(d1 == d0, "the blocked init_batch changed the state");
+    }
+    if (has(t, BABE_KV_CAP_STATE_IO)) {
+      expect_throws(c, errc::pending_update, "state_write with a pending shift", [&] {
+        buffer_writer w;
+        m.state_write(w);
+      });
+    } else {
+      c.note("state_write part not checked: no CAP_STATE_IO (M7)");
+    }
+    c.expect(e.update(c) == memory_status::success, "init_update with a pending shift");
+    e.must_decode(c, 0, 8, 1);
+    check_inv(c, m, "K-shift");
+  });
+}
+
+void c10(ctx& c, const target& /*t*/) {
+  c.skip("state roundtrip: the state format and state I/O arrive with M7");
+}
+
+// ---------------------------------------------------------------------------
+
+struct entry {
+  check_info info;
+  void (*fn)(ctx&, const target&);
+};
+
+const std::vector<entry>& registry() {
+  static const std::vector<entry> all = {
+      {{"C-01", "fresh memory"}, &c01},
+      {{"C-02", "positions after n tokens"}, &c02},
+      {{"C-03", "full seq_rm and clear"}, &c03},
+      {{"C-04", "V1: init_batch changes nothing"}, &c04},
+      {{"C-05", "V2/V3: seq_rm == can_seq_rm, failures change nothing"}, &c05},
+      {{"C-06", "invalid sequence ids"}, &c06},
+      {{"C-07", "seq_keep (unified and stream scope)"}, &c07},
+      {{"C-08", "equivalence oracle (toy transformer)"}, &c08},
+      {{"C-09", "seq_add / K-shift capabilities"}, &c09},
+      {{"C-10", "state roundtrip"}, &c10},
+      {{"C-11", "breakdown == estimate_bytes"}, &c11},
+      {{"C-12", "isolation of sequences"}, &c12},
+      {{"C-13", "model-based operations"}, &c13},
+      {{"C-14", "V5: pending shift blocks init_batch and state_write"}, &c14},
+  };
+  return all;
+}
+
+}  // namespace
+
+const std::vector<check_info>& checks() {
+  static const std::vector<check_info> infos = [] {
+    std::vector<check_info> v;
+    for (const entry& e : registry()) {
+      v.push_back(e.info);
+    }
+    return v;
+  }();
+  return infos;
+}
+
+check_result run_check(std::string_view id, const target& t) {
+  check_result r;
+  r.id = std::string(id);
+  const entry* found = nullptr;
+  for (const entry& e : registry()) {
+    if (e.info.id == id) {
+      found = &e;
+    }
+  }
+  if (found == nullptr) {
+    r.result = verdict::fail;
+    r.failures.push_back("unknown check id");
+    return r;
+  }
+  r.title = found->info.title;
+  if (!t.factory) {
+    r.result = verdict::fail;
+    r.failures.push_back("target without factory");
+    return r;
+  }
+  ctx c;
+  try {
+    found->fn(c, t);
+  } catch (const skip_signal& s) {
+    r.skip_reason = s.why;
+    if (c.failures.empty()) {
+      r.result = verdict::skip;
+      r.notes = std::move(c.notes);
+      return r;
+    }
+  } catch (const abort_signal&) {  // NOLINT(bugprone-empty-catch): the failure is recorded
+  } catch (const std::exception& e) {
+    c.failures.push_back(c.prefix + "unexpected exception: " + e.what());
+  } catch (...) {
+    c.failures.push_back(c.prefix + "unexpected non-standard exception");
+  }
+  r.failures = std::move(c.failures);
+  r.notes = std::move(c.notes);
+  r.result = r.failures.empty() ? verdict::pass : verdict::fail;
+  return r;
+}
+
+std::vector<check_result> run_all(const target& t, std::string_view filter) {
+  std::vector<check_result> out;
+  for (const entry& e : registry()) {
+    if (e.info.id.starts_with(filter)) {
+      out.push_back(run_check(e.info.id, t));
+    }
+  }
+  return out;
+}
+
+}  // namespace babe::kv::conformance

@@ -1,13 +1,18 @@
 # Core library babe_kv (docs/plan.md sections 3 and 14).
 #
-#   babe_kv             static or shared (BABE_KV_SHARED); the C facade joins in M6 part B
+#   babe_kv             static or shared (BABE_KV_SHARED); contains the C facade
+#                       (include/babe_kv/c/babe_kv_host.h)
 #   babe_kv_static_pic  always static + PIC with BABE_KV_STATIC_DEFINE; for plugins
 #   babe_kv_plugin_sdk  INTERFACE (babe_kv::plugin_sdk): header-only SDK + babe_kv_static_pic
+#   babe_kv_c_abi       INTERFACE (babe_kv::c_abi): the C ABI headers, for C plugins
+#   babe_kv_host        shared library that exports only the C facade (babe_kv_*),
+#                       for ctypes (tests/python) and other C hosts
 
 include(GenerateExportHeader)
 
 set(BABE_KV_CORE_SOURCES
   batch/batch_allocr.cpp
+  cfacade/host.cpp
   core/allocator.cpp
   core/buffer.cpp
   core/dtype.cpp
@@ -78,3 +83,33 @@ add_library(babe_kv::plugin_sdk ALIAS babe_kv_plugin_sdk)
 set_target_properties(babe_kv_plugin_sdk PROPERTIES EXPORT_NAME plugin_sdk)
 target_link_libraries(babe_kv_plugin_sdk INTERFACE babe_kv_static_pic)
 target_compile_features(babe_kv_plugin_sdk INTERFACE cxx_std_20)
+
+# C ABI headers only (babe_kv::c_abi): for plugins written in C
+# (babe_kv_add_plugin(... C_ONLY ...)), no C++ core.
+add_library(babe_kv_c_abi INTERFACE)
+add_library(babe_kv::c_abi ALIAS babe_kv_c_abi)
+set_target_properties(babe_kv_c_abi PROPERTIES EXPORT_NAME c_abi)
+target_include_directories(babe_kv_c_abi INTERFACE
+  "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
+  "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+target_compile_features(babe_kv_c_abi INTERFACE c_std_11)
+
+# babe_kv_host (libbabe_kv_host.so): the C facade as a self-contained shared
+# library over the static PIC core. Only the facade functions are exported
+# (version script cmake/host.version.map); the C++ core stays hidden.
+add_library(babe_kv_host SHARED cfacade/host.cpp)
+add_library(babe_kv::babe_kv_host ALIAS babe_kv_host)
+target_link_libraries(babe_kv_host PRIVATE babe_kv_static_pic ${CMAKE_DL_LIBS})
+babe_kv_set_warnings(babe_kv_host)
+set(BABE_KV_HOST_VERSION_MAP "${PROJECT_SOURCE_DIR}/cmake/host.version.map")
+set_target_properties(babe_kv_host PROPERTIES
+  VERSION ${PROJECT_VERSION}
+  SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}
+  LINK_DEPENDS "${BABE_KV_HOST_VERSION_MAP}")
+target_link_options(babe_kv_host PRIVATE
+  "LINKER:--version-script=${BABE_KV_HOST_VERSION_MAP}"
+  "LINKER:--exclude-libs,ALL")
+_babe_kv_plugin_use_no_undefined(babe_kv_host_no_undefined)
+if(babe_kv_host_no_undefined)
+  target_link_options(babe_kv_host PRIVATE "LINKER:--no-undefined")
+endif()

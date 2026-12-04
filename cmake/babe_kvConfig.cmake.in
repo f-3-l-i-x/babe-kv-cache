@@ -1,19 +1,21 @@
 # babe_kvConfig.cmake: package configuration for find_package(babe_kv).
 #
 # Provides (docs/plan.md section 14; later targets arrive with their milestone):
-#   babe_kv::babe_kv             core library (C facade from M6)
+#   babe_kv::babe_kv             core library with the C facade (babe_kv_host.h)
 #   babe_kv::babe_kv_static_pic  static PIC library for plugins
+#   babe_kv::babe_kv_host        shared library exporting only the C facade
 #   babe_kv::babe_kv_policies    engine-side helpers (M7)
 #   babe_kv::babe_kv_ref         reference attention / toy models (optional,
 #                                BABE_KV_INSTALL_REF)
-#   babe_kv::plugin_sdk          header-only plugin SDK + babe_kv_static_pic (M6)
-# and the CMake function babe_kv_add_plugin() (BabeKvPlugin.cmake).
+#   babe_kv::plugin_sdk          header-only plugin SDK + babe_kv_static_pic
+#   babe_kv::c_abi               the C ABI headers only (plugins written in C)
+# and the CMake function babe_kv_add_plugin() (BabeKvPlugin.cmake). The tools
+# babe-kv-inspect and babe-kv-conformance are installed to bin/.
 
 @PACKAGE_INIT@
 
-# No installed target has external dependencies yet. find_dependency(Threads)
-# is added together with the first target that links Threads::Threads (M6
-# registry).
+# No installed target has external dependencies (the registry's std::mutex
+# needs no Threads::Threads with glibc >= 2.34; dlopen comes from libdl / libc).
 
 # Installed together with the library targets; a missing file means a broken
 # install and must fail here, not later with "target not found".

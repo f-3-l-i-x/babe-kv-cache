@@ -1,6 +1,7 @@
 # CI for babe-kv-cache (docs/plan.md section 14).
-# Jobs that depend on later milestones (abi, install-test, python) are added
-# together with the corresponding milestone (M6/M11).
+# Jobs: build-test, sanitizers, lint, coverage, abi, install-test, python.
+# ctest labels: unit golden property conformance plugin python (crosscheck
+# runs locally only).
 name: ci
 
 on:
@@ -105,7 +106,7 @@ jobs:
       - name: clang-tidy
         run: |
           git ls-files -z '*.c' '*.cpp' \
-            | grep -z -v '^plugins/bad/' \
+            | grep -z -v -e '^plugins/bad/' -e '^examples/plugin_example/' \
             | xargs -0 -r clang-tidy-18 -p build/dev-debug --quiet
 
   coverage:
@@ -136,3 +137,95 @@ jobs:
         with:
           name: coverage-report
           path: coverage/
+
+  # PL-04 / PL-14 / PL-16: plugins built against the frozen v1.0 headers and
+  # for a future 1.1 load into this host; every plugin exports only its entry
+  # (nm -D); the negative plugins are rejected with their reasons.
+  abi:
+    runs-on: ubuntu-24.04
+    env:
+      CC: gcc-13
+      CXX: g++-13
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build gcc-13 g++-13 binutils
+      - name: Configure
+        run: cmake --preset dev-debug
+      - name: Build
+        run: cmake --build --preset dev-debug
+      - name: ABI tests (frozen v1.0, future v1.1, negative plugins, exports)
+        run: |
+          ctest --test-dir build/dev-debug --output-on-failure \
+            -R 'AbiLayout|AbiVersions|BadPlugins|CabiDescriptor|PluginExports|CMinimalKv|RawThrow'
+      - name: Conformance of the plugins (tool)
+        run: |
+          build/dev-debug/tools/babe-kv-conformance -v \
+            build/dev-debug/plugins/babe_kv_loopback.so \
+            build/dev-debug/plugins/babe_kv_c_minimal_kv.so \
+            build/dev-debug/plugins/bad/babe_kv_test_frozen_v1_0.so \
+            build/dev-debug/plugins/bad/babe_kv_test_future_v1_1.so
+      - name: Inspect
+        run: |
+          build/dev-debug/tools/babe-kv-inspect \
+            --plugin build/dev-debug/plugins/babe_kv_loopback.so \
+            --plugin build/dev-debug/plugins/babe_kv_c_minimal_kv.so \
+            --model iswa --kv-size 4096 --n-seq-max 2
+
+  # PL-13: cmake --install, then examples/plugin_example via find_package.
+  install-test:
+    runs-on: ubuntu-24.04
+    env:
+      CC: gcc-13
+      CXX: g++-13
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build gcc-13 g++-13
+      - name: Configure and build
+        run: |
+          cmake --preset dev-release
+          cmake --build --preset dev-release
+      - name: Install
+        run: cmake --install build/dev-release --prefix "$RUNNER_TEMP/babe_kv"
+      - name: Build the example against the installed package
+        run: |
+          cmake -S examples/plugin_example -B build/example -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/babe_kv"
+          cmake --build build/example
+      - name: Load the example plugin
+        run: |
+          build/example/example_host build/example/acme_ring_kv.so
+          "$RUNNER_TEMP/babe_kv/bin/babe-kv-conformance" build/example/acme_ring_kv.so
+      - name: Install test through ctest
+        run: ctest --test-dir build/dev-release -R PluginInstall --output-on-failure
+
+  # tests/python: pytest over the C facade via ctypes (label "python").
+  python:
+    runs-on: ubuntu-24.04
+    env:
+      CC: gcc-13
+      CXX: g++-13
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install toolchain and Python packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build gcc-13 g++-13
+          python -m pip install --upgrade pip
+          python -m pip install numpy pytest
+      - name: Configure
+        run: |
+          cmake --preset dev-debug -DBABE_KV_PYTHON_TESTS=ON \
+            -DPython3_EXECUTABLE="$(command -v python)"
+      - name: Build
+        run: cmake --build --preset dev-debug
+      - name: Python tests
+        run: ctest --test-dir build/dev-debug -L python --output-on-failure

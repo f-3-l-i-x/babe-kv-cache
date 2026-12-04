@@ -13,17 +13,37 @@
 
 #include <babe_kv/abi.hpp>
 #include <babe_kv/c/babe_kv_plugin.h>
+#include <babe_kv/log.hpp>
 #include <babe_kv/memory.hpp>
 #include <babe_kv/model_spec.hpp>
 #include <babe_kv/params.hpp>
 #include <babe_kv/plugin_loader.hpp>
 
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace babe::kv::plugin {
+
+/// Calls a function of a plugin. No exception may cross the C ABI (plan 11.2
+/// rule 1); the SDK trampolines catch everything. If a plugin that does not
+/// use the SDK lets a C++ exception escape anyway, the host does not let it
+/// unwind into the caller: it logs the violation and calls std::terminate,
+/// so the process ends deterministically (docs/abi.md, PL-08). Only
+/// abi::__forced_unwind (thread cancellation) passes through.
+template <class Fn, class... Args>
+auto plugin_call(Fn fn, Args... args) -> decltype(fn(args...)) {
+  try {
+    return fn(args...);
+  } catch (...) {
+    cabi::detail::rethrow_if_forced_unwind();
+    log(log_level::error,
+        "plugin: a C++ exception escaped through the C ABI v1; terminating the process");
+    std::terminate();
+  }
+}
 
 /// Host copy of a checked descriptor: the descriptor and its vtables are
 /// copied up to their struct_size (later fields read as NULL), strings are

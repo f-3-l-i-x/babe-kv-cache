@@ -1,0 +1,22 @@
+"""The ctypes mirrors have the frozen sizes of the C ABI v1 (abi_layout.h)
+and of the facade structs (host_facade_c.c)."""
+
+import ctypes
+
+import babe_kv_ctypes as bk
+
+
+def test_struct_sizes():
+    assert ctypes.sizeof(bk.Error) == 264
+    assert ctypes.sizeof(bk.TensorView) == 88
+    assert ctypes.sizeof(bk.LayerSpec) == 32
+    assert ctypes.sizeof(bk.ModelSpec) == 72
+    assert ctypes.sizeof(bk.Params) == 56
+    assert ctypes.sizeof(bk.Ubatch) == 88
+    assert ctypes.sizeof(bk.MemoryInfo) == 72
+    assert ctypes.sizeof(bk.FactoryInfo) == 80
+
+
+def test_library_version(lib):
+    assert lib.babe_kv_version() == b"0.1.0"
+    assert lib.babe_kv_status_name(bk.E_NO_SLOT) == b"E_NO_SLOT"

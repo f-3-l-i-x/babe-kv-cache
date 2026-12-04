@@ -1,0 +1,8 @@
+/* Linker version script of libbabe_kv_host.so: only the C facade
+ * (include/babe_kv/c/babe_kv_host.h, prefix babe_kv_) is exported. */
+{
+  global:
+    babe_kv_*;
+  local:
+    *;
+};

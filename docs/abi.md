@@ -110,6 +110,13 @@ be NULL.
 
 **Exceptions never cross the ABI, in either direction.**
 
+- A plugin that does not use the SDK and lets a C++ exception escape anyway is
+  not unwound into the host's caller: every host call into a plugin goes
+  through `plugin_call`, which logs the violation and calls `std::terminate`
+  (semantics.md S-41, `RawThrowDeathTest.*`). A crashing plugin (`abort()`,
+  a segmentation fault) ends the process: plugins run in-process, without
+  isolation, in v0.1.
+
 - Plugin side (SDK): every trampoline catches everything: `std::bad_alloc` →
   `E_OOM`, `babe::kv::error` → its code, any other `std::exception` →
   `E_INTERNAL` with `what()`, anything else → `E_INTERNAL` "unknown exception"
@@ -245,6 +252,121 @@ observable result (status, ubatches, cells, masks, K/V bytes via
 `state_digest`, positions, errors). The state part of PL-02 follows with the
 state format in M7 (the loopback `kv` gets `CAP_STATE_IO` then).
 
+## C plugin `c_minimal_kv`
+
+`plugins/c_minimal_kv` (`babe.c_minimal_kv`) is written in C11 against
+`babe_kv_types.h` and `babe_kv_plugin.h` only: no SDK, no C++, no babe_kv
+library (`babe_kv_add_plugin(... C_ONLY ...)` links only the header target
+`babe_kv::c_abi`). It proves that the ABI carries no C++ assumptions (PL-01)
+and serves as an example of a hand-written plugin:
+
+- one unified stream of `kv_size` cells (a ring with non-contiguous slots),
+  f32 K and V rows per full-attention layer, `split_simple` like
+  `llama_kv_cache` with one stream;
+- capabilities `ATTN_FULL | UNIFIED | SEQ_CP`; optional `state_digest` and
+  `check_invariants`; no SWA, K-shift, state I/O or `init_full`;
+- `supports()` explains every refusal (f16 / q8_0, several streams,
+  `v_trans`, `require_contiguous`, other layer kinds);
+- all memory comes from `babe_kv_host_api::alloc` (zero-filled), the host
+  API is read only up to its `struct_size`;
+- the semantics match the built-in `kv` (`seq_cp` overwrite rule S-19, head
+  jump-back, error codes), so it passes the attention parts of the
+  conformance suite (everything except C-10 and C-14).
+
+## Test plugins (`plugins/bad`)
+
+| Library | Case | Expected result |
+|---|---|---|
+| `abi_major_2` | descriptor with `abi_major` 2 (PL-03) | `error(abi)` "ABI major mismatch" |
+| `no_entry` | exports `babe_kv_plugin_entry_v2` only (PL-05) | `error(abi)` "not a v1 plugin" |
+| `entry_null`, `entry_zero`, `entry_null_desc` | entry returns NULL / 0 descriptors / a NULL descriptor (PL-05) | `error(abi)` with the reason |
+| `null_vtbl` | `memory_vtbl.destroy` is NULL (PL-05) | `error(abi)` naming the pointer |
+| `cap_without_fn`, `fn_without_cap` | `CAP_SEQ_ADD` without `seq_add`; `seq_cp` without `CAP_SEQ_CP` (PL-05) | `error(abi)` naming capability and function |
+| `undefined_sym` | unresolved symbol, linked without `--no-undefined` (PL-06) | `error(io)` with the `dlerror()` text |
+| `throws` | SDK plugin whose operations throw (PL-08) | `E_INTERNAL` / `E_OOM` / the `babe::kv::error` code with the message; the process keeps running |
+| `raw_throw` | non-SDK C++ plugin: an exception escapes, `clear` calls `abort()` (PL-08) | the process terminates (death tests) |
+| `host_cb` | calls every host callback: log, alloc, io, shift, split (PL-15) | throwing or failing host callbacks become statuses |
+| `frozen_v1_0` | `c_minimal_kv.c` built against the frozen copy of the v1.0 headers (PL-04) | loads and works; the frozen layout matches `abi_layout.h` |
+| `future_v1_1` | ABI 1.1 plugin: `abi_minor` 1, appended fields, capability bit 40, larger expected host API (PL-16) | loads; the host ignores the extra fields and the bit; the plugin uses only the 1.0 host services |
+
+PL-14: `nm -D --defined-only` shows only `babe_kv_plugin_entry_v1` for every
+plugin built with `babe_kv_add_plugin` (C and C++), and only `babe_kv_*` for
+`libbabe_kv_host.so` (`PluginExports.*`).
+
+## Conformance suite and tools
+
+The checks C-01..C-14 of plan 13.5 live in the library
+`babe_kv_conformance` (`tools/conformance`) and run against any
+`memory_factory`: in `ctest -L conformance` for the built-in `kv`, the
+in-process ABI path, the `dlopen` loopback and `c_minimal_kv`, and through
+the tool for any plugin:
+
+```sh
+babe-kv-conformance kv path/to/plugin.so      # every implementation of the library
+babe-kv-conformance --impl acme.paged_kv --check C-13 -v path/to/plugin.so
+babe-kv-conformance --list
+```
+
+A check whose capability or configuration the target does not support is
+skipped with the reason (`-v`). Exit code 0 means no check failed.
+`BABE_KV_CONFORMANCE_OPS` sets the number of model-based operations of C-13.
+
+`babe-kv-inspect` lists the registered implementations (built-ins and the
+plugins given with `--plugin`, each load logged) with version, origin,
+state format, capabilities and bindings, and the ABI version of each
+descriptor. With a model spec (`--model iswa`, `--layers
+'30*attn_full,2*attn_swa'`, `--swa standard:4096`, `--type-k q8_0`, ...) it
+prints the memory class, the required capabilities, `estimate_bytes`, the
+registry's selection and, for every implementation, why it would or would
+not be chosen (capabilities first, then `supports()`). Dumping a state file
+follows with the state format (M7).
+
 ## Host C facade (`babe_kv_host.h`)
 
-Follows in M6 part B (plan 11.5).
+A narrow C11 interface to the host side (plan 11.5) for Python (`ctypes`) and
+a future engine (cgo). It follows the ABI rules: fixed-width types,
+`struct_size` in every struct (out parameters as above), status codes and an
+optional `babe_kv_error` buffer; no exception leaves a facade function.
+Deviations from the plan sketch: semantics.md S-40.
+
+| Group | Functions |
+|---|---|
+| library | `babe_kv_version`, `babe_kv_abi_version`, `babe_kv_status_name`, `babe_kv_set_log_callback` |
+| spec helpers | `babe_kv_spec_classify`, `babe_kv_estimate_bytes`, `babe_kv_required_caps` |
+| registry | `babe_kv_registry_create` (with built-ins), `_load_plugin` (explicit path, logged), `_count`, `_info` (`babe_kv_factory_info`), `_select` (chosen name and the rule / reasons), `_destroy` |
+| instances | `babe_kv_create(reg, spec, params, impl)`, `babe_kv_create_from_plugin(path, name, spec, params)`, `babe_kv_info` (`babe_kv_memory_info`), `babe_kv_breakdown_get`, `babe_kv_destroy` |
+| decode | `babe_kv_decode_begin` (`E_NO_SLOT` = `failed_prepare`), `_apply`, `_next`, `_ubatch`, `_end`; attention views `_has_attn_layer`, `_n_stream`, `_stream_tokens`, `_slot_indices`, `_get_n_kv`, `_cpy_kv`, `_get_kv`, `_set_input_kq_mask`; recurrent views `_has_recr_layer`, `_recr_cell`, `_get_rs` |
+| update | `babe_kv_update(handle, shift_cb, optimize, &status)` (init_update + apply), `babe_kv_get_can_shift` |
+| sequences | `babe_kv_clear`, `_can_seq_rm` / `_seq_rm` (`OK` or `E_REFUSED`), `_seq_cp`, `_seq_keep`, `_seq_add`, `_seq_div`, `_seq_pos_range` |
+| state, diagnostics | `babe_kv_state_write` / `_read` (`babe_kv_io`), `_state_size`, `_state_digest`, `_check_invariants` |
+| numerics | `babe_kv_fp32_to_fp16_row`, `babe_kv_fp16_to_fp32_row`, `babe_kv_quantize_row_q8_0`, `babe_kv_dequantize_row_q8_0` |
+
+Lifetimes: a handle keeps its plugin library alive (it may outlive the
+registry); a decode keeps its memory alive (`babe_kv_destroy` before
+`babe_kv_decode_end` is allowed), but any mutating call on the handle makes
+the views of a live decode stale (L1). One handle is used by one thread at a
+time; registries are thread-safe.
+
+Libraries: the facade is part of `babe_kv` (static or shared) and is also
+built as `libbabe_kv_host.so`, which exports only the `babe_kv_*` functions
+(version script `cmake/host.version.map`) over the static PIC core. The
+Python tests load that library.
+
+## Sanitizers and plugins
+
+- **GCC (ASan + UBSan):** plugins built with `babe_kv_add_plugin` link the
+  sanitizer runtimes dynamically (`libasan.so`, `libubsan.so`) and keep
+  `--no-undefined`; test executables load them without extra settings. The
+  `asan-ubsan` test preset sets `ASAN_OPTIONS=detect_leaks=1:abort_on_error=1:...`.
+- **Clang:** Clang does not link sanitizer runtimes into shared objects, so
+  `--no-undefined` is skipped for plugins in sanitizer builds (S-05); the
+  runtime comes from the (instrumented) executable.
+- **Non-instrumented hosts (Python):** an interpreter that `dlopen`s an
+  instrumented `libbabe_kv_host.so` needs the runtime preloaded:
+  `LD_PRELOAD="$(gcc -print-file-name=libasan.so) $(gcc -print-file-name=libstdc++.so)"`
+  with `ASAN_OPTIONS=detect_leaks=0` (the interpreter does not free
+  everything at exit); for Clang `clang -print-file-name=libclang_rt.asan-x86_64.so`.
+  `tests/python/CMakeLists.txt` sets this up automatically for sanitizer
+  builds.
+- **Death tests** (`RawThrowDeathTest.*`) use the `threadsafe` style, which
+  re-executes the test binary; they work under ASan and TSan.

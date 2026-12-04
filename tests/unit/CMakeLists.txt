@@ -74,6 +74,20 @@ foreach(header IN LISTS BABE_KV_PUBLIC_HEADERS BABE_KV_POLICY_HEADERS)
     CONTENT "#include <${header}>\n#include <${header}>\n")
   list(APPEND BABE_KV_HEADER_CHECK_SOURCES "${src}")
 endforeach()
+# The C headers (C ABI v1 and the host facade) compile on their own as C11
+# and as C++.
+file(GLOB BABE_KV_C_HEADERS CONFIGURE_DEPENDS
+  RELATIVE "${PROJECT_SOURCE_DIR}/include"
+  "${PROJECT_SOURCE_DIR}/include/babe_kv/c/*.h")
+foreach(header IN LISTS BABE_KV_C_HEADERS)
+  string(MAKE_C_IDENTIFIER "${header}" id)
+  foreach(ext IN ITEMS c cpp)
+    set(src "${CMAKE_CURRENT_BINARY_DIR}/header_check/${id}.${ext}")
+    file(CONFIGURE OUTPUT "${src}"
+      CONTENT "#include <${header}>\n#include <${header}>\nint babe_kv_check_${id}_${ext};\n")
+    list(APPEND BABE_KV_HEADER_CHECK_SOURCES "${src}")
+  endforeach()
+endforeach()
 add_library(babe_kv_header_check OBJECT ${BABE_KV_HEADER_CHECK_SOURCES})
 babe_kv_set_warnings(babe_kv_header_check)
 target_link_libraries(babe_kv_header_check PRIVATE babe_kv babe_kv_policies)

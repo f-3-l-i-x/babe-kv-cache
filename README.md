@@ -20,15 +20,24 @@ through a stable C ABI v1.
 
 ## Status
 
-Milestones **M0 to M5** are done: scaffold and CI, core types and numerics,
+Milestones **M0 to M6** are done: scaffold and CI, core types and numerics,
 batch allocator, the standard KV cache (metadata and tensor data), the
-testkit with the property tests, and a toy transformer that checks decoding
-through the cache against a cache-free reference. **M6 part A** adds the
-memory registry, the plugin C ABI v1 with the SDK and `babe_kv_add_plugin()`,
-the `dlopen` loader and the loopback plugin (the built-in `kv` through the
-C ABI). The order of the remaining
-milestones (M6 to M11, v0.1 scope) is described in
-[`docs/plan.md`](docs/plan.md), section 15.
+testkit with the property tests, a toy transformer that checks decoding
+through the cache against a cache-free reference, and the plugin
+architecture of M6:
+
+- the memory registry, the plugin C ABI v1 with the SDK and
+  `babe_kv_add_plugin()`, the `dlopen` loader and the loopback plugin (the
+  built-in `kv` through the C ABI);
+- `c_minimal_kv`, a KV memory written in plain C11 against the ABI header
+  only, and negative / ABI-compatibility test plugins (`plugins/bad`);
+- the host C facade `babe_kv_host.h` (also as `libbabe_kv_host.so`) with
+  Python tests through `ctypes`;
+- the conformance suite C-01..C-14 (C-10 follows with the state format in
+  M7) and the tools `babe-kv-inspect` and `babe-kv-conformance`.
+
+The order of the remaining milestones (M7 to M11, v0.1 scope) is described
+in [`docs/plan.md`](docs/plan.md), section 15.
 
 ## Build
 
@@ -74,10 +83,40 @@ BABE_KV_PEQ_CALIB_SEEDS=1000 build/dev-release/tests/property/babe_kv_property \
     --gtest_filter=PEq1.ToleranceCalibration
 ```
 
+Python tests (ctest label `python`, pytest over the C facade via `ctypes`;
+numpy-based tests skip themselves without numpy):
+
+```sh
+cmake --preset dev-debug -DBABE_KV_PYTHON_TESTS=ON -DPython3_EXECUTABLE=/path/to/venv/bin/python
+cmake --build --preset dev-debug
+ctest --preset dev-debug -L python
+```
+
+In sanitizer builds the Python tests preload the sanitizer runtime
+(`LD_PRELOAD`, see [`docs/abi.md`](docs/abi.md), "Sanitizers and plugins").
+
+## Tools and plugins
+
+```sh
+# list implementations (built-ins and explicitly loaded plugins) and show
+# which one the registry selects for a model, and why the others are not
+build/dev-debug/tools/babe-kv-inspect --plugin build/dev-debug/plugins/babe_kv_c_minimal_kv.so \
+    --model iswa --kv-size 4096 --n-seq-max 2
+# run the conformance suite against a built-in or every implementation of a plugin
+build/dev-debug/tools/babe-kv-conformance -v kv build/dev-debug/plugins/babe_kv_c_minimal_kv.so
+```
+
+A plugin is a shared object whose only export is `babe_kv_plugin_entry_v1`.
+C++ plugins use the SDK (`include/babe_kv/plugin_sdk.hpp`), C plugins only the
+headers (`plugins/c_minimal_kv`); both are built with `babe_kv_add_plugin()`
+from the installed package (`find_package(babe_kv)`, example in
+[`examples/plugin_example`](examples/plugin_example)). Plugins are loaded only
+from explicit paths and every load is logged.
+
 Important CMake options: `BABE_KV_BUILD_TESTS`, `BABE_KV_WERROR`,
 `BABE_KV_SANITIZE` (`address;undefined` or `thread`), `BABE_KV_COVERAGE`,
-`BABE_KV_SHARED`, `BABE_KV_INSTALL_REF`, `BABE_KV_PYTHON_TESTS`,
-`BABE_KV_CROSSCHECK`.
+`BABE_KV_SHARED`, `BABE_KV_BUILD_TOOLS`, `BABE_KV_INSTALL_REF`,
+`BABE_KV_PYTHON_TESTS`, `BABE_KV_CROSSCHECK`.
 
 ## Architecture overview
 
@@ -91,11 +130,14 @@ Important CMake options: `BABE_KV_BUILD_TESTS`, `BABE_KV_WERROR`,
 - **`babe_kv_policies`:** engine-side helpers (prompt cache reuse, context
   shift, checkpoints, rollback).
 - **`babe_kv_ref`:** reference attention, RoPE and toy models used as test oracles.
-- **C facade `babe_kv_host.h`:** for Python tests and a future engine.
+- **C facade `babe_kv_host.h`:** for Python tests and a future engine; also
+  built as `libbabe_kv_host.so`, which exports only the facade.
+- **Tools:** `babe-kv-inspect` (plugin metadata, capabilities, selection) and
+  `babe-kv-conformance` (conformance suite against any implementation).
 
 Further documents:
 
-- [`docs/plan.md`](docs/plan.md): binding implementation plan (German)
+- [`docs/plan.md`](docs/plan.md): binding implementation plan
 - [`docs/design.md`](docs/design.md): design overview
 - [`docs/llama-mapping.md`](docs/llama-mapping.md): mapping llama.cpp → babe_kv
 - [`docs/abi.md`](docs/abi.md): plugin C ABI v1
