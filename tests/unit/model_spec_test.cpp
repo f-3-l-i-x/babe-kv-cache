@@ -308,6 +308,22 @@ TEST(ModelSpecEstimate, BoardSizes) {
   EXPECT_EQ(spec.estimate_bytes(p), 32U * 4096U * (4096U + 2048U));
 }
 
+// S-30: babe pads by n_kv_pad before the min; llama.cpp pads by 256 after
+// it. Equal for n_kv_pad 256 and kv_size % 256 == 0.
+TEST(ModelSpecEstimate, IswaSwaSizeMatchesLlamaWithPad256) {
+  auto spec = spec_of({attn(layer_kind::attn_full, 1, 32), attn(layer_kind::attn_swa, 1, 32)});
+  spec.n_swa = 1000;
+  memory_params p;
+  p.kv_size = 4096;
+  p.n_ubatch = 512;
+  p.type_k = p.type_v = dtype::f32;
+  const uint64_t row = uint64_t{2} * 32 * 4;
+  p.n_kv_pad = 256;
+  EXPECT_EQ(spec.estimate_bytes(p), row * (4096 + 1536));  // llama.cpp: PAD(1512, 256)
+  p.n_kv_pad = 1;
+  EXPECT_EQ(spec.estimate_bytes(p), row * (4096 + 1512));  // plan formula, unpadded
+}
+
 TEST(ModelSpecEstimate, IswaUsesTheSwaCacheSize) {
   // G-16 setup: n_swa 4, n_ubatch 8, kv_size 64, pad 1, 2 full + 2 SWA layers
   auto spec = spec_of({attn(layer_kind::attn_full, 1, 32), attn(layer_kind::attn_swa, 1, 32),

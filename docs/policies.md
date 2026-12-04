@@ -90,14 +90,17 @@ sequence 0, and only the last token is an output (all with `output_all`).
    `[1, max_seq]`, otherwise `invalid_arg`);
 3. a token with several sequences if the memory has one stream per sequence
    (`info().n_stream > 1`);
-4. a negative or overflowing position;
+4. a negative position or one above `max_pos = INT32_MAX - 1` (explicit or
+   automatic, S-28);
 5. `Y != X + 1`, where `X = mem.seq_pos_max(s)` if the memory holds `s` (an
    empty sequence may start at any position);
 6. gaps in the positions of a sequence;
 7. coupled sequences (sharing a token) whose position ranges in the memory differ;
 8. decreasing or repeated positions of a sequence in batch order.
 
-Deviations from llama.cpp: S-09, S-10, S-16 in `semantics.md`.
+Deviations from llama.cpp: S-09, S-10, S-16, S-28 in `semantics.md`. The
+memory checks the positions of the ubatches against its own state again
+(S-29), so a batch initialised with `mem == nullptr` cannot corrupt it.
 
 ## Splits
 

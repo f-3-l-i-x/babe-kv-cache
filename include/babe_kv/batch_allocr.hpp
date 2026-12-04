@@ -9,7 +9,8 @@
 // Lifetime: a ubatch stays valid until the next init() or ubatch_reserve(),
 // or until the allocator is destroyed. split_reset() does not invalidate
 // ubatches; neither does moving the allocator. The allocator must outlive
-// every memory context created from it (plan section 5, L2).
+// every memory context created from it (plan section 5, L2); contexts take
+// an epoch_token to refuse work once their ubatches are gone.
 #pragma once
 
 #include <babe_kv/batch.hpp>
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace babe::kv {
@@ -27,6 +29,27 @@ class memory_i;
 
 class BABE_KV_EXPORT batch_allocr {
  public:
+  /// Observes the lifetime of the ubatches an allocator has handed out
+  /// (contract L2). Taken with epoch(); expired() becomes true once those
+  /// ubatches are invalidated by init(), ubatch_reserve() or the
+  /// destruction of the allocator. The token stays safe to query after the
+  /// allocator is gone. A default-constructed token observes nothing and
+  /// never expires.
+  class epoch_token {
+   public:
+    epoch_token() = default;
+    [[nodiscard]] bool expired() const noexcept { return state_ && *state_ != epoch_; }
+    /// true if the token observes an allocator.
+    [[nodiscard]] bool tracking() const noexcept { return static_cast<bool>(state_); }
+
+   private:
+    friend class batch_allocr;
+    epoch_token(std::shared_ptr<const uint64_t> state, uint64_t epoch) noexcept
+        : state_(std::move(state)), epoch_(epoch) {}
+    std::shared_ptr<const uint64_t> state_;
+    uint64_t epoch_ = 0;
+  };
+
   batch_allocr();
   ~batch_allocr();
   batch_allocr(const batch_allocr&) = delete;
@@ -41,6 +64,12 @@ class BABE_KV_EXPORT batch_allocr {
   /// error(invalid_batch). Invalidates all earlier ubatches; after a throw
   /// the allocator is empty (n_tokens() == 0).
   void init(const batch_view& batch, const memory_i* mem, uint32_t n_seq_max, bool output_all);
+
+  /// Changes whenever the existing ubatches are invalidated (init(),
+  /// ubatch_reserve()).
+  [[nodiscard]] uint64_t generation() const noexcept;
+  /// Token that observes the current ubatches (see epoch_token).
+  [[nodiscard]] epoch_token epoch() const;
 
   [[nodiscard]] uint32_t n_tokens() const noexcept;
   [[nodiscard]] uint32_t n_outputs() const noexcept;

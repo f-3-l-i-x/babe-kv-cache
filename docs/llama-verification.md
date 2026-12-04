@@ -93,7 +93,7 @@ The comment (`:647-655`) says a position can occur more than once for the same s
 ### 2.2 `used`, `get_used`, `used_max_p1`, `used_min` — CONFIRMED
 - `get_used() = used.size()` (`:130`).
 - `used_max_p1() = used.empty() ? 0 : *used.rbegin() + 1` (`:142-144`).
-- `used_min()` also exists (`:136`).
+- `used_min() = used.empty() ? 0 : *used.begin()` (`:134-138`, "return 0 if no cells are used"); babe returns 0 for an empty stream as well.
 
 ### 2.3 Invariant I1 (`pos == -1 ⇔ seq empty`) — CONFIRMED after every public op
 - `pos_set` (`:553-561`) requires an empty cell and inserts it into `used` *before* any seq is added. So I1 is transiently false inside `apply_ubatch` and in cross-stream `seq_cp`, but holds after them.

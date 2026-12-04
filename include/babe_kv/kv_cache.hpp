@@ -13,6 +13,7 @@
 // a null view / error(unsupported)).
 #pragma once
 
+#include <babe_kv/batch_allocr.hpp>
 #include <babe_kv/buffer.hpp>
 #include <babe_kv/export.h>
 #include <babe_kv/kv_cells.hpp>
@@ -29,6 +30,7 @@
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace babe::kv {
@@ -123,7 +125,8 @@ class BABE_KV_EXPORT kv_cache final : public memory_i, public detail::composable
   bool update(const shift_fn* fn);
   [[nodiscard]] bool has_pending_shift() const noexcept;
   /// min(size, max(n_kv_pad, round_up(used_max_p1, n_kv_pad))), maximised
-  /// over the streams of the slot.
+  /// over the streams of the slot; streams >= n_stream() are ignored (0 if
+  /// the slot names no stream of this cache).
   [[nodiscard]] uint32_t get_n_kv(const slot_info& sinfo) const noexcept;
   /// Cells per stream.
   [[nodiscard]] uint32_t get_size() const noexcept { return kv_size_; }
@@ -170,10 +173,12 @@ class BABE_KV_EXPORT kv_cache final : public memory_i, public detail::composable
   void check_seq(seq_id_t seq, const char* what) const;
   void validate_op(const detail::seq_op& op) const;  // throws like the operation
   void validate_ubatch(const ubatch& ub) const;
+  void validate_positions(std::span<const ubatch> ubatches) const;  // S-29
   void seq_rm_impl(seq_id_t seq, pos_t p0, pos_t p1);
   void move_head_back(uint32_t stream, uint32_t new_head) noexcept;
   void sync_swa_floors() noexcept;
-  memory_context_ptr make_batch_context(std::span<const ubatch> ubatches);
+  memory_context_ptr make_batch_context(std::span<const ubatch> ubatches,
+                                        batch_allocr::epoch_token epoch);
 
   model_memory_spec spec_;
   memory_params params_;
@@ -237,6 +242,12 @@ class BABE_KV_EXPORT kv_cache_context final : public memory_context_i, public at
   [[nodiscard]] const kv_cache::slot_info& slot() const noexcept;
   /// true once apply() succeeded for the current ubatch (always for init_full).
   [[nodiscard]] bool applied() const noexcept { return applied_; }
+  /// L2: ties the ubatches to the allocator that produced them (init_batch).
+  /// Once it is re-initialised or destroyed, apply() and set_input_kq_mask()
+  /// return false and get_ubatch() returns an empty ubatch.
+  void set_epoch(batch_allocr::epoch_token epoch) noexcept { epoch_ = std::move(epoch); }
+  /// true if the ubatches of this context are no longer valid (L2).
+  [[nodiscard]] bool batch_expired() const noexcept { return epoch_.expired(); }
 
  private:
   void build_stream_maps();
@@ -253,6 +264,7 @@ class BABE_KV_EXPORT kv_cache_context final : public memory_context_i, public at
   std::optional<shift_fn> fn_;
   uint64_t gen_ = 0;
   std::shared_ptr<batch_allocr> reserve_;  // init_full: owns the reservation ubatch
+  batch_allocr::epoch_token epoch_;        // L2 (untracked for init_ubatches)
   // per stream of the current ubatch: token indices and group index (-1 = none)
   std::vector<std::vector<uint32_t>> stream_tokens_;
   std::vector<int32_t> stream_group_;

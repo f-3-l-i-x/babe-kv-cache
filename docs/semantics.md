@@ -149,9 +149,9 @@ Test: `AllTypes/ShiftRowsTest.ShiftsOnlyRowsWithDelta`.
 |---|---|
 | Topic | `batch_allocr::split_equal` (non-sequential) and `split_seq` with tokens that belong to several sequences |
 | llama.cpp | `split_equal` (`src/llama-batch.cpp:724-893`) picks disjoint sequence sets and then takes the tokens of each set in order, ignoring tokens of *partially overlapping* sets in between. Example `t0 {0} p0, t1 {0,1} p1, t2 {0} p2`: ubatch 1 = `[t0, t2]`, ubatch 2 = `[t1]`, so sequence 0 receives position 2 before position 1 (the KV of position 2 is computed without position 1). Likewise a later set may be picked although an earlier skipped token shares a sequence with it, and `split_seq` (`:895-935`) appends a subset token behind a skipped token that shares a sequence with it. Reachable where llama.cpp uses these splits with coupled sequences: unified iSWA attempt 2 (`split_equal(…, false)`), unified hybrid, `embd_all`. |
-| babe_kv | A set is not chosen if it partially overlaps the set of an earlier skipped (unused) token, and a chosen set is expanded only up to the first unused token whose set partially overlaps it. `split_seq` does not take a token that shares a sequence with a token it skipped. Without tokens in several sequences (every set has one sequence) nothing changes: the result equals llama.cpp's. |
+| babe_kv | A set is not chosen if it partially overlaps the set of an earlier skipped (unused) token, and a chosen set is expanded only up to the first unused token whose set partially overlaps it. This limit also bounds the `n_keep_tail > 0` path that resolves the first set alone: llama.cpp extends that set "to completion" (`:845-856`) and would again hand out `t2` before `t1` in the example above; babe extends it only up to the limit (a blocked set is never complete in this ubatch, its tail is necessarily split by the overlapping token). `split_seq` does not take a token that shares a sequence with a token it skipped. Without tokens in several sequences (every set has one sequence) nothing changes: the result equals llama.cpp's. |
 | Rationale | Evident bug (D5): the plan requires "splits preserve per-sequence order" (13.2); a cache would otherwise store positions out of order and attend without the missing position. |
-| Test | `BatchAllocrSplit.EqualKeepsSequenceOrderWithPartiallyOverlappingSets`, `BatchAllocrSplit.SeqKeepsSequenceOrderWithPartiallyOverlappingSets`, `BatchAllocrSplit.RandomBatchesAllSplits` |
+| Test | `BatchAllocrSplit.EqualKeepsSequenceOrderWithPartiallyOverlappingSets`, `BatchAllocrSplit.EqualKeepTailKeepsSequenceOrderWithPartiallyOverlappingSets`, `BatchAllocrSplit.SeqKeepsSequenceOrderWithPartiallyOverlappingSets`, `BatchAllocrSplit.RandomBatchesAllSplits` (also with `n_keep_tail > 0`) |
 
 ### S-13 Pure-SWA models are classified as `attention` (M2; behaviour in M3/M8)
 
@@ -259,7 +259,7 @@ Test: `AllTypes/ShiftRowsTest.ShiftsOnlyRowsWithDelta`.
 |---|---|
 | Topic | Preconditions of the cell operations, degenerate SWA windows, stale contexts, malformed ubatches |
 | llama.cpp | `GGML_ASSERT`/`assert` (e.g. `seq_add` on an empty cell or a cell that already has the sequence, `pos_set` on an occupied cell); `is_masked_swa` divides by zero for `chunked` with `n_swa == 0`; a memory context applied after the cache was modified uses stale slots; `find_slot` asserts the group layout of multi-stream ubatches. |
-| babe_kv | `kv_cells` throws `error(invalid_arg)` for every violated precondition (index, sequence id, occupied/empty cell, missing sequence, overflow of position or shift). `is_masked_swa` with `n_swa == 0` masks everything for `standard` (like llama.cpp) and for `chunked` (instead of dividing by zero); the constructor rejects `swa != none` with `n_swa == 0` anyway. `kv_cache` counts mutations (`generation()`); a context whose cache changed since `init_*` refuses `apply()` (L1). `init_ubatches`/`prepare` validate every ubatch (seq ids in `[0, n_seq_max)`, positions `>= 0`, no repeated id in a token, multi-stream groups of exactly one sequence each) and throw `error(invalid_batch)`; the sequence of a group is taken from its first token, not from `seq_id_unq[g]`. The reservation context of `init_full` (n_kv = size, one reserve ubatch of `n_ubatch / n_stream` tokens per stream) cannot be applied. |
+| babe_kv | `kv_cells` throws `error(invalid_arg)` for every violated precondition (index, sequence id, occupied/empty cell, missing sequence, overflow of position or shift). `is_masked_swa` with `n_swa == 0` masks everything for `standard` (like llama.cpp) and for `chunked` (instead of dividing by zero); the constructor rejects `swa != none` with `n_swa == 0` anyway. `kv_cache` counts mutations (`generation()`); a context whose cache changed since `init_*` refuses `apply()` (L1). `init_ubatches`/`prepare` validate every ubatch (seq ids in `[0, n_seq_max)`, positions in `[0, max_pos]` (S-28), positions continuing the cache (S-29), no repeated id in a token, multi-stream groups of exactly one sequence each) and throw `error(invalid_batch)`; the sequence of a group is taken from its first token, not from `seq_id_unq[g]`. The reservation context of `init_full` (n_kv = size, one reserve ubatch of `n_ubatch / n_stream` tokens per stream) cannot be applied. |
 | Rationale | No undefined behaviour in the core; contract violations surface as errors. |
 | Test | `KvCells.PreconditionsThrow`, `KvCacheMask.IsMaskedSwaBoundaries`, `KvCachePrepare.StaleContextRefusesApply`, `KvCachePrepare.MalformedUbatchIsRejected`, `KvCacheContext.InitFullIsAReservation` |
 
@@ -272,6 +272,36 @@ Test: `AllTypes/ShiftRowsTest.ShiftsOnlyRowsWithDelta`.
 | babe_kv | The window applies to every layer of a cache: `swa != none` requires `n_swa >= 1` and only `attn_swa` layers; `attn_full` and `attn_swa` layers mixed in one cache are `error(invalid_arg)` (that is `kv_cache_iswa`, M8). If no window is passed and every selected layer is `attn_swa` (a pure SWA model, S-13), the window of the spec is used. |
 | Rationale | Prevents a full-attention layer from silently getting an SWA mask and vice versa. |
 | Test | `KvCache.SwaConfiguration` |
+
+### S-28 `INT32_MAX` is not a storable position (M3)
+
+| Field | Content |
+|---|---|
+| Topic | Positions equal to `INT32_MAX` (= the "infinity" of position ranges) |
+| llama.cpp | Accepts such a position from a batch or from `seq_add` (`llama_batch_allocr::init` only rejects negative positions, `llama_kv_cells::pos_add` has no bound). The cache cannot handle it: `find_slot` evaluates `seq_pos_max(s) + 1` in `int32` (signed overflow), the full range `p1 < 0 -> INT32_MAX` is exclusive, so `seq_rm(s, -1, -1)` reports success but keeps the cell, and a whole-sequence check such as babe's cross-stream `seq_cp` cannot cover the position. |
+| babe_kv | `max_pos = INT32_MAX - 1` (`types.hpp`) is the largest position. `batch_allocr::init` rejects explicit positions above it and automatic positions that would exceed it (`error(invalid_batch)`), `kv_cache` rejects such ubatch positions (`init_ubatches`, `error(invalid_batch)`) and a `seq_add` whose result would exceed it (`error(invalid_arg)`, before any change, also in `check_seq_op`); `kv_cells::pos_set`/`pos_add` throw `error(invalid_arg)`. Every range `[p0, INT32_MAX)` therefore covers all stored positions. |
+| Rationale | Evident bug (D5): undefined behaviour and full-range operations that silently miss a cell. Losing one position out of 2^31 costs nothing. |
+| Test | `KvCachePositions.Int32MaxIsNotAStorablePosition`, `BatchAllocrValidation.Int32MaxPositionIsRejected` |
+
+### S-29 `kv_cache` checks ubatch positions against its state; contexts check L2 (M3)
+
+| Field | Content |
+|---|---|
+| Topic | `init_batch` / `init_ubatches` / `prepare` with ubatches whose positions repeat or precede stored ones; contexts used after their `batch_allocr` was re-initialised or destroyed (contract L2) |
+| llama.cpp | `llama_kv_cache::prepare`/`apply_ubatch` trust the ubatches; the position rules live in `llama_batch_allocr::init` and only apply when it is given the memory. A `llama_ubatch` owns its arrays through a `shared_ptr`, so a context never reads freed memory. |
+| babe_kv | Before any change, `prepare` (and with it `init_batch`, `init_ubatches`) requires for every sequence of every token that its positions increase strictly across the ubatches and that the first one is greater than the sequence's `seq_pos_max` in the cache; otherwise `error(invalid_batch)`. This also covers allocators initialised with `mem == nullptr` or against another memory. It is weaker than the allocator's rule (first position `== seq_pos_max + 1`, gap-free, S-16) and exactly what I6, I7 and V4 need. In every build (the plan asks for the debug build only; the check is one comparison) a context of `init_batch` holds a `batch_allocr::epoch_token`: once the allocator is re-initialised (`init`, `ubatch_reserve`) or destroyed, `apply()` and `set_input_kq_mask()` return false and `get_ubatch()` returns an empty ubatch. `split_reset()` and moving the allocator keep the context valid. Contexts of `init_ubatches` are not tracked (the composite that owns the allocator is responsible). |
+| Rationale | V4 must hold after every public operation, and L2 violations must surface as refusals rather than heap use-after-free (`apply()` is `noexcept`). |
+| Test | `KvCachePrepare.RepeatedPositionsAreRejectedWithoutMemoryInTheAllocator`, `KvCachePrepare.InitUbatchesChecksPositionsAgainstTheCache`, `KvCacheContext.ContextRefusesApplyAfterTheAllocatorIsReinitialised`, `KvCacheContext.ContextRefusesWorkAfterTheAllocatorIsDestroyed`, `BatchAllocrLifetime.EpochTokenExpiresWithTheUbatches` |
+
+### S-30 Size of the SWA cache of an iSWA memory: plan formula (M2, used by `estimate_bytes`; cache in M8)
+
+| Field | Content |
+|---|---|
+| Topic | Cells per stream of the SWA layers of an `attention_swa` memory without `swa_full` |
+| llama.cpp | `GGML_PAD(min(size_base, n_swa * (unified ? n_seq_max : 1) + n_ubatch), 256)` (`src/llama-kv-cache-iswa.cpp:69-81`): a fixed pad of 256, applied **after** the `min` (llama-verification.md part 2, A1). |
+| babe_kv | `min(kv_size, round_up(n_swa * (unified ? n_seq_max : 1) + n_ubatch, n_kv_pad))`: padded by `n_kv_pad` **before** the `min`, so the SWA cache is never larger than `kv_size`. Both agree when `n_kv_pad == 256` and `kv_size % 256 == 0` (llama.cpp pads `n_ctx_seq` to 256 itself); with the default `n_kv_pad = 1` they differ, e.g. `n_swa 1000, n_ubatch 512, kv_size 4096`, one stream: babe 1512 cells, llama.cpp 1536. With llama.cpp's order, a `kv_size` of 64 would give an SWA cache of 256 cells, larger than the base cache. |
+| Rationale | Plan formula, kept deliberately: it is the safe order, and `n_kv_pad` is babe's single padding knob (256 = llama.cpp fidelity). |
+| Test | `ModelSpecEstimate.IswaUsesTheSwaCacheSize`, `ModelSpecEstimate.IswaSwaSizeMatchesLlamaWithPad256` |
 
 ## Corrected plan expectations
 

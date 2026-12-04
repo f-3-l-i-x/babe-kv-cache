@@ -62,12 +62,24 @@ struct batch_allocr::impl {
   std::vector<bool> used;
   std::vector<uint32_t> out_ids;
 
+  // L2: bumped whenever the arena is released and on destruction; shared
+  // with the epoch tokens of memory contexts so they survive the allocator
+  std::shared_ptr<uint64_t> epoch = std::make_shared<uint64_t>(0);
+
+  impl() = default;
+  impl(const impl&) = delete;
+  impl& operator=(const impl&) = delete;
+  impl(impl&&) = delete;
+  impl& operator=(impl&&) = delete;
+  ~impl() { ++*epoch; }
+
   [[nodiscard]] uint32_t n_tokens() const noexcept { return static_cast<uint32_t>(pos.size()); }
   [[nodiscard]] const seq_id_t* seqs(uint32_t i) const noexcept {
     return seq_data.data() + seq_off[i];
   }
 
   void clear() noexcept {
+    ++*epoch;
     n_seq_max = 0;
     n_outputs = 0;
     n_used = 0;
@@ -178,6 +190,10 @@ void batch_allocr::impl::init(const batch_view& b, const memory_i* mem, uint32_t
         throw_batch("pos[" + std::to_string(i) + "] = " + std::to_string(b.pos[i]) +
                     " is negative");
       }
+      if (b.pos[i] > max_pos) {  // INT32_MAX is reserved (S-28)
+        throw_batch("pos[" + std::to_string(i) + "] = " + std::to_string(b.pos[i]) +
+                    " exceeds the largest storable position " + std::to_string(max_pos));
+      }
       pos[i] = b.pos[i];
     }
   } else {
@@ -188,7 +204,7 @@ void batch_allocr::impl::init(const batch_view& b, const memory_i* mem, uint32_t
         const pos_t x = mem != nullptr ? mem->seq_pos_max(seqs(i)[0]) : -1;
         next[s0] = static_cast<int64_t>(std::max<pos_t>(x, -1)) + 1;
       }
-      if (next[s0] > std::numeric_limits<pos_t>::max()) {
+      if (next[s0] > max_pos) {
         throw_batch("automatic position of token " + std::to_string(i) + " overflows");
       }
       pos[i] = static_cast<pos_t>(next[s0]++);
@@ -468,6 +484,13 @@ ubatch batch_allocr::impl::split_equal(uint32_t n_ubatch, bool sequential, uint3
   // n_keep_tail: keep the trailing n_keep_tail tokens of a set together
   if (n_keep_tail > 0) {
     auto n_remaining = [&](uint32_t s) { return set_idxs[s]->size() - cur_idx[s]; };
+    // tokens of set s that may still join this ubatch: those before limit[s]
+    // (S-12). A set blocked by its limit is never complete in this ubatch.
+    auto n_available = [&](uint32_t s) {
+      const auto& v = *set_idxs[s];
+      const auto first = v.begin() + static_cast<std::ptrdiff_t>(cur_idx[s]);
+      return static_cast<size_t>(std::lower_bound(first, v.end(), limit[s]) - first);
+    };
 
     uint32_t n_keep = 0;
     while (n_keep < n_seqs) {
@@ -481,8 +504,11 @@ ubatch batch_allocr::impl::split_equal(uint32_t n_ubatch, bool sequential, uint3
     if (n_keep == 0) {
       // every set violates the constraint: resolve the first one alone
       auto& idxs = idxs_per_set[0];
-      if (idxs.size() + n_remaining(0) <= n_ubatch) {
-        while (n_remaining(0) > 0) {  // extend the set to completion
+      const size_t n_avail = n_available(0);
+      if (idxs.size() + n_avail <= n_ubatch) {
+        // extend the set to completion; llama.cpp ignores limit[0] here and
+        // would hand out tokens behind a partially overlapping one (S-12)
+        for (size_t k = 0; k < n_avail; ++k) {
           const uint32_t idx = (*set_idxs[0])[cur_idx[0]];
           idxs.push_back(idx);
           used[idx] = true;
@@ -619,6 +645,17 @@ batch_allocr::batch_allocr() : impl_(std::make_unique<impl>()) {}
 batch_allocr::~batch_allocr() = default;
 batch_allocr::batch_allocr(batch_allocr&&) noexcept = default;
 batch_allocr& batch_allocr::operator=(batch_allocr&&) noexcept = default;
+
+uint64_t batch_allocr::generation() const noexcept {
+  return impl_ ? *impl_->epoch : 0;
+}
+
+batch_allocr::epoch_token batch_allocr::epoch() const {
+  if (!impl_) {
+    return {};
+  }
+  return {impl_->epoch, *impl_->epoch};
+}
 
 void batch_allocr::init(const batch_view& batch, const memory_i* mem, uint32_t n_seq_max,
                         bool output_all) {

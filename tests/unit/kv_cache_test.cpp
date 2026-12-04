@@ -14,6 +14,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "batch_builder.hpp"
@@ -408,6 +409,127 @@ TEST(KvCachePrepare, MalformedUbatchIsRejected) {
   EXPECT_EQ(code_of([&] { (void)kv.init_ubatches(bad); }), errc::invalid_batch);
 }
 
+// S-29: the cache checks ubatch positions against its own state, also when
+// the allocator ran without a memory or a composite hands in ubatches.
+TEST(KvCachePrepare, RepeatedPositionsAreRejectedWithoutMemoryInTheAllocator) {
+  kv_cache kv(small_spec(), small_params(8));
+  batch_allocr balloc;
+  batch_builder b;
+  b.add_run(0, 0, 3);
+  balloc.init(b.view(), nullptr, 1, false);  // mem == nullptr: no position check there
+  auto ctx = kv.init_batch(balloc, 8, false);
+  ASSERT_EQ(ctx->get_status(), memory_status::success);
+  ASSERT_TRUE(ctx->apply());
+  const uint64_t d = kv.state_digest();
+  balloc.init(b.view(), nullptr, 1, false);  // positions 0..2 again
+  EXPECT_EQ(code_of([&] { (void)kv.init_batch(balloc, 8, false); }), errc::invalid_batch);
+  EXPECT_EQ(kv.state_digest(), d);
+  kv.check_invariants();
+  // the continuation is fine
+  batch_builder c;
+  c.add_run(0, 3, 2);
+  balloc.init(c.view(), nullptr, 1, false);
+  EXPECT_EQ(kv.init_batch(balloc, 8, false)->get_status(), memory_status::success);
+}
+
+TEST(KvCachePrepare, InitUbatchesChecksPositionsAgainstTheCache) {
+  kv_cache kv(small_spec(), small_params(8, 2, true));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 3).status, memory_status::success);
+  const uint64_t d = kv.state_digest();
+  {
+    batch_builder b;
+    b.add(1, {0});  // the cache holds 0..2
+    balloc.init(b.view(), nullptr, 2, false);
+    const std::vector<ubatch> ubs{balloc.split_simple(8)};
+    EXPECT_EQ(code_of([&] { (void)kv.init_ubatches(ubs); }), errc::invalid_batch);
+  }
+  {
+    // a shared token is checked for every sequence it belongs to
+    batch_builder b;
+    b.add(2, {1, 0});
+    balloc.init(b.view(), nullptr, 2, false);
+    const std::vector<ubatch> ubs{balloc.split_simple(8)};
+    EXPECT_EQ(code_of([&] { (void)kv.init_ubatches(ubs); }), errc::invalid_batch);
+  }
+  {
+    // across ubatches the positions of a sequence must increase strictly
+    batch_builder b;
+    b.add(3, {0}).add(3, {1}).add(4, {0});
+    balloc.init(b.view(), nullptr, 2, false);
+    batch_builder c;
+    c.add(4, {0});
+    batch_allocr balloc2;
+    balloc2.init(c.view(), nullptr, 2, false);
+    std::vector<ubatch> ubs{balloc.split_simple(8), balloc2.split_simple(8)};
+    EXPECT_EQ(code_of([&] { (void)kv.init_ubatches(ubs); }), errc::invalid_batch);
+    ubs.pop_back();
+    EXPECT_EQ(kv.init_ubatches(ubs)->get_status(), memory_status::success);
+  }
+  EXPECT_EQ(kv.state_digest(), d);
+  kv.check_invariants();
+}
+
+// Contract L2: a context whose batch_allocr was re-initialised or destroyed
+// refuses to work instead of reading freed ubatch arrays.
+TEST(KvCacheContext, ContextRefusesApplyAfterTheAllocatorIsReinitialised) {
+  kv_cache kv(small_spec(), small_params(16));
+  batch_allocr balloc;
+  batch_builder b;
+  b.add_run(0, 0, 4);
+  balloc.init(b.view(), &kv, 1, false);
+  auto ctx = kv.init_batch(balloc, 2, false);
+  ASSERT_EQ(ctx->get_status(), memory_status::success);
+  auto* kctx = dynamic_cast<kv_cache_context*>(ctx.get());
+  ASSERT_NE(kctx, nullptr);
+  ASSERT_TRUE(ctx->apply());
+  EXPECT_EQ(ctx->get_ubatch().n_tokens, 2u);
+  ASSERT_TRUE(ctx->next());
+  const uint64_t gen = balloc.generation();
+  batch_builder other;
+  other.add_run(0, 7, 3);
+  balloc.init(other.view(), nullptr, 1, false);  // invalidates the ubatches of ctx
+  EXPECT_NE(balloc.generation(), gen);
+  EXPECT_TRUE(kctx->batch_expired());
+  EXPECT_FALSE(ctx->apply());
+  EXPECT_TRUE(ctx->get_ubatch().empty());
+  EXPECT_EQ(kv.cells(0).get_used(), 2u);
+  kv.check_invariants();
+  // a fresh context works; it survives split_reset and moving the allocator
+  batch_builder cont;
+  cont.add_run(0, 2, 2);
+  balloc.init(cont.view(), &kv, 1, false);
+  ctx = kv.init_batch(balloc, 8, false);
+  ASSERT_EQ(ctx->get_status(), memory_status::success);
+  balloc.split_reset();
+  batch_allocr moved(std::move(balloc));
+  EXPECT_TRUE(ctx->apply());
+  EXPECT_EQ(kv.seq_pos_max(0), 3);
+}
+
+TEST(KvCacheContext, ContextRefusesWorkAfterTheAllocatorIsDestroyed) {
+  kv_cache kv(small_spec(), small_params(16));
+  memory_context_ptr ctx;
+  {
+    batch_allocr balloc;
+    batch_builder b;
+    b.add_run(0, 0, 4);
+    balloc.init(b.view(), &kv, 1, false);
+    ctx = kv.init_batch(balloc, 8, false);
+    ASSERT_EQ(ctx->get_status(), memory_status::success);
+    ASSERT_TRUE(ctx->apply());
+  }
+  std::vector<float> m(size_t{4} * 16);
+  attn_context_i* a = ctx->attn();
+  ASSERT_NE(a, nullptr);
+  EXPECT_FALSE(a->set_input_kq_mask(0, 0, m.data(), 16, {}));
+  EXPECT_TRUE(ctx->get_ubatch().empty());
+  // the default token of a moved-from or never-used path observes nothing
+  const batch_allocr::epoch_token none;
+  EXPECT_FALSE(none.tracking());
+  EXPECT_FALSE(none.expired());
+}
+
 // --- multi-stream -----------------------------------------------------------------
 
 TEST(KvCacheStreams, BatchWithTwoSequencesUsesEqualSplit) {
@@ -753,6 +875,100 @@ TEST(KvCacheSeqAdd, OverflowIsRejectedBeforeAnyChange) {
   EXPECT_EQ(code_of([&] { kv.seq_add(0, 0, -1, std::numeric_limits<pos_t>::max()); }),
             errc::invalid_arg);
   EXPECT_EQ(kv.state_digest(), d);
+}
+
+// S-28: INT32_MAX is the open end of position ranges and cannot be stored.
+TEST(KvCachePositions, Int32MaxIsNotAStorablePosition) {
+  constexpr pos_t int_max = std::numeric_limits<pos_t>::max();
+  static_assert(max_pos == int_max - 1);
+  batch_allocr balloc;
+  {
+    // rejected by the allocator and by the cache itself
+    kv_cache kv(small_spec(), small_params(4));
+    batch_builder b;
+    b.add(int_max, {0});
+    EXPECT_EQ(code_of([&] { balloc.init(b.view(), &kv, 1, false); }), errc::invalid_batch);
+    const pos_t pos[] = {int_max};
+    const int32_t n_seq_id[] = {1};
+    const seq_id_t s0[] = {0};
+    const seq_id_t* const seq_id[] = {s0};
+    const int8_t out[] = {1};
+    const uint32_t bidx[] = {0};
+    const seq_id_t unq[] = {0};
+    std::vector<int32_t> seq_idx(max_seq, -1);
+    seq_idx[0] = 0;
+    ubatch u;
+    u.n_tokens = u.n_seq_tokens = u.n_seqs = u.n_seqs_unq = 1;
+    u.pos = pos;
+    u.n_seq_id = n_seq_id;
+    u.seq_id = seq_id;
+    u.seq_id_unq = unq;
+    u.seq_idx = seq_idx;
+    u.output = out;
+    u.batch_idx = bidx;
+    EXPECT_EQ(code_of([&] { (void)kv.init_ubatches(std::vector<ubatch>{u}); }),
+              errc::invalid_batch);
+    // max_pos itself is fine
+    kv_cells c;
+    c.resize(1);
+    EXPECT_EQ(code_of([&] { c.pos_set(0, int_max); }), errc::invalid_arg);
+    c.pos_set(0, max_pos);
+    c.seq_add(0, 0);
+    EXPECT_EQ(code_of([&] { (void)c.pos_add(0, 1); }), errc::invalid_arg);
+  }
+  {
+    // (a) seq_pos_max + 1 in find_slot does not overflow; (b) full-range
+    // removals take the cell at max_pos
+    kv_cache kv(small_spec(), small_params(1, 2, true));
+    batch_builder b;
+    b.add(max_pos, {0}, true);
+    ASSERT_EQ(decode(kv, balloc, b.view()).status, memory_status::success);
+    EXPECT_EQ(decode_run(kv, balloc, 1, 0, 1).status, memory_status::failed_prepare);
+    EXPECT_EQ(kv.seq_pos_max(0), max_pos);
+    ASSERT_TRUE(kv.seq_rm(0, -1, -1));
+    EXPECT_EQ(kv.cells(0).get_used(), 0u);
+    EXPECT_EQ(kv.seq_pos_max(0), -1);
+    ASSERT_EQ(decode(kv, balloc, b.view()).status, memory_status::success);
+    ASSERT_TRUE(kv.seq_rm(-1, -1, -1));
+    EXPECT_EQ(kv.cells(0).get_used(), 0u);
+    ASSERT_EQ(decode(kv, balloc, b.view()).status, memory_status::success);
+    ASSERT_TRUE(kv.seq_rm(0, 0, -1));
+    EXPECT_EQ(kv.cells(0).get_used(), 0u);
+    kv.check_invariants();
+  }
+  {
+    // (c) seq_add cannot reach INT32_MAX; at max_pos a whole-sequence copy
+    // across streams works
+    kv_cache kv(small_spec(), small_params(8, 2));
+    ASSERT_EQ(decode_run(kv, balloc, 0, 0, 2).status, memory_status::success);
+    const uint64_t d = kv.state_digest();
+    EXPECT_EQ(code_of([&] { kv.seq_add(0, -1, -1, int_max - 1); }), errc::invalid_arg);
+    EXPECT_EQ(kv.check_seq_op({detail::seq_op::add, 0, 0, -1, -1, int_max - 1}), errc::invalid_arg);
+    EXPECT_EQ(kv.state_digest(), d);
+    kv.seq_add(0, -1, -1, max_pos - 1);
+    EXPECT_EQ(kv.seq_pos_max(0), max_pos);
+    ASSERT_EQ(kv.init_update(nullptr, false)->apply(), true);
+    EXPECT_EQ(kv.check_seq_op({detail::seq_op::cp, 0, 1, -1, -1, 0}), errc::ok);
+    kv.seq_cp(0, 1, -1, -1);
+    EXPECT_EQ(kv.seq_pos_max(1), max_pos);
+    EXPECT_EQ(kv.seq_pos_min(1), max_pos - 1);
+    // the sequence is full: no further token fits
+    EXPECT_EQ(code_of([&] { (void)decode_run(kv, balloc, 1, int_max, 1); }), errc::invalid_batch);
+    kv.check_invariants();
+  }
+}
+
+TEST(KvCache, GetNKvIgnoresForeignStreams) {
+  kv_cache kv(small_spec(), small_params(16, 2));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 1, 0, 3).status, memory_status::success);
+  kv_cache::slot_info si;
+  si.strm = {7};
+  si.idxs = {{0}};
+  EXPECT_EQ(kv.get_n_kv(si), 0u);
+  si.strm = {7, 1};
+  si.idxs = {{0}, {0}};
+  EXPECT_EQ(kv.get_n_kv(si), 3u);  // n_kv_pad 1
 }
 
 // --- K-shift and V5 -----------------------------------------------------------

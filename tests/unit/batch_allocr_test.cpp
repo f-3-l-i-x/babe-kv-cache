@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <random>
 #include <set>
@@ -96,24 +97,26 @@ enum class split_kind {
   seq
 };
 
-ubatch do_split(batch_allocr& ba, split_kind k, uint32_t n_ubatch) {
+ubatch do_split(batch_allocr& ba, split_kind k, uint32_t n_ubatch, uint32_t n_keep_tail = 0) {
   switch (k) {
     case split_kind::simple:
       return ba.split_simple(n_ubatch);
     case split_kind::equal:
-      return ba.split_equal(n_ubatch, false);
+      return ba.split_equal(n_ubatch, false, n_keep_tail);
     case split_kind::equal_seq:
-      return ba.split_equal(n_ubatch, true);
+      return ba.split_equal(n_ubatch, true, n_keep_tail);
     case split_kind::seq:
       return ba.split_seq(n_ubatch);
   }
   return {};
 }
 
-std::vector<ubatch> split_all(batch_allocr& ba, split_kind k, uint32_t n_ubatch) {
+std::vector<ubatch> split_all(batch_allocr& ba, split_kind k, uint32_t n_ubatch,
+                              uint32_t n_keep_tail = 0) {
   ba.split_reset();
   std::vector<ubatch> out;
-  for (ubatch u = do_split(ba, k, n_ubatch); !u.empty(); u = do_split(ba, k, n_ubatch)) {
+  for (ubatch u = do_split(ba, k, n_ubatch, n_keep_tail); !u.empty();
+       u = do_split(ba, k, n_ubatch, n_keep_tail)) {
     out.push_back(u);
   }
   return out;
@@ -328,6 +331,25 @@ TEST(BatchAllocrValidation, NegativePosition) {
   b.add(-1, {0});
   batch_allocr ba;
   EXPECT_EQ(thrown([&] { ba.init(b.view(), nullptr, 1, false); }), errc::invalid_batch);
+}
+
+// S-28: INT32_MAX is the open end of position ranges, not a position.
+TEST(BatchAllocrValidation, Int32MaxPositionIsRejected) {
+  batch_allocr ba;
+  {
+    batch_builder b;
+    b.add(std::numeric_limits<pos_t>::max(), {0});
+    EXPECT_EQ(thrown([&] { ba.init(b.view(), nullptr, 1, false); }), errc::invalid_batch);
+  }
+  {
+    batch_builder b;
+    b.add(max_pos, {0});
+    ba.init(b.view(), nullptr, 1, false);
+    EXPECT_EQ(ba.seq_pos_max(0), max_pos);
+  }
+  fake_memory mem;
+  mem.set_range(0, 0, max_pos);  // automatic positions would reach INT32_MAX
+  EXPECT_EQ(thrown([&] { ba.init(default_view(1), &mem, 1, false); }), errc::invalid_batch);
 }
 
 TEST(BatchAllocrValidation, FirstPositionMustContinueTheMemory) {
@@ -630,6 +652,37 @@ TEST(BatchAllocrSplit, EqualKeepsSequenceOrderWithPartiallyOverlappingSets) {
   }
 }
 
+// S-12 with n_keep_tail: resolving the first set alone must not extend it
+// past a token of a partially overlapping set (llama.cpp does).
+TEST(BatchAllocrSplit, EqualKeepTailKeepsSequenceOrderWithPartiallyOverlappingSets) {
+  batch_allocr ba;
+  {
+    // t0 {0} p0, t1 {0,1} p1, t2 {0} p2. llama.cpp with n_keep_tail 2:
+    // [t0, t2] [t1], i.e. seq 0 receives p2 before p1.
+    batch_builder b;
+    b.add(0, {0}).add(1, {0, 1}).add(2, {0});
+    ba.init(b.view(), nullptr, 4, false);
+    std::vector<ubatch> ubs;
+    for (ubatch u = ba.split_equal(4, false, 2); !u.empty(); u = ba.split_equal(4, false, 2)) {
+      ubs.push_back(u);
+    }
+    expect_complete_and_ordered(ba, ubs, 4);
+    EXPECT_EQ(sizes(ubs), (std::vector<uint32_t>{1, 1, 1}));
+  }
+  {
+    // the set {0} is blocked by t2 {0,1}: [t0, t1] first, then t2, then t3, t4
+    batch_builder b;
+    b.add(0, {0}).add(1, {0}).add(2, {0, 1}).add(3, {0}).add(4, {0});
+    ba.init(b.view(), nullptr, 2, false);
+    std::vector<ubatch> ubs;
+    for (ubatch u = ba.split_equal(8, false, 3); !u.empty(); u = ba.split_equal(8, false, 3)) {
+      ubs.push_back(u);
+    }
+    expect_complete_and_ordered(ba, ubs, 8);
+    EXPECT_EQ(sizes(ubs), (std::vector<uint32_t>{2, 1, 2}));
+  }
+}
+
 TEST(BatchAllocrSplit, SeqKeepsSequenceOrderWithPartiallyOverlappingSets) {
   // t0 {0,1} p0, t1 {0} p1, t2 {1} p1, t3 {0,1} p2, t4 {0} p3. llama.cpp:
   // ubatch 1 = [t0, t1, t4], i.e. seq 0 sees pos 3 before pos 2 (t3).
@@ -704,6 +757,17 @@ TEST(BatchAllocrSplit, RandomBatchesAllSplits) {
       const auto ubs = split_all(ba, k, n_ubatch);
       if (k == split_kind::equal_seq && !shared_ok) {
         expect_complete_and_ordered(ba, ubs, n_ubatch);
+        if (n_ubatch > 1) {
+          const uint32_t tail = 1 + rnd(n_ubatch - 1);
+          expect_complete_and_ordered(ba, split_all(ba, k, n_ubatch, tail), n_ubatch);
+        }
+      } else if (k == split_kind::equal) {
+        expect_complete_and_ordered(ba, ubs, n_ubatch);
+        if (n_ubatch > 1) {
+          // n_keep_tail with coupled tokens (unified hybrid, sequential = false)
+          const uint32_t tail = 1 + rnd(n_ubatch - 1);
+          expect_complete_and_ordered(ba, split_all(ba, k, n_ubatch, tail), n_ubatch);
+        }
       } else if (k != split_kind::equal_seq) {
         expect_complete_and_ordered(ba, ubs, n_ubatch);
         if (k == split_kind::seq) {
@@ -777,6 +841,35 @@ TEST(BatchAllocrLifetime, UbatchesSurviveSplitResetAndMove) {
   EXPECT_TRUE(ba.split_simple(4).empty());
   ba.init(default_view(2), nullptr, 1, false);
   EXPECT_EQ(ba.n_tokens(), 2U);
+}
+
+// Contract L2: epoch tokens observe re-initialisation and destruction.
+TEST(BatchAllocrLifetime, EpochTokenExpiresWithTheUbatches) {
+  batch_allocr::epoch_token t0;
+  batch_allocr::epoch_token t2;
+  {
+    batch_allocr ba;
+    ba.init(default_view(3), nullptr, 1, false);
+    const batch_allocr::epoch_token t1 = ba.epoch();
+    EXPECT_TRUE(t1.tracking());
+    (void)ba.split_simple(2);
+    ba.split_reset();  // keeps the ubatches
+    EXPECT_FALSE(t1.expired());
+    batch_allocr moved(std::move(ba));  // so does moving
+    EXPECT_FALSE(t1.expired());
+    const uint64_t g = moved.generation();
+    (void)moved.ubatch_reserve(1, 1);
+    EXPECT_TRUE(t1.expired());
+    EXPECT_NE(moved.generation(), g);
+    t2 = moved.epoch();
+    moved.init(default_view(1), nullptr, 1, false);
+    EXPECT_TRUE(t2.expired());
+    t2 = moved.epoch();
+    EXPECT_FALSE(t2.expired());
+  }
+  EXPECT_TRUE(t2.expired());  // the allocator is gone
+  EXPECT_FALSE(t0.expired());
+  EXPECT_FALSE(t0.tracking());
 }
 
 TEST(BatchAllocrLifetime, SpansPointIntoTheArenaNotIntoTheInput) {

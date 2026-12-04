@@ -76,8 +76,9 @@ void kv_cells::pos_set(uint32_t i, pos_t p) {
   if (pos_[i] != -1) {
     throw error(errc::invalid_arg, "kv_cells::pos_set: cell " + std::to_string(i) + " is occupied");
   }
-  if (p < 0) {
-    throw error(errc::invalid_arg, "kv_cells::pos_set: negative position " + std::to_string(p));
+  if (p < 0 || p > max_pos) {
+    throw error(errc::invalid_arg,
+                "kv_cells::pos_set: position " + std::to_string(p) + " outside [0, max_pos]");
   }
   pos_[i] = p;
   used_.insert(i);
@@ -95,7 +96,7 @@ bool kv_cells::pos_add(uint32_t i, pos_t d) {
   }
   const int64_t p = static_cast<int64_t>(pos_[i]) + d;
   const int64_t sh = static_cast<int64_t>(shift_[i]) + d;
-  if (!fits_pos(p) || !fits_pos(sh)) {
+  if (!fits_pos(p) || p > max_pos || !fits_pos(sh)) {  // INT32_MAX is reserved (S-28)
     throw error(errc::invalid_arg, "kv_cells::pos_add: position or shift overflows");
   }
   seq_pos_rm(i);

@@ -106,22 +106,22 @@ class BABE_KV_EXPORT kv_cells {
   [[nodiscard]] uint32_t used_max_p1() const noexcept {
     return used_.empty() ? 0 : *used_.rbegin() + 1;
   }
-  /// Index of the first occupied cell, size() if none.
-  [[nodiscard]] uint32_t used_min() const noexcept {
-    return used_.empty() ? size() : *used_.begin();
-  }
+  /// Index of the first occupied cell, 0 if none (llama_kv_cells::used_min).
+  [[nodiscard]] uint32_t used_min() const noexcept { return used_.empty() ? 0 : *used_.begin(); }
 
   // --- per cell (i < size(), otherwise error(invalid_arg))
   [[nodiscard]] bool is_empty(uint32_t i) const;
   [[nodiscard]] pos_t pos_get(uint32_t i) const;
-  /// Occupies an empty cell with position p >= 0 (no sequence yet: I1 holds
-  /// again once seq_add follows). error(invalid_arg) if the cell is occupied.
+  /// Occupies an empty cell with position p in [0, max_pos] (no sequence yet:
+  /// I1 holds again once seq_add follows). error(invalid_arg) if the cell is
+  /// occupied or p is out of range.
   void pos_set(uint32_t i, pos_t p);
   /// pos in [p0, p1); false for an empty cell when p0 >= 0.
   [[nodiscard]] bool pos_in(uint32_t i, pos_t p0, pos_t p1) const;
   /// pos += d, shift += d (new - old), has_shift = true. If the position
   /// becomes negative the cell is cleared for all its sequences and true is
-  /// returned. error(invalid_arg) on an empty cell.
+  /// returned. error(invalid_arg) on an empty cell or if the new position
+  /// exceeds max_pos or the shift overflows.
   bool pos_add(uint32_t i, pos_t d);
   /// pos /= d (d >= 1), shift += new - old (docs/semantics.md S-08: llama.cpp
   /// accumulates old - new), has_shift = true. error(invalid_arg) on an empty

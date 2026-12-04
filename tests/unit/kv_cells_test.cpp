@@ -84,7 +84,7 @@ TEST(KvCells, FreshCellsAreEmpty) {
   EXPECT_EQ(c.size(), 8u);
   EXPECT_EQ(c.get_used(), 0u);
   EXPECT_EQ(c.used_max_p1(), 0u);
-  EXPECT_EQ(c.used_min(), 8u);
+  EXPECT_EQ(c.used_min(), 0u);  // like llama_kv_cells::used_min (llama-kv-cells.h:134-138)
   EXPECT_FALSE(c.get_has_shift());
   for (uint32_t i = 0; i < 8; ++i) {
     EXPECT_TRUE(c.is_empty(i));

@@ -246,6 +246,9 @@ uint32_t kv_cache::get_n_kv(const slot_info& sinfo) const noexcept {
   const uint32_t pad = std::max<uint32_t>(params_.n_kv_pad, 1);
   uint32_t result = 0;
   for (const uint32_t s : sinfo.strm) {
+    if (s >= n_stream_) {
+      continue;  // not a stream of this cache
+    }
     const uint32_t used = v_cells_[s].used_max_p1();
     result = std::max(result, std::min(kv_size_, std::max(pad, round_up(used, pad))));
   }
@@ -341,7 +344,8 @@ void kv_cache::validate_op(const detail::seq_op& op) const {
         const int64_t p = c.pos_get(i);
         const int64_t new_p = is_add ? p + op.arg : p / op.arg;
         const int64_t sh = static_cast<int64_t>(c.get_shift(i)) + (new_p - p);
-        if (new_p > pos_inf || sh > pos_inf || sh < std::numeric_limits<pos_t>::min()) {
+        // INT32_MAX is no storable position (S-28)
+        if (new_p > max_pos || sh > pos_inf || sh < std::numeric_limits<pos_t>::min()) {
           throw error(errc::invalid_arg, std::string("kv_cache::") +
                                              (is_add ? "seq_add" : "seq_div") +
                                              ": position or shift overflows");
@@ -372,8 +376,8 @@ void kv_cache::validate_ubatch(const ubatch& ub) const {
     fail("ubatch arrays shorter than n_tokens");
   }
   for (uint32_t i = 0; i < n; ++i) {
-    if (ub.pos[i] < 0) {
-      fail("negative position");
+    if (ub.pos[i] < 0 || ub.pos[i] > max_pos) {
+      fail("position " + std::to_string(ub.pos[i]) + " outside [0, max_pos]");
     }
     const int32_t k = ub.n_seq_id[i];
     if (k < 1 || ub.seq_id[i] == nullptr) {
@@ -410,6 +414,31 @@ void kv_cache::validate_ubatch(const ubatch& ub) const {
         if (ub.n_seq_id[i] != 1 || ub.seq_id[i][0] != s) {
           fail("multi-stream ubatch: every group must hold exactly one sequence");
         }
+      }
+    }
+  }
+}
+
+void kv_cache::validate_positions(std::span<const ubatch> ubatches) const {
+  // S-29: every sequence continues behind its stored positions and its
+  // positions increase strictly across the ubatches (I6, I7, V4), whatever
+  // allocator (or none) produced the ubatches
+  std::vector<int64_t> last(params_.n_seq_max, -2);  // -2: not looked up yet
+  for (const ubatch& ub : ubatches) {
+    for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+      for (int32_t k = 0; k < ub.n_seq_id[i]; ++k) {
+        const seq_id_t s = ub.seq_id[i][k];
+        int64_t& l = last[static_cast<size_t>(s)];
+        if (l == -2) {
+          l = v_cells_[seq_to_stream_[static_cast<size_t>(s)]].seq_pos_max(s);
+        }
+        if (ub.pos[i] <= l) {
+          throw error(errc::invalid_batch,
+                      "kv_cache: position " + std::to_string(ub.pos[i]) + " of sequence " +
+                          std::to_string(s) + " does not follow its position " + std::to_string(l) +
+                          " (positions must increase beyond the stored ones)");
+        }
+        l = ub.pos[i];
       }
     }
   }
@@ -599,6 +628,7 @@ std::vector<kv_cache::slot_info> kv_cache::prepare(std::span<const ubatch> ubatc
   for (const ubatch& ub : ubatches) {
     validate_ubatch(ub);
   }
+  validate_positions(ubatches);
   std::vector<slot_info> res;
   bool success = true;
   try {
@@ -640,7 +670,8 @@ std::vector<kv_cache::slot_info> kv_cache::prepare(std::span<const ubatch> ubatc
 // ---------------------------------------------------------------------------
 // batch / update contexts
 
-memory_context_ptr kv_cache::make_batch_context(std::span<const ubatch> ubatches) {
+memory_context_ptr kv_cache::make_batch_context(std::span<const ubatch> ubatches,
+                                                batch_allocr::epoch_token epoch) {
   if (has_pending_shift()) {
     return std::make_unique<kv_cache_context>(memory_status::failed_prepare);  // V5
   }
@@ -648,8 +679,10 @@ memory_context_ptr kv_cache::make_batch_context(std::span<const ubatch> ubatches
   if (sinfos.empty()) {
     return std::make_unique<kv_cache_context>(memory_status::failed_prepare);
   }
-  return std::make_unique<kv_cache_context>(this, std::move(sinfos),
-                                            std::vector<ubatch>(ubatches.begin(), ubatches.end()));
+  auto ctx = std::make_unique<kv_cache_context>(
+      this, std::move(sinfos), std::vector<ubatch>(ubatches.begin(), ubatches.end()));
+  ctx->set_epoch(std::move(epoch));
+  return ctx;
 }
 
 memory_context_ptr kv_cache::init_batch(batch_allocr& balloc, uint32_t n_ubatch, bool embd_all) {
@@ -675,14 +708,14 @@ memory_context_ptr kv_cache::init_batch(batch_allocr& balloc, uint32_t n_ubatch,
   if (ubatches.empty() || balloc.n_used() < balloc.n_tokens()) {
     return std::make_unique<kv_cache_context>(memory_status::failed_prepare);
   }
-  return make_batch_context(ubatches);
+  return make_batch_context(ubatches, balloc.epoch());
 }
 
 memory_context_ptr kv_cache::init_ubatches(std::span<const ubatch> ubatches) {
   if (ubatches.empty()) {
     return std::make_unique<kv_cache_context>(memory_status::failed_prepare);
   }
-  return make_batch_context(ubatches);
+  return make_batch_context(ubatches, {});
 }
 
 memory_context_ptr kv_cache::init_full() {
@@ -1133,6 +1166,9 @@ bool kv_cache_context::apply() noexcept {
   if (kv_->generation() != gen_) {
     return false;  // the memory changed since this context was created (stale)
   }
+  if (epoch_.expired()) {
+    return false;  // L2: the batch_allocr was re-initialised or destroyed
+  }
   try {
     if (is_update_) {
       const bool ok = kv_->update(fn_ ? &*fn_ : nullptr);
@@ -1166,7 +1202,7 @@ bool kv_cache_context::next() {
 }
 
 const ubatch& kv_cache_context::get_ubatch() const {
-  if (i_cur_ < ubatches_.size()) {
+  if (i_cur_ < ubatches_.size() && !epoch_.expired()) {
     return ubatches_[i_cur_];
   }
   return empty_ubatch_;
@@ -1225,7 +1261,8 @@ tensor_view kv_cache_context::get_v(int32_t /*il*/, uint32_t /*s*/) const noexce
 
 bool kv_cache_context::set_input_kq_mask(int32_t il, uint32_t s, float* dst, size_t row_stride,
                                          mask_flags flags) const noexcept {
-  if (!has_layer(il) || s >= kv_->n_stream() || !applied_ || i_cur_ >= ubatches_.size()) {
+  if (!has_layer(il) || s >= kv_->n_stream() || !applied_ || i_cur_ >= ubatches_.size() ||
+      epoch_.expired()) {
     return false;
   }
   const uint32_t n_kv = n_kv_;
