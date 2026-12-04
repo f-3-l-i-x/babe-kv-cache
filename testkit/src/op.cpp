@@ -1,3 +1,4 @@
+#include <babe_kv/kv_cache_iswa.hpp>
 #include <babe_kv_testkit/op.hpp>
 
 #include <sstream>
@@ -55,8 +56,10 @@ model_memory_spec kv_case_config::spec() const {
   model_memory_spec s = model_memory_spec::transformer(n_layer, 2, head_dim);
   s.arch = "testkit";
   if (swa != swa_type::none) {
-    for (auto& l : s.layers) {
-      l.kind = layer_kind::attn_swa;
+    for (size_t il = 0; il < s.layers.size(); ++il) {
+      if (!iswa || il % 2 == 1) {
+        s.layers[il].kind = layer_kind::attn_swa;
+      }
     }
     s.swa = swa;
     s.n_swa = n_swa;
@@ -78,7 +81,21 @@ memory_params kv_case_config::params() const {
   p.v_trans = v_trans;
   p.require_contiguous = require_contiguous;
   p.n_kv_pad = n_kv_pad;
+  p.swa_full = swa_full;
   return p;
+}
+
+kv_case_config kv_case_config::iswa_child(bool swa_child) const {
+  kv_case_config c = *this;
+  c.iswa = false;
+  c.swa_full = false;
+  if (swa_child) {
+    c.kv_size = kv_cache_iswa::swa_size(spec(), params());
+  } else {
+    c.swa = swa_type::none;
+    c.n_swa = 0;
+  }
+  return c;
 }
 
 std::string kv_case_config::describe() const {
@@ -88,6 +105,9 @@ std::string kv_case_config::describe() const {
      << " require_contiguous=" << b(require_contiguous) << " rope=" << b(rope)
      << " n_layer=" << n_layer << " n_kv_pad=" << n_kv_pad << " type_k=" << traits(type_k).name
      << " type_v=" << traits(type_v).name << " v_trans=" << b(v_trans) << " head_dim=" << head_dim;
+  if (iswa) {
+    os << " iswa=true swa_full=" << b(swa_full);
+  }
   return os.str();
 }
 
@@ -108,6 +128,10 @@ std::string kv_case_config::to_cpp(const std::string& var) const {
   os << "  " << var << ".type_v = " << dtype_cpp(type_v) << ";\n";
   os << "  " << var << ".v_trans = " << b(v_trans) << ";\n";
   os << "  " << var << ".head_dim = " << head_dim << ";\n";
+  if (iswa) {
+    os << "  " << var << ".iswa = true;\n";
+    os << "  " << var << ".swa_full = " << b(swa_full) << ";\n";
+  }
   return os.str();
 }
 

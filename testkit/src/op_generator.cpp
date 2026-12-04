@@ -1,9 +1,11 @@
 #include <babe_kv_testkit/op_generator.hpp>
+#include <babe_kv_testkit/shadow_iswa.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 #include <vector>
 
 namespace babe::kv::testkit {
@@ -51,7 +53,40 @@ kv_case_config random_config(rng& r, const config_space& sp) {
   if (sp.pct_v_trans > 0 && r.percent(sp.pct_v_trans) && c.type_v != dtype::q8_0) {
     c.v_trans = true;  // q8_0 V cannot be transposed (params.validate)
   }
+  if (sp.pct_iswa > 0 && r.percent(sp.pct_iswa)) {
+    c.iswa = true;
+    c.n_layer = 2 + r.below(2);
+    if (c.swa == swa_type::none) {
+      const std::array<swa_type, 3> types{swa_type::standard, swa_type::chunked,
+                                          swa_type::symmetric};
+      c.swa = types[r.below(3)];
+      c.n_swa = 1 + r.below(sp.swa_max);
+    }
+    c.swa_full = sp.pct_swa_full > 0 && r.percent(sp.pct_swa_full);
+  }
   return c;
+}
+
+bool window_continuable(const kv_case_config& cfg, pos_t pos_min, pos_t pos_max) {
+  if (pos_max < 0) {
+    return true;  // nothing stored: starts over
+  }
+  if (pos_min < 0 || pos_min > pos_max) {
+    return false;
+  }
+  const pos_t next = pos_max + 1;
+  // the first position the next token sees (masking is monotone below it)
+  pos_t lo = 0;
+  pos_t hi = next;
+  while (lo < hi) {
+    const pos_t mid = lo + (hi - lo) / 2;
+    if (shadow_kv::swa_masked(cfg.swa, cfg.n_swa, mid, next)) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return pos_min <= lo;
 }
 
 void apply_to_model(shadow_kv& m, const op& o) {
@@ -106,6 +141,7 @@ void apply_to_model(shadow_kv& m, const op& o) {
 
 namespace {
 
+template <class Model>
 class generator {
  public:
   generator(const kv_case_config& cfg, uint64_t seed, const gen_options& opt)
@@ -212,6 +248,20 @@ class generator {
 
   // ---- decode
   op make_decode(uint32_t max_len) {
+    if (opt_.swa_engine) {
+      // an engine re-processes a sequence whose window lost what the next
+      // token needs (policies::can_reuse_prefix)
+      for (seq_id_t s = 0; s < n_seq(); ++s) {
+        bool lost = !window_continuable(cfg_, m_.seq_pos_min(s), m_.seq_pos_max(s));
+        if constexpr (std::is_same_v<Model, shadow_iswa>) {
+          // the window lost everything, the base child still holds positions
+          lost = lost || (m_.seq_pos_max(s) < 0 && m_.base().seq_pos_max(s) >= 0);
+        }
+        if (lost) {
+          emit(op::rm(s, -1, -1));
+        }
+      }
+    }
     std::vector<std::vector<token>> runs;  // per sequence (or shared group), in order
     bool coupled = false;
     if (cfg_.unified && cfg_.n_seq_max >= 2 && r_.percent(opt_.pct_shared)) {
@@ -356,6 +406,9 @@ class generator {
     pos_t p0 = -1;
     pos_t p1 = -1;
     pick_range(s >= 0 && s < n_seq() ? s : 0, p0, p1);
+    if (opt_.swa_engine) {
+      p1 = -1;  // tails and whole sequences only
+    }
     return op::rm(s, p0, p1);
   }
 
@@ -371,7 +424,7 @@ class generator {
     }
     pos_t p0 = -1;
     pos_t p1 = -1;
-    if (r_.percent(40)) {
+    if (!opt_.swa_engine && r_.percent(40)) {
       pick_range(src, p0, p1);  // partial: unsupported across streams
     }
     return op::cp(src, dst, p0, p1);
@@ -448,7 +501,7 @@ class generator {
   // checkpoint: save into one of 3 slots, or restore a slot
   op make_ckpt() {
     const auto slot = static_cast<int32_t>(r_.below(3));
-    const shadow_state* st = m_.checkpoint(slot);
+    const auto* st = m_.checkpoint(slot);
     if (st == nullptr || r_.percent(50)) {
       const bool partial = r_.percent(25);
       if (r_.percent(opt_.pct_invalid)) {
@@ -553,14 +606,18 @@ class generator {
   kv_case_config cfg_;
   gen_options opt_;
   rng r_;
-  shadow_kv m_;
+  Model m_;
   std::vector<op> out_;
 };
 
 }  // namespace
 
 std::vector<op> generate_ops(const kv_case_config& cfg, uint64_t seed, const gen_options& opt) {
-  generator g(cfg, seed, opt);
+  if (cfg.iswa) {
+    generator<shadow_iswa> g(cfg, seed, opt);
+    return g.run();
+  }
+  generator<shadow_kv> g(cfg, seed, opt);
   return g.run();
 }
 

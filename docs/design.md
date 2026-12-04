@@ -523,3 +523,44 @@ corrected expectations: `semantics.md` S-52 to S-57; the payload:
   roundtrips, atomic partial and whole reads under injected failures,
   envelope), the conformance suite for `kv_iswa` on the built-in, in-process
   ABI and `dlopen` paths, the C facade and the Python registry listing.
+
+### Implementation notes M8 (part B)
+
+Verification and integration of `kv_iswa` (plan 13.3 G-16/G-17, 13.4
+P-SWA-1/2, P-SWA-ATOM, P-ATOM for composites, 13.5, 10.2). Deviations and
+corrected expectations: `semantics.md` S-58 to S-62.
+
+- **Testkit for composites.** `kv_case_config::iswa` (layers alternate
+  `attn_full` / `attn_swa`, `swa_full`) and `iswa_child()` describe a
+  `kv_cache_iswa` and the configuration each child behaves like.
+  `shadow_iswa` (`shadow_iswa.hpp`) is the model: two `shadow_kv` children
+  and the composite rules (positions of the SWA child, sequence operations
+  checked on both children, the split attempts, update statuses combined,
+  tagged and partial states with the base truncation, S-58's refusal).
+  `run_kv_case` dispatches to `run_iswa_case` (`src/iswa_runner.cpp`), which
+  shares the per-cache comparisons with the kv runner (`src/kv_check.hpp`:
+  cells, data, views, writes, masks) and adds the composite checks (digests
+  of refused and prepared operations, `check_seq_op` of the composite and of
+  each child, the split attempt, kept contexts refused after any change or a
+  new `batch_allocr::init` (L1 / L2), the K-shift calls per child, the
+  P-SWA-1 window comparison). `generate_ops` keeps a `shadow_iswa` for such
+  configurations; `gen_options::swa_engine` generates an engine's use of a
+  window (lost windows are re-processed, tail removals, whole copies).
+  `config_space::pct_iswa` / `pct_swa_full` draw iSWA configurations, and the
+  shrinker and reproducer work unchanged (the printed configuration sets
+  `iswa`). New oracle faults (`iswa_base_positions`, `iswa_no_truncate`,
+  `iswa_no_precheck`) prove that the checks are not vacuous.
+- **Toy model.** The toy transformer already had per-layer windows
+  (`toy_config::swa_layers`); `eq_session` now creates a `kv_cache_iswa` for a
+  model with mixed layers and exposes `continuable()` (`can_reuse_prefix`).
+- **Tests.** `tests/property/prop_swa_test.cpp` (P-ATOM for the composite,
+  P-SWA-1, P-SWA-ATOM, all data layouts, P-STATE, harness),
+  `prop_swa_eq_test.cpp` (P-SWA-2), `PShiftIswa` in `prop_shift_test.cpp`,
+  `tests/golden/g16_g17_iswa_test.cpp` (G-16 with the pinned `seq_pos_min`
+  48, G-17 for `kv_iswa` with and without `swa_full`, engine flow),
+  `g17_state_iswa_test.cpp` (golden files `state_v1_iswa.bin` and
+  `state_v1_iswa_partial.bin` from the independent encoder
+  `tests/data/gen_state_v1.py`), `tests/unit/policies_iswa_test.cpp`
+  (policies and `engine_sim` on `kv_iswa`), `tests/python/test_iswa.py`
+  (selection, G-16, sections parsed in Python, partial restore, loopback
+  bytes), and C-13 with bounded `seq_add` and `seq_div` (S-62).

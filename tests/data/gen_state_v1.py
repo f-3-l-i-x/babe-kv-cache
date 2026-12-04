@@ -10,6 +10,12 @@
                         its cells, each with the saved id 1, three runs
   state_v1_streams.bin  whole memory with three streams (one per sequence),
                         the middle one empty, K and V q8_0
+  state_v1_iswa.bin     kv_iswa (M8, "babe.kv_iswa.1"): whole memory, two
+                        tagged sections (base, SWA) whose SWA cells are not
+                        in position order
+  state_v1_iswa_partial.bin  kv_iswa state_partial_only sequence state (a
+                        context checkpoint): the SWA section only, holding
+                        the window of the last position
 
 This script is an independent encoder of the format, written from
 docs/state-format.md and llama_kv_cache::state_write_data (llama.cpp
@@ -42,6 +48,17 @@ state_v1_streams.bin: transformer(1, 1, 32), arch "golden-streams",
   (c*13 + d*29 + il*7 + s*3 + (5 for V)) % 255 - 127, so each block_q8_0 has
   d = 0.125 (f16 0x3000) and qs = q exactly.
 
+state_v1_iswa.bin / state_v1_iswa_partial.bin: layers [attn_full, attn_swa],
+  one KV head of 4 each, standard window n_swa 2, arch "golden-iswa",
+  kv_size 8, n_seq_max 1, unified, n_ubatch 2 (SWA child: min(8, 2 + 2) = 4
+  cells), K f16, V f32. Six tokens of sequence 0 at positions 0..5 in
+  ubatches of 2: the base child holds cells 0..5 = pos 0..5; the SWA child
+  (llama_kv_cache::find_slot / apply_ubatch: the third ubatch wraps to the
+  cells of the masked positions 0 and 1) holds cells 0: pos 4, 1: pos 5,
+  2: pos 2, 3: pos 3. The K/V rows depend on the position, not the cell:
+  K[il][p][d] = k_val(il, p, d), V likewise. The partial file is sequence 0
+  with flags 1: positions 4, 5 (the window of position 5), cells 0, 1.
+
 Usage: python3 -I tests/data/gen_state_v1.py [output directory]
 Regenerate only for a deliberate format change (new state_format_id or
 envelope version), together with docs/state-format.md.
@@ -63,17 +80,24 @@ def fnv1a(data: bytes) -> int:
     return h
 
 
-def fingerprint(arch: str, heads: list, head_dim: int) -> int:
+ATTN_FULL, ATTN_SWA = 1, 2
+SWA_NONE, SWA_STANDARD = 0, 1
+
+
+def fingerprint(arch: str, heads: list, head_dim: int, kinds: list = None,
+                swa: int = SWA_NONE, n_swa: int = 0) -> int:
     """model_memory_spec::fingerprint (docs/state-format.md, "Model fingerprint").
-    heads: n_head_kv per layer (all attn_full, head_dim for K and V)."""
+    heads: n_head_kv per layer (head_dim for K and V); kinds: layer kinds
+    (default all attn_full); swa / n_swa: the window."""
     a = arch.encode()
     s = b"babe_kv.model_memory_spec.v1"
     s += struct.pack("<Q", len(a)) + a
     s += struct.pack("<Q", len(heads))
-    for n_head_kv in heads:
-        # kind attn_full, n_head_kv, head_dim_k, head_dim_v, n_embd_r, n_embd_s, kv_reuse_from
-        s += struct.pack("<IIIIIIi", 1, n_head_kv, head_dim, head_dim, 0, 0, -1)
-    s += struct.pack("<III", 0, 0, 1)  # swa none, n_swa, n_pos_per_token
+    for il, n_head_kv in enumerate(heads):
+        kind = kinds[il] if kinds else ATTN_FULL
+        # kind, n_head_kv, head_dim_k, head_dim_v, n_embd_r, n_embd_s, kv_reuse_from
+        s += struct.pack("<IIIIIIi", kind, n_head_kv, head_dim, head_dim, 0, 0, -1)
+    s += struct.pack("<III", swa, n_swa, 1)  # swa, n_swa, n_pos_per_token
     s += struct.pack("<BB", 1, 0)  # causal, alibi
     s += struct.pack("<Biiff", 1, head_dim, 0, 10000.0, 1.0)  # rope
     return fnv1a(s)
@@ -166,21 +190,31 @@ def stream_block(cfg: dict, s: int, cells: list) -> bytes:
 
 
 def header(cfg: dict) -> bytes:
-    fid = b"babe.kv.1"
+    fid = cfg.get("format_id", b"babe.kv.1")
     n_stream = 1 if cfg["unified"] else cfg["n_seq_max"]
     h = b"BABEKV" + struct.pack("<I", 1)
     h += struct.pack("<I", len(fid)) + fid
-    h += struct.pack("<Q", fingerprint(cfg["arch"], cfg["heads"], cfg["head_dim"]))
-    h += struct.pack("<I", 0)  # memory kind attention
+    h += struct.pack("<Q", fingerprint(cfg["arch"], cfg["heads"], cfg["head_dim"],
+                                       cfg.get("kinds"), cfg.get("swa", SWA_NONE),
+                                       cfg.get("n_swa", 0)))
+    h += struct.pack("<I", cfg.get("kind", 0))  # memory kind (0 attention, 1 attention_swa)
     h += struct.pack("<Q", params_digest(cfg["type_k"], cfg["type_v"], cfg["v_trans"]))
     h += struct.pack("<II", cfg["type_k"], cfg["type_v"])
     h += struct.pack("<III", cfg["kv_size"], cfg["n_seq_max"], n_stream)
     h += struct.pack("<BBBB", int(cfg["unified"]), int(cfg["v_trans"]), 0, 0)
-    h += struct.pack("<Ii", 0, cfg["seq"])  # flags, seq
+    h += struct.pack("<Ii", cfg.get("flags", 0), cfg["seq"])  # flags, seq
     return h
 
 
 def payload(cfg: dict) -> bytes:
+    if "sections" in cfg:
+        # composite payload: u32 n_sections, then per child u32 tag, u64
+        # n_bytes and the child's babe.kv.1 payload
+        p = struct.pack("<I", len(cfg["sections"]))
+        for tag, child in cfg["sections"]:
+            c = payload(child)
+            p += struct.pack("<IQ", tag, len(c)) + c
+        return p
     streams = cfg["streams"]
     p = struct.pack("<I", len(streams))
     for s, cells in enumerate(streams):
@@ -212,8 +246,31 @@ def configs() -> dict:
         cfg["row"] = (lambda tk, tv: lambda is_v, il, s, c, n: kv_rows(is_v, il, s, c, n, tk, tv))(
             cfg["type_k"], cfg["type_v"])
     streams["row"] = q8_row
+
+    # kv_iswa: K/V rows by position; each child payload is a one-layer kv
+    # payload of its own cells (layer il of the spec is the child's only layer)
+    def iswa_child(il: int, cells: list) -> dict:
+        pos_of = {c: p for c, p, _ in cells}
+
+        def row(is_v: bool, child_il: int, s: int, c: int, n: int) -> bytes:
+            del child_il, s
+            f = v_val if is_v else k_val
+            return encode_row(F32 if is_v else F16, [f(il, pos_of[c], d) for d in range(n)])
+
+        return {"heads": [1], "head_dim": 4, "type_k": F16, "type_v": F32, "v_trans": False,
+                "streams": [cells], "row": row}
+
+    iswa = dict(base, arch="golden-iswa", heads=[1, 1], kinds=[ATTN_FULL, ATTN_SWA],
+                swa=SWA_STANDARD, n_swa=2, kind=1, format_id=b"babe.kv_iswa.1", type_k=F16,
+                type_v=F32, v_trans=False, n_seq_max=1,
+                sections=[(1, iswa_child(0, [(c, c, [0]) for c in range(6)])),
+                          (2, iswa_child(1, [(0, 4, [0]), (1, 5, [0]), (2, 2, [0]),
+                                             (3, 3, [0])]))])
+    iswa_partial = dict(iswa, flags=1, seq=0,
+                        sections=[(2, iswa_child(1, [(0, 4, [0]), (1, 5, [0])]))])
     return {"state_v1.bin": plain, "state_v1_vtrans.bin": vtrans, "state_v1_seq.bin": seq,
-            "state_v1_streams.bin": streams}
+            "state_v1_streams.bin": streams, "state_v1_iswa.bin": iswa,
+            "state_v1_iswa_partial.bin": iswa_partial}
 
 
 def main() -> None:

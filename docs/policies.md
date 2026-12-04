@@ -176,6 +176,30 @@ memories cannot remove a partial range, and their state was already written
 in place; the engine must call `seq_rm(s, -1, -1)` or restore a checkpoint
 for them.
 
+## Windowed composites (`kv_iswa`)
+
+The helpers take any `memory_i`; for `kv_iswa` (S-59):
+
+- the composite reports the SWA child's positions and the spec's window in
+  `memory_info`, so `can_reuse_prefix` / `can_continue_at` tell whether the
+  SWA child still holds the window of `n_past` (G-16: 60 tokens in a 12-cell
+  SWA child leave 48..59, so a prefix of 9 cannot be kept; with `swa_full`
+  it can). An identical prompt is always kept (the window of the last
+  position is never evicted), unless the slot generated beyond it (G-17);
+- `checkpoint_store` stores `state_partial_only`, i.e. the SWA section of the
+  sequence (its window), and `restore_at_or_before` reads it atomically; the
+  read truncates the base child behind the restored position;
+- `context_shift` needs `get_can_shift()`, i.e. children of equal size
+  (`swa_full`, or a window that needs every cell); otherwise it returns
+  `false` and changes nothing;
+- `rollback_ubatch` / `rollback_batch` remove the batch from both children,
+  but cannot bring back what its placement evicted from the SWA child: call
+  `can_reuse_prefix` before continuing;
+- a sequence whose window is gone must be removed (`seq_rm(seq, -1, -1)`)
+  before it starts over: a batch that does not continue behind the base
+  child's positions is `invalid_batch` (S-58). `prompt_cache_reuse` does
+  this when it re-processes.
+
 ## Chunking (`chunk_sizes`)
 
 `chunk_sizes(n, chunk)` (core, `batch_allocr.hpp`) splits a prompt of `n`

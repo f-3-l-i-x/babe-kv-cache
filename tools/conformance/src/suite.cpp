@@ -1233,6 +1233,14 @@ class kv_model {
     }
     prune(cells);
   }
+  void div(seq_id_t s, pos_t p0, pos_t p1, int d) {
+    norm(p0, p1);
+    for (cell& c : streams_[stream_of(s)]) {
+      if (c.pos >= p0 && c.pos < p1 && c.seqs.contains(s)) {
+        c.pos /= d;
+      }
+    }
+  }
   void clear() {
     for (auto& st : streams_) {
       st.clear();
@@ -1336,27 +1344,74 @@ void c13(ctx& c, const target& t) {
         what = "seq_keep(" + std::to_string(s) + ")";
         m.seq_keep(s);
         model.keep(s);
-      } else if (w < 92 && can_add && model.pmax(s) >= 0) {
+      } else if (w < 87 && can_add && model.pmax(s) >= 0) {
+        // seq_add of [p0, p1) with a random end (-1: the rest of the
+        // sequence), never merging positions: the shifted cells must not land
+        // on a position the sequence keeps
         const auto pos = model.positions(s);
         const pos_t p0 = pos[rng.below(static_cast<uint32_t>(pos.size()))];
+        pos_t p1 = rng.below(3) == 0 ? -1
+                                     : p0 + 1 +
+                                           static_cast<pos_t>(rng.below(static_cast<uint32_t>(
+                                               std::max<pos_t>(model.pmax(s) - p0, 0) + 3)));
         pos_t d = 1 + static_cast<pos_t>(rng.below(3));
         if (rng.below(2) == 0) {
-          // a negative shift only where it cannot merge positions
-          bool clash = false;
-          for (const pos_t p : pos) {
-            clash = clash || (p < p0 && p >= p0 - d);
-          }
-          d = clash ? d : -d;
+          d = -d;
         }
-        what = "seq_add" + range_str(s, p0, -1) + " by " + std::to_string(d);
-        if (model.shared(s, p0, -1)) {
+        auto merges = [&](pos_t end, pos_t by) {
+          const pos_t hi = end < 0 ? INT32_MAX : end;
+          for (const pos_t p : pos) {
+            if (p >= p0 && p < hi) {
+              const pos_t q = p + by;
+              for (const pos_t o : pos) {
+                if ((o < p0 || o >= hi) && o == q) {
+                  return true;
+                }
+              }
+            }
+          }
+          return false;
+        };
+        if (merges(p1, d)) {
+          d = -d;  // the other direction
+        }
+        if (merges(p1, d)) {
+          p1 = -1;  // the whole tail moved up cannot merge
+          d = std::abs(d);
+        }
+        what = "seq_add" + range_str(s, p0, p1) + " by " + std::to_string(d);
+        if (model.shared(s, p0, p1)) {
           expect_throws(c, errc::unsupported, at + what + " on shared cells",
-                        [&] { m.seq_add(s, p0, -1, d); });
+                        [&] { m.seq_add(s, p0, p1, d); });
         } else {
-          m.seq_add(s, p0, -1, d);
-          model.shift(s, p0, -1, d);
+          m.seq_add(s, p0, p1, d);
+          model.shift(s, p0, p1, d);
           const memory_status st = e.update(c);
           c.require(st == memory_status::success,
+                    at + what + ": init_update returned " + std::string(to_string(st)));
+        }
+      } else if (w < 92 && can_add && model.pmax(s) >= 0) {
+        // seq_div of a random range by 2..4 (positions may merge, S-24)
+        const pos_t top = model.pmax(s) + 2;
+        const pos_t p0 =
+            rng.below(3) == 0 ? -1 : static_cast<pos_t>(rng.below(static_cast<uint32_t>(top)));
+        const pos_t p1 =
+            rng.below(3) == 0 ? -1 : std::max<pos_t>(p0, 0) + 1 + static_cast<pos_t>(rng.below(8));
+        const int d = 2 + static_cast<int>(rng.below(3));
+        what = "seq_div" + range_str(s, p0, p1) + " by " + std::to_string(d);
+        if (model.shared(s, p0, p1)) {
+          expect_throws(c, errc::unsupported, at + what + " on shared cells",
+                        [&] { m.seq_div(s, p0, p1, d); });
+        } else {
+          // a K-shift is pending iff the range holds a cell of s
+          bool any = false;
+          for (const pos_t p : model.positions(s)) {
+            any = any || (p >= std::max<pos_t>(p0, 0) && (p1 < 0 || p < p1));
+          }
+          m.seq_div(s, p0, p1, d);
+          model.div(s, p0, p1, d);
+          const memory_status st = e.update(c);
+          c.require(st == (any ? memory_status::success : memory_status::no_update),
                     at + what + ": init_update returned " + std::string(to_string(st)));
         }
       } else if (w < 93) {

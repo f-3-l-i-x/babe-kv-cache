@@ -37,6 +37,9 @@ struct config_space {
   // so the configurations of the metadata properties stay as in M4
   uint32_t pct_types = 0;    // f16 / q8_0 K and V (q8_0 with head_dim 32)
   uint32_t pct_v_trans = 0;  // transposed V (only with a float type_v)
+  // iSWA (M8); 0 keeps the configurations above unchanged
+  uint32_t pct_iswa = 0;      // kv_cache_iswa (2 or 3 layers, always a window)
+  uint32_t pct_swa_full = 0;  // of those: swa_full (the children can shift)
 };
 
 /// Mix of the generated ops.
@@ -60,13 +63,25 @@ struct gen_options {
   /// P-RING: short decodes, periodic removal of the oldest positions and
   /// context shifts, long runs.
   bool ring = false;
+  /// P-SWA-1: an engine's use of a windowed memory. Before a sequence is
+  /// continued, it is removed entirely if policies::can_continue_at says
+  /// the window lost what the next token needs; seq_rm removes tails (or
+  /// whole sequences) and seq_cp copies whole sequences only. Set w_add,
+  /// w_div, w_state and w_ckpt to 0 (they move or restore positions).
+  bool swa_engine = false;
 };
 
 [[nodiscard]] kv_case_config random_config(rng& r, const config_space& space);
 
-/// Deterministic for (cfg, seed, opt).
+/// Deterministic for (cfg, seed, opt). With cfg.iswa the generator keeps a
+/// shadow_iswa (positions of the composite) instead of a shadow_kv.
 [[nodiscard]] std::vector<op> generate_ops(const kv_case_config& cfg, uint64_t seed,
                                            const gen_options& opt);
+
+/// policies::can_continue_at for a sequence with stored positions
+/// [pos_min, pos_max] of a cache with the window of cfg (attention only):
+/// the next token at pos_max + 1 sees nothing the cache has lost.
+[[nodiscard]] bool window_continuable(const kv_case_config& cfg, pos_t pos_min, pos_t pos_max);
 
 /// Applies an op to the model as the runner would (predicted outcome; the
 /// model only changes where the op succeeds).

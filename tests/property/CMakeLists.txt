@@ -13,4 +13,6 @@ babe_kv_add_test(babe_kv_property
     prop_ring_test.cpp
     prop_shift_test.cpp
     prop_state_test.cpp
+    prop_swa_eq_test.cpp
+    prop_swa_test.cpp
   LINK_LIBRARIES babe_kv babe_kv_policies babe_kv_ref babe_kv_testkit)

@@ -73,6 +73,10 @@ enum class shadow_fault : uint8_t {
   split_short,          // the reference split uses n_ubatch - 1 (n_ubatch > 1)
   state_no_window,      // a sequence state also keeps SWA-masked cells
   load_keeps_target,    // reading a sequence state does not clear the target first
+  // shadow_iswa (M8)
+  iswa_base_positions,  // the composite reports the base child's positions
+  iswa_no_truncate,     // a state_partial_only read leaves the base child as it was
+  iswa_no_precheck,     // a sequence operation changes the children that accept it
 };
 
 /// Element d (of n_embd_{k,v}_gqa) of the K (is_v = false) or V row that the
@@ -214,6 +218,13 @@ class shadow_kv {
   // --- decode
   /// Predicts init_batch for the op (no change).
   [[nodiscard]] shadow_decode_plan plan_decode(const op& o) const;
+  /// Batch validation of plan_decode (batch_allocr::init with this memory):
+  /// false with the reason if the batch is invalid, otherwise the resolved
+  /// position of every token.
+  [[nodiscard]] bool validate_batch(const op& o, std::vector<pos_t>& positions,
+                                    std::string& why) const {
+    return batch_valid(o, positions, why);
+  }
   /// Reference split of init_batch, independent of batch_allocr: the token
   /// indices of every ubatch. One stream: split_simple (input order, n_ubatch
   /// at a time); several streams (one sequence per token): split_seq with

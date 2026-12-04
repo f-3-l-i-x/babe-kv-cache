@@ -175,6 +175,12 @@ position of each affected sequence (`seq_rm(seq, p_ckpt + 1, -1)`; a
 sequence without cells is removed from the base cache too), so a checkpoint
 restore leaves both children consistent.
 
+Golden files: `tests/data/state_v1_iswa.bin` (whole memory, both sections,
+SWA cells out of position order) and `state_v1_iswa_partial.bin` (a
+`state_partial_only` sequence state, the SWA section of a checkpoint), from
+the same independent encoder `tests/data/gen_state_v1.py`; `save_state` must
+reproduce them byte for byte (`G17StateIswa.*`).
+
 ### `recurrent`
 
 Follows with M9 (plan 8).
@@ -206,7 +212,8 @@ without an id gets `<name>/1`. A change of a payload layout needs a new id; a
 change of the envelope a new envelope version. The golden files (G-17, kv)
 freeze `babe.kv.1` and envelope version 1: they are produced by the
 independent encoder `tests/data/gen_state_v1.py`, and `save_state` must
-reproduce each byte for byte (`G17State.*`, `Files/G17Layout.*`), and each
+reproduce each byte for byte (`G17State.*`, `Files/G17Layout.*`; the
+`babe.kv_iswa.1` files: `G17StateIswa.*`), and each
 must load with the expected cells and K/V elements:
 
 | File | Covers |
@@ -215,6 +222,8 @@ must load with the expected cells and K/V elements:
 | `state_v1_vtrans.bin` | transposed V (f16), layer widths 8 and 4, a hole (two cell runs): the element order per dimension and run |
 | `state_v1_seq.bin` | a sequence state: only the cells of sequence 1, each with `n_seq_id = 1` and the id 1, three runs |
 | `state_v1_streams.bin` | three stream blocks, the middle one empty (`cell_count = 0` only), q8_0 rows |
+| `state_v1_iswa.bin` | `babe.kv_iswa.1`: both tagged sections of a `kv_iswa`, the SWA cells out of position order (M8) |
+| `state_v1_iswa_partial.bin` | `babe.kv_iswa.1`, `state_partial_only` sequence state: the SWA section only (M8) |
 
 Regenerate them only together with a deliberate format change:
 

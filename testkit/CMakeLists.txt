@@ -5,11 +5,14 @@
 add_library(babe_kv_testkit STATIC
   src/engine_sim.cpp
   src/env.cpp
+  src/iswa_runner.cpp
+  src/kv_check.cpp
   src/kv_runner.cpp
   src/op.cpp
   src/op_generator.cpp
   src/poison_allocator.cpp
   src/property.cpp
+  src/shadow_iswa.cpp
   src/shadow_model.cpp
   src/shrinker.cpp)
 add_library(babe_kv::babe_kv_testkit ALIAS babe_kv_testkit)

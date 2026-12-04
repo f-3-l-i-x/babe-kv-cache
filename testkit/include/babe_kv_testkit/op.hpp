@@ -37,10 +37,20 @@ struct kv_case_config {
   dtype type_v = dtype::f32;
   bool v_trans = false;
   uint32_t head_dim = 4;
+  // iSWA (M8): a kv_cache_iswa instead of a kv_cache. Its layers alternate
+  // attn_full (even il) and attn_swa (odd il, window swa / n_swa; needs
+  // n_layer >= 2 and swa != none); swa_full gives the SWA child kv_size cells.
+  bool iswa = false;
+  bool swa_full = false;
 
   [[nodiscard]] uint32_t n_stream() const noexcept { return unified ? 1 : n_seq_max; }
-  /// Spec: n_layer layers with 2 KV heads of dim head_dim (attn_swa if swa != none).
+  /// Spec: n_layer layers with 2 KV heads of dim head_dim (attn_swa if swa !=
+  /// none; with iswa only the odd layers).
   [[nodiscard]] model_memory_spec spec() const;
+  /// iSWA: the configuration a child of the kv_cache_iswa behaves like (the
+  /// shadow model of that child): base = kv_size cells without a window,
+  /// swa = kv_cache_iswa::swa_size cells with the window.
+  [[nodiscard]] kv_case_config iswa_child(bool swa_child) const;
   [[nodiscard]] memory_params params() const;
   /// One-line description ("kv_size=16 n_seq_max=2 unified ...").
   [[nodiscard]] std::string describe() const;

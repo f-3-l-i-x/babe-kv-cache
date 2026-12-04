@@ -20,13 +20,13 @@ through a stable C ABI v1.
 
 ## Status
 
-Milestones **M0 to M7** are done: scaffold and
+Milestones **M0 to M8** are done: scaffold and
 CI, core types and numerics, batch allocator, the standard KV cache
 (metadata and tensor data), the testkit with the property tests, a toy
 transformer that checks decoding through the cache against a cache-free
-reference, the plugin architecture of M6, and the state I/O, K-shift and
-engine policies of M7; of M8 the composite base and the sliding-window cache
-(part A):
+reference, the plugin architecture of M6, the state I/O, K-shift and
+engine policies of M7, and the composite base and the sliding-window cache
+of M8:
 
 - the memory registry, the plugin C ABI v1 with the SDK and
   `babe_kv_add_plugin()`, the `dlopen` loader and the loopback plugin (the
@@ -52,14 +52,18 @@ engine policies of M7; of M8 the composite base and the sliding-window cache
   chunk reuse `n_cache_reuse`), context shift, context checkpoints and the
   decode rollback, as described in [`docs/policies.md`](docs/policies.md).
 
-- the sliding-window cache `kv_iswa` (M8, part A): `composite_memory` (children
+- the sliding-window cache `kv_iswa` (M8): `composite_memory` (children
   that place the same ubatches, every sequence operation checked on every
   child first, atomic state reads across children) and `kv_cache_iswa` (a
   base cache for the full-attention layers and a SWA cache for the
   sliding-window layers, as `llama_kv_cache_iswa`), selected for models that
-  mix both layer kinds, also through the loopback plugin and the C facade.
+  mix both layer kinds, also through the loopback plugin and the C facade;
+  verified against a model of the composite in the testkit (P-ATOM,
+  P-SWA-1/2, P-SWA-ATOM, P-STATE, P-SHIFT), the golden tests G-16 / G-17 and
+  golden state files, with the engine policies (checkpoints of the window,
+  context shift with `swa_full`, rollback) and the conformance suite.
 
-The order of the remaining milestones (rest of M8, M9 to M11, v0.1 scope) is described
+The order of the remaining milestones (M9 to M11, v0.1 scope) is described
 in [`docs/plan.md`](docs/plan.md), section 15.
 
 ## Build

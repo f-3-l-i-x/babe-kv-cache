@@ -35,6 +35,12 @@
 //   isolation        P-ISO: an op on sequence A changed position, shift or
 //                    K/V bytes of a cell that another sequence B can still
 //                    see (hash per sequence)
+//   stale_context    iSWA (L1 / L2): a kept, partly applied context could
+//                    be applied after the memory changed or the allocator
+//                    was re-initialised
+//   window           iSWA, P-SWA-1 (run_options::check_window): the SWA
+//                    layers of a token see other positions than a full cache
+//                    with the window
 //
 // Data: after every applied ubatch the runner writes, for every layer, the
 // K/V rows h(payload) = payload_value(payload, il, K/V, d) of each token
@@ -60,7 +66,12 @@ struct run_options {
   shadow_fault fault = shadow_fault::none;  // mutation tests of the harness
   bool check_mask = true;
   bool check_data = true;       // P-MB data part (write via cpy, read via get)
-  bool check_isolation = true;  // P-ISO
+  bool check_isolation = true;  // P-ISO (kv only)
+  /// iSWA, P-SWA-1: for every token of an applied ubatch, the positions the
+  /// SWA layers see equal those the base layers see filtered by the window
+  /// (only for op sequences that continue a sequence only where
+  /// policies::can_continue_at allows it, see gen_options::swa_engine).
+  bool check_window = false;
 };
 
 /// Counters of what a run exercised (the property tests assert coverage).
@@ -89,6 +100,14 @@ struct run_stats {
   uint64_t state_saves = 0;        // successful save_state (state_rt, checkpoint)
   uint64_t state_loads = 0;        // successful load_state
   uint64_t state_load_errors = 0;  // refused load_state (mismatch, no_slot, corrupt, bad id)
+  // iSWA (M8)
+  uint64_t child_only_errors = 0;  // seq ops refused by exactly one child (P-ATOM)
+  uint64_t stale_refused = 0;      // stale contexts whose apply() was refused (L1 / L2)
+  uint64_t attempt1_decodes = 0;   // unified batches placed only by split attempt 1
+  uint64_t partial_reads = 0;      // state_partial_only reads (checkpoint restores)
+  uint64_t base_truncations = 0;   // partial reads that truncated the base child
+  uint64_t swa_scattered = 0;      // ubatches placed in non-contiguous SWA cells
+  uint64_t window_checks = 0;      // tokens compared for P-SWA-1
 
   void add(const run_stats& o);
   [[nodiscard]] std::string describe() const;
@@ -102,9 +121,21 @@ struct run_result {
   run_stats stats;
 };
 
-/// Runs the ops against a fresh kv_cache built from cfg. Exceptions of the
-/// cache that the model does not predict are reported as failures.
+/// Runs the ops against a fresh kv_cache built from cfg (a kv_cache_iswa
+/// with cfg.iswa, see run_iswa_case). Exceptions of the cache that the model
+/// does not predict are reported as failures.
 [[nodiscard]] run_result run_kv_case(const kv_case_config& cfg, std::span<const op> ops,
                                      const run_options& opt = {});
+
+/// The same against a kv_cache_iswa and shadow_iswa (cfg.iswa): every child
+/// is compared with its shadow child cell by cell (state, data, masks of a
+/// base and a SWA layer through the composite context), the composite's
+/// positions, breakdown, digests (V1, V2, P-ATOM for every sequence
+/// operation, also those that only one child refuses), V3, V4, V5, the
+/// split attempt, state I/O (S-55), the K-shift callbacks per child, and
+/// that a context is refused once any child changed (L1) or the allocator
+/// was re-initialised (L2). P-ISO is not checked for composites.
+[[nodiscard]] run_result run_iswa_case(const kv_case_config& cfg, std::span<const op> ops,
+                                       const run_options& opt = {});
 
 }  // namespace babe::kv::testkit

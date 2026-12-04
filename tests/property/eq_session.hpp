@@ -6,6 +6,12 @@
 // the session only uses operations that keep this exact (tail removal,
 // whole-sequence copies, seq_keep), so forward_full of a history is the
 // result a fresh run would give.
+//
+// A model with mixed full and sliding-window layers runs on a kv_cache_iswa
+// (P-SWA-2); forward_full then applies the window to the SWA layers. Such a
+// session continues a sequence only while policies::can_reuse_prefix holds
+// (otherwise the window lost what the next token needs, and the engine would
+// re-process the sequence: continuable()).
 #pragma once
 
 #include <gtest/gtest.h>
@@ -13,13 +19,18 @@
 #include <babe_kv/batch_allocr.hpp>
 #include <babe_kv/dtype.hpp>
 #include <babe_kv/kv_cache.hpp>
+#include <babe_kv/kv_cache_iswa.hpp>
+#include <babe_kv/memory.hpp>
 #include <babe_kv/params.hpp>
+#include <babe_kv/policies/prompt_cache.hpp>
 #include <babe_kv_ref/toy_transformer.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -68,6 +79,7 @@ struct cache_setup {
   uint32_t kv_size = 128;  // cells per stream
   uint32_t n_kv_pad = 1;
   uint32_t n_ubatch = 512;  // params.n_ubatch
+  bool swa_full = false;    // kv_cache_iswa: SWA child with kv_size cells
 };
 
 using part = std::pair<seq_id_t, std::vector<int32_t>>;  // tokens appended to a sequence
@@ -100,7 +112,7 @@ class eq_session {
   eq_session(const ref::toy_transformer& model, const cache_setup& cs)
       : model_(&model),
         cs_(cs),
-        kv_(model.spec(), params(cs)),
+        mem_(make_memory(model, cs)),
         hist_(cs.n_seq_max),
         pending_(cs.n_seq_max) {}
 
@@ -114,7 +126,18 @@ class eq_session {
     p.type_k = cs.layout.type_k;
     p.type_v = cs.layout.type_v;
     p.v_trans = cs.layout.v_trans;
+    p.swa_full = cs.swa_full;
     return p;
+  }
+
+  /// kv_cache_iswa for a model with mixed full and sliding-window layers,
+  /// otherwise kv_cache.
+  static std::unique_ptr<memory_i> make_memory(const ref::toy_transformer& model,
+                                               const cache_setup& cs) {
+    if (model.spec().classify() == memory_kind::attention_swa) {
+      return std::make_unique<kv_cache_iswa>(model.spec(), params(cs));
+    }
+    return std::make_unique<kv_cache>(model.spec(), params(cs));
   }
 
   /// Appends the parts (tokens of different parts interleaved round-robin
@@ -175,19 +198,19 @@ class eq_session {
 
   void rm_tail(seq_id_t s, pos_t p0) {
     verify(s);
-    EXPECT_TRUE(kv_.seq_rm(s, p0, -1));
+    EXPECT_TRUE(mem_->seq_rm(s, p0, -1));
     auto& h = hist_[static_cast<size_t>(s)];
     h.resize(std::min(h.size(), static_cast<size_t>(p0)));
   }
   void cp(seq_id_t src, seq_id_t dst) {
     verify(dst);
-    kv_.seq_cp(src, dst, -1, -1);
+    mem_->seq_cp(src, dst, -1, -1);
     hist_[static_cast<size_t>(dst)] = hist_[static_cast<size_t>(src)];
   }
   void keep(seq_id_t s) {
-    kv_.seq_keep(s);
+    mem_->seq_keep(s);
     for (seq_id_t q = 0; q < static_cast<seq_id_t>(hist_.size()); ++q) {
-      if (q != s && kv_.seq_to_stream(q) == kv_.seq_to_stream(s)) {
+      if (q != s && (cs_.unified || cs_.n_seq_max == 1)) {
         verify(q);
         hist_[static_cast<size_t>(q)].clear();
       }
@@ -207,7 +230,20 @@ class eq_session {
     return e;
   }
 
-  [[nodiscard]] kv_cache& kv() noexcept { return kv_; }
+  /// The kv_cache (throws for a kv_cache_iswa session).
+  [[nodiscard]] kv_cache& kv() {
+    auto* k = dynamic_cast<kv_cache*>(mem_.get());
+    if (k == nullptr) {
+      throw std::logic_error("eq_session: not a kv_cache");
+    }
+    return *k;
+  }
+  [[nodiscard]] memory_i& mem() noexcept { return *mem_; }
+  /// policies::can_reuse_prefix for the next token of s: false if the window
+  /// lost what that token needs (only possible with a sliding window).
+  [[nodiscard]] bool continuable(seq_id_t s) const {
+    return policies::can_reuse_prefix(*mem_, s, static_cast<pos_t>(history(s).size()));
+  }
   [[nodiscard]] const std::vector<int32_t>& history(seq_id_t s) const {
     return hist_[static_cast<size_t>(s)];
   }
@@ -243,9 +279,9 @@ class eq_session {
            ref::toy_run_options opt) {
     opt.n_seq_max = cs_.n_seq_max;
     opt.n_ubatch = n_ubatch != 0 ? n_ubatch : cs_.n_ubatch;
-    const ref::toy_decode_result r = model_->decode(kv_, balloc_, batch, opt);
+    const ref::toy_decode_result r = model_->decode(*mem_, balloc_, batch, opt);
     EXPECT_EQ(r.status, memory_status::success);
-    kv_.check_invariants();
+    mem_->check_invariants();
     out_ = r.out;
     if (r.status != memory_status::success) {
       err_ = INFINITY;
@@ -259,7 +295,7 @@ class eq_session {
 
   const ref::toy_transformer* model_;
   cache_setup cs_;
-  kv_cache kv_;
+  std::unique_ptr<memory_i> mem_;
   batch_allocr balloc_;
   std::vector<std::vector<int32_t>> hist_;
   std::vector<std::vector<std::pair<size_t, std::vector<float>>>> pending_;

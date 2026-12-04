@@ -24,6 +24,7 @@
 #include <babe_kv/error.hpp>
 #include <babe_kv/io.hpp>
 #include <babe_kv/kv_cache.hpp>
+#include <babe_kv/kv_cache_iswa.hpp>
 #include <babe_kv/memory.hpp>
 #include <babe_kv/ops.hpp>
 #include <babe_kv/params.hpp>
@@ -583,6 +584,128 @@ TEST(PShift, ToleranceCalibration) {
     EXPECT_LE(worst.k, k_tolerance(t)) << traits(t).name;
   }
 }
+
+// --- kv_iswa (M8) ----------------------------------------------------------
+
+// iSWA toy model: layers alternate sliding-window (even il, window n_swa) and
+// full attention, so layer 0 is a SWA layer whose K depends only on token and
+// position.
+ref::toy_config iswa_toy(uint32_t n_layer, uint64_t seed, uint32_t n_swa) {
+  ref::toy_config c = toy(n_layer, seed);
+  c.swa = swa_type::standard;
+  c.n_swa = n_swa;
+  c.swa_layers.assign(n_layer, false);
+  for (uint32_t il = 0; il < n_layer; il += 2) {
+    c.swa_layers[il] = true;
+  }
+  return c;
+}
+
+memory_params iswa_params(dtype t, bool swa_full) {
+  memory_params p = cache_params(t, t, 96);
+  p.n_ubatch = 8;
+  p.swa_full = swa_full;
+  return p;
+}
+
+// K of layer 0 (the SWA child) of every occupied SWA cell against a fresh
+// kv_iswa that decodes the cell's token alone at the cell's position.
+// token_at[p - pos_offset] is the token at position p.
+float swa_k_vs_fresh(const ref::toy_transformer& m, const kv_cache_iswa& mem,
+                     const std::vector<int32_t>& token_at, pos_t pos_offset) {
+  const kv_cache& w = *mem.get_swa();
+  float err = 0.0F;
+  batch_allocr balloc;
+  for (uint32_t i = 0; i < w.get_size(); ++i) {
+    if (w.cells(0).is_empty(i)) {
+      continue;
+    }
+    const pos_t p = w.cells(0).pos_get(i);
+    kv_cache_iswa fresh(m.spec(), iswa_params(w.params().type_k, false));
+    (void)decode(m, fresh, balloc, {token_at.at(static_cast<size_t>(p - pos_offset))}, {p});
+    uint32_t cell = 0;
+    while (fresh.get_swa()->cells(0).is_empty(cell)) {
+      ++cell;
+    }
+    err = max_err(err, max_abs_diff(k_row(w, i), k_row(*fresh.get_swa(), cell)));
+  }
+  return err;
+}
+
+class PShiftIswa : public ::testing::TestWithParam<dtype_case> {};
+
+// With swa_full the children have equal sizes and the composite can shift: a
+// whole-sequence shift keeps every relative position (also inside the
+// window), so the outputs equal forward_full at the new positions, and the
+// SWA layer's K equals a fresh run at the new position.
+TEST_P(PShiftIswa, WholeSequenceShiftWithSwaFull) {
+  const dtype t = GetParam().type_k;
+  for (const auto& [p_first, d] : {std::pair<pos_t, pos_t>{0, 37}, {50, -50}}) {
+    const ref::toy_transformer m(iswa_toy(3, 23, 6));
+    kv_cache_iswa mem(m.spec(), iswa_params(t, true));
+    ASSERT_TRUE(mem.get_can_shift());
+    batch_allocr balloc;
+    const std::vector<int32_t> ids = token_ids(91, 32, m.config().n_vocab);
+    const std::vector<int32_t> prompt(ids.begin(), ids.begin() + 24);
+    const std::vector<int32_t> more(ids.begin() + 24, ids.end());
+    (void)decode(m, mem, balloc, prompt, iota_pos(p_first, prompt.size()));
+    mem.seq_add(0, -1, -1, d);
+    const pos_t p_new = p_first + d;
+    EXPECT_EQ(mem.seq_pos_max(0), p_new + 23);
+    memory_status st = memory_status::success;
+    (void)decode(m, mem, balloc, more, iota_pos(p_new + 24, more.size()), &st);
+    EXPECT_EQ(st, memory_status::failed_prepare);  // V5
+    ASSERT_TRUE(update(mem, rope_shift_fn(m.spec())));
+    EXPECT_LE(swa_k_vs_fresh(m, mem, prompt, p_new), k_tolerance(t));
+    const auto got = decode(m, mem, balloc, more, iota_pos(p_new + 24, more.size()));
+    EXPECT_LE(out_diff(got, m.forward_full(ids, iota_pos(p_new, ids.size())), prompt.size()),
+              tolerance(t))
+        << "shift " << d;
+    mem.check_invariants();
+  }
+}
+
+// The server's context shift on kv_iswa: with swa_full it moves both children
+// (the SWA layer's K equals a fresh run at the new position); without
+// swa_full get_can_shift() is false and context_shift refuses, unchanged.
+TEST_P(PShiftIswa, ContextShiftNeedsSwaFull) {
+  const dtype t = GetParam().type_k;
+  const ref::toy_transformer m(iswa_toy(2, 29, 8));
+  const std::vector<int32_t> ids = token_ids(93, 40, m.config().n_vocab);
+  for (const bool swa_full : {false, true}) {
+    SCOPED_TRACE(swa_full ? "swa_full" : "small swa");
+    kv_cache_iswa mem(m.spec(), iswa_params(t, swa_full));
+    batch_allocr balloc;
+    (void)decode(m, mem, balloc, ids, iota_pos(0, ids.size()));
+    const uint64_t digest = mem.state_digest();
+    const bool ok = policies::context_shift(mem, 0, 4, 10, rope_shift_fn(m.spec()));
+    EXPECT_EQ(ok, swa_full);
+    if (!ok) {
+      EXPECT_EQ(mem.state_digest(), digest);
+      continue;
+    }
+    EXPECT_FALSE(mem.get_base()->has_pending_shift());
+    EXPECT_FALSE(mem.get_swa()->has_pending_shift());
+    EXPECT_EQ(mem.seq_pos_max(0), 29);
+    EXPECT_EQ(mem.get_base()->seq_pos_min(0), 0);  // n_keep 4 kept in the base child
+    // position p now holds token p (p < 4) or token p + 10 (moved)
+    std::vector<int32_t> now(ids.begin(), ids.begin() + 4);
+    now.insert(now.end(), ids.begin() + 14, ids.end());
+    EXPECT_LE(swa_k_vs_fresh(m, mem, now, 0), k_tolerance(t));
+    // decoding continues at the shifted position
+    const auto more = token_ids(94, 3, m.config().n_vocab);
+    memory_status st = memory_status::failed_prepare;
+    (void)decode(m, mem, balloc, more, iota_pos(30, 3), &st);
+    EXPECT_EQ(st, memory_status::success);
+    mem.check_invariants();
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(AllTypes, PShiftIswa,
+                         ::testing::Values(dtype_case{dtype::f32, dtype::f32},
+                                           dtype_case{dtype::f16, dtype::f16},
+                                           dtype_case{dtype::q8_0, dtype::q8_0}),
+                         [](const auto& tp) { return name_of(tp.param); });
 
 }  // namespace
 }  // namespace babe::kv::test

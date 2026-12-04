@@ -373,6 +373,26 @@ Test: `AllTypes/ShiftRowsTest.ShiftsOnlyRowsWithDelta`.
 | Rationale | Plan section 7 ("reading is atomic", the base of context checkpoints) and contract V4; the framing makes a section boundary checkable and keeps the child payloads identical to the `kv` format. Deliberate babe extension of A6. |
 | Test | `IswaState.*` (layout, roundtrips, `PartialReadRestoresTheWindowAndTruncatesTheBase`, `EveryFailedReadLeavesBothChildrenUnchanged` with truncation at every section boundary, a malformed second section and a refused commit point, `SectionErrorsAreStateFormat`), conformance C-10 and C-15 for `kv_iswa` |
 
+### S-58 iSWA: a batch must continue behind the base child's positions (M8)
+
+| Field | Content |
+|---|---|
+| Topic | `init_batch` of `kv_cache_iswa` when the SWA child has lost every position of a sequence that the base child still holds (after the window moved on and `seq_rm(seq, p, -1)` removed the rest, or after a rollback, S-59) |
+| llama.cpp | The composite reports the SWA cache's positions (A3), so `llama_batch_allocr::init` sees an empty sequence and accepts any start position, e.g. 0. Each child's `apply_ubatch` places the tokens without a check; the base cache then holds the new position 0 next to the old positions of the same sequence, which a later token at those positions sees again: two histories are mixed (an evident bug). The server avoids it because it calls `seq_rm(slot, n_past, -1)` (`n_past = 0` here) before decoding. |
+| babe_kv | The base child's `prepare` (S-29) refuses such a batch: `init_batch` throws `error(invalid_batch)` before any child changes. The engine removes the sequence first (`seq_rm(seq, -1, -1)`, which `prompt_cache_reuse` does when it re-processes) or continues behind the base child's last position. G-16 pins the window and the refusal: 60 tokens in the plan's setup leave the SWA child with exactly 48..59 (derived from `llama_kv_cache::find_slot` / `apply_ubatch` and confirmed by the library), so `can_reuse_prefix(.., 9)` is false. |
+| Rationale | D5 (mixing histories is an evident bug) and V4 / S-29 (positions of a sequence increase beyond the stored ones in every child). |
+| Test | `G16.SwaChildKeepsTheLastTwelvePositions`, the iSWA model of the testkit (`shadow_iswa`: `iswa_decode_plan::from_init_batch`) in `PropIswa.*` |
+
+### S-59 Policies on kv_iswa: checkpoints, context shift and rollback (M8)
+
+| Field | Content |
+|---|---|
+| Topic | `babe_kv_policies` (`can_reuse_prefix`, `can_continue_at`, `prompt_cache_reuse`, `checkpoint_store`, `context_shift`, `rollback_ubatch` / `rollback_batch`) on the windowed composite (plan 10.2, section 7 "Consequence for the prompt cache") |
+| llama.cpp | llama-server uses the memory's `seq_pos_min` (the SWA cache's, A3) for its reuse rule, stores `PARTIAL_ONLY` checkpoints (the SWA cache), calls `seq_rm(slot, p0, -1)` after a restore, refuses the context shift when `llama_memory_can_shift` is false, and `llama_context::decode` rolls a failed ubatch back with `seq_rm`, which cannot bring back the cells that the ubatch's placement took over in the SWA cache (eviction and the I7 purge). |
+| babe_kv | The same, with the rules of S-48: `can_continue_at` uses the composite's `memory_info` (`swa`, `n_swa` of the spec) and its positions (the SWA child's), so a moved window makes the live state unusable and `prompt_cache_reuse` restores a checkpoint (`state_partial_only`: the SWA section only, a fraction of the sequence state) or re-processes; the restore truncates the base child in the same `state_read` (S-55). `context_shift` works only with children of equal size (`swa_full`, A4) and otherwise returns `false` unchanged. A rollback removes the ubatch from both children; what its placement evicted from the SWA child stays lost, and the engine's next `can_reuse_prefix` decides whether to continue or re-process. |
+| Rationale | D4 (the server's flow) with babe's atomic restore (S-55); the documentation of what a rollback cannot undo on a windowed memory. |
+| Test | `PoliciesIswa.*`, `EngineSimIswa.*`, `G16.PromptCacheReuseFallsBackToACheckpoint`, `G17Iswa.*`, `PShiftIswa.*` |
+
 ## Corrected plan expectations
 
 ### S-16 Batch validation rules of plan 4.4 (M2)
@@ -601,3 +621,33 @@ Test: `AllTypes/ShiftRowsTest.ShiftsOnlyRowsWithDelta`.
 | babe_kv | (1) A target that takes no transformer but an iSWA model gets the suite's models with layer 1 as a standard sliding-window layer (window 4; 8 in the toy models, and C-15 uses two layers). Targets: `kv_iswa` built-in, in-process ABI and `babe.loopback.kv_iswa` (the loopback plugin now exports two implementations). (2) Refined expectations, each following from plan section 7: C-02 `n - swa_size <= pos_min <= n - n_swa`; C-07 / C-11 count one cell per child and token; C-08 and C-15 re-process or restore a checkpoint when `can_reuse_prefix` says the window lost what the next token needs; a sequence state holds only the window (C-10); after operations on A, B can continue (`can_reuse_prefix`) instead of `pos_min == 0` (C-12); C-13 models the base child exactly (decode success, probe of layer 0) and the SWA child by bounds, and re-processes a sequence whose window was lost, like an engine; C-14 checks that a pending shift that cannot be performed stays blocking until `clear` (S-53). (3) The C facade selects `kv_iswa` for a model with mixed full and sliding-window layers, and `babe_kv_create_from_plugin` with the loopback needs the name now. |
 | Rationale | Plan 13.5 (conformance for every variant and path) and 15 (M8 "conformance for `kv_iswa`"). |
 | Test | `Matrix/Conformance.Check/kv_iswa_*`, `ConformanceCoverage.SkipsAreExplainedByCapabilities`, `HostFacade.IswaThroughTheRegistryAndTheLoopback`, `PluginLoader.LoopbackRegistersUnderItsName`, `RegistrySelect.MixedFullAndSlidingWindowSelectsKvIswa` |
+
+### S-60 G-16 and G-17 for kv_iswa: pinned values and the checkpoint path (M8)
+
+| Field | Content |
+|---|---|
+| Topic | Plan 13.3 G-16 ("the exact `seq_pos_min` will be fixed after cross-checking") and G-17 for `kv_iswa` (identical prompt, "with `swa_full`") |
+| llama.cpp | `find_slot` takes, from the head in ring order, the first cells that are empty or masked for their sequence's next position; `apply_ubatch` purges every position up to the largest overwritten one (I7). For a 12-cell SWA cache, window 4, and 60 tokens in ubatches of 8 (also 1 or 5) this leaves positions 48..59. |
+| babe_kv | G-16: `seq_pos_min = 48` (the C-02 bound `n - swa_size` is reached exactly), `can_reuse_prefix(.., 9)` false (48 > `first_visible(9)` = 6), true with `swa_full`; `prompt_cache_reuse` re-processes without a checkpoint and restores a checkpoint at pos 8 (window 5..8) to continue at 8. G-17: an identical prompt keeps `n_past = 20` also **without** `swa_full`, because the SWA child always holds the window of the last position (17..20 here); the checkpoint path appears when the slot generated beyond the prompt and the same prompt comes again: then the window moved on, the live state cannot be kept and the checkpoint at pos 15 (window 12..15) is restored (`n_past = 15`). In every case the recomputed output equals a fresh run within the S-32 tolerances. |
+| Rationale | Plan 13.3 asks to pin the value after verification; the plan's "`kv_iswa` (with `swa_full`)" for G-17 would suggest that the small SWA cache cannot keep an identical prompt, which the verified rules contradict. |
+| Test | `G16.*`, `G17Iswa.*`, `G17IswaEngine.IdenticalPromptRecomputesOneToken` |
+
+### S-61 Testkit and properties for kv_iswa (M8)
+
+| Field | Content |
+|---|---|
+| Topic | Plan 13.1 (shadow model, op generator, runner, shrinker, engine_sim for every variant) and 13.4 P-SWA-1/2, P-SWA-ATOM, P-ATOM (composite), P-STATE / P-SHIFT on `kv_iswa` |
+| llama.cpp | - (babe test infrastructure) |
+| babe_kv | (1) `shadow_iswa` models the composite with two `shadow_kv` children and the composite rules written out (S-52 to S-56, S-58); the unified split attempt 1 (sequence sets of shared tokens) takes its ubatches from `batch_allocr`, whose splits are verified separately, every other split is the independent reference. (2) `run_iswa_case` (reached through `run_kv_case` with `kv_case_config::iswa`) compares both children cell by cell, their K/V bytes, the masks of a full and a SWA layer through the composite context, the composite's positions and breakdown, digests after every refused or prepared operation (P-ATOM also when only one child refuses, P-SWA-ATOM with scattered SWA slots), the split attempt, the state I/O of S-55, the K-shift callbacks per child, and that kept contexts are refused after any change (L1) or a new `batch_allocr::init` (L2). P-ISO is not checked for composites (a sequence's visible cells differ per layer). (3) **P-SWA-1** is stated for an engine's use of the memory: "the SWA layers see exactly what a full cache with the window would see" holds only while a sequence is continued where `can_continue_at` allows (after a tail removal behind the window, nothing can restore what the SWA child evicted, G-16); the generator's `swa_engine` mode re-processes such a sequence, and the runner's `check_window` compares, for every token, the SWA child's visible positions with the base child's filtered by the window. That reuse never takes a visible cell is checked for every placement in every mode. (4) **P-SWA-2** compares a toy transformer with mixed layers on `kv_cache_iswa` with `forward_full` (window on the SWA layers) within S-32's tolerances, and checks that the SWA child holds per sequence a gap-free range (I7) of at most its size. (5) **P-SHIFT** on `kv_iswa` uses `swa_full`: a whole-sequence shift equals `forward_full` at the new positions; the context shift is checked through the SWA layer's K (layer 0, which depends only on token and position) against a fresh run, since the later full layer's K/V depend on the dropped context. |
+| Rationale | Plan 13.4 and 15 (M8); the oracle must not depend on the order of `kv_cache_iswa`'s own code. |
+| Test | `PropIswa.*`, `PropIswaHarness.*` (every iSWA oracle fault is found), `PSwa2.*`, `AllTypes/PShiftIswa.*` |
+
+### S-62 Conformance C-13: bounded `seq_add` and `seq_div` (M8)
+
+| Field | Content |
+|---|---|
+| Topic | Conformance check C-13 (200 model-based operations); open issue of M6: `seq_add` was only issued with `p1 = -1`, `seq_div` never |
+| llama.cpp | - |
+| babe_kv | C-13 issues `seq_add(s, p0, p1, d)` with a random end (`-1` or a bounded range, chosen so that no shifted position lands on a kept one) and `seq_div(s, p0, p1, d)` with random ranges and divisors 2..4 (positions may merge, S-24); both are rejected as `unsupported` on shared cells (S-21) and otherwise followed by `init_update` (`no_update` when the range holds no cell of the sequence). The cell model applies the same moves, so wrong `p0` / `p1` / `d` handling in an implementation (also through the C ABI) shows up as wrong positions, used cells or probe results. Memories that cannot shift (`kv_iswa` without equal child sizes) skip both. |
+| Rationale | Plan 13.5 C-13 ("model-based operations") should cover every sequence operation an implementation exports. |
+| Test | `Matrix/Conformance.Check/*_C13` |

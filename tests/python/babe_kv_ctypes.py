@@ -23,13 +23,19 @@ DTYPE_F32 = 0
 DTYPE_F16 = 1
 DTYPE_Q8_0 = 8
 LAYER_ATTN_FULL = 1
+LAYER_ATTN_SWA = 2
 PARAM_UNIFIED = 1
+PARAM_SWA_FULL = 4
+SWA_STANDARD = 1
+STATE_ALL = 0
+STATE_PARTIAL_ONLY = 1
 MODEL_CAUSAL = 1
 MODEL_HAS_ROPE = 4
 MASK_CAUSAL = 1
 WHICH_K = 0
 WHICH_V = 1
 KIND_ATTENTION = 0
+KIND_ATTENTION_SWA = 1
 CAP_ATTN_FULL = 1
 
 
@@ -187,6 +193,8 @@ _SIGNATURES = {
                                                ctypes.c_uint64, U32]),
     "babe_kv_seq_rm": (I32, [P, I32, I32, I32, ERR]),
     "babe_kv_seq_keep": (I32, [P, I32, ERR]),
+    "babe_kv_seq_add": (I32, [P, I32, I32, I32, I32, ERR]),
+    "babe_kv_update_rope": (I32, [P, U32, ctypes.POINTER(I32), ERR]),
     "babe_kv_seq_pos_range": (I32, [P, I32, ctypes.POINTER(I32), ctypes.POINTER(I32), ERR]),
     "babe_kv_state_digest": (I32, [P, ctypes.POINTER(ctypes.c_uint64), ERR]),
     "babe_kv_state_write": (I32, [P, ctypes.POINTER(Io), I32, U32, ERR]),
@@ -230,14 +238,17 @@ def check(lib, status, err):
 
 
 class Spec:
-    """A model spec with n_layer full-attention layers and params (f32)."""
+    """A model spec with n_layer full-attention layers and params (f32).
+    swa_layers: indices of sliding-window layers (window swa_type / n_swa);
+    a mix of full and sliding-window layers selects kv_iswa."""
 
     def __init__(self, n_layer, n_head_kv, head_dim, kv_size, n_seq_max=1, unified=False,
-                 n_ubatch=512, dtype=DTYPE_F32):
+                 n_ubatch=512, dtype=DTYPE_F32, swa_layers=(), swa_type=SWA_STANDARD, n_swa=0,
+                 swa_full=False):
         self.layers = (LayerSpec * n_layer)()
-        for l in self.layers:
+        for il, l in enumerate(self.layers):
             l.struct_size = ctypes.sizeof(LayerSpec)
-            l.kind = LAYER_ATTN_FULL
+            l.kind = LAYER_ATTN_SWA if il in swa_layers else LAYER_ATTN_FULL
             l.n_head_kv = n_head_kv
             l.head_dim_k = head_dim
             l.head_dim_v = head_dim
@@ -250,6 +261,9 @@ class Spec:
         self.spec.layers = ctypes.cast(self.layers, ctypes.POINTER(LayerSpec))
         self.spec.n_pos_per_token = 1
         self.spec.flags = MODEL_CAUSAL
+        if swa_layers:
+            self.spec.swa_type = swa_type
+            self.spec.n_swa = n_swa
         self.params = Params()
         self.params.struct_size = ctypes.sizeof(Params)
         self.params.kv_size = kv_size
@@ -257,6 +271,6 @@ class Spec:
         self.params.n_ubatch = n_ubatch
         self.params.type_k = dtype
         self.params.type_v = dtype
-        self.params.flags = PARAM_UNIFIED if unified else 0
+        self.params.flags = (PARAM_UNIFIED if unified else 0) | (PARAM_SWA_FULL if swa_full else 0)
         self.params.n_kv_pad = 1
         self.params.option_size = 24
