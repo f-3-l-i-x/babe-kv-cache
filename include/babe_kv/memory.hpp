@@ -149,14 +149,20 @@ class BABE_KV_EXPORT attn_context_i {
   /// Visible cells [0, n_kv) after apply(), padded to n_kv_pad; 0 for a layer
   /// that is not in this memory.
   [[nodiscard]] virtual uint32_t get_n_kv(int32_t il) const noexcept = 0;
-  /// Write K/V of the current ubatch (f32|f16, ne = {n_embd_{k,v}_gqa, n_tokens})
-  /// into the slot cells. false on a wrong layer, shape or dtype.
+  /// Write K/V of the current ubatch (f32|f16, ne = {n_embd_{k,v}_gqa, n_tokens}
+  /// or {head_dim, n_head_kv, n_tokens} with packed heads; dense elements,
+  /// any token stride) into the slot cells, converted to the cache dtype.
+  /// Only after apply() of the current ubatch. false (nothing written) on a
+  /// wrong layer, shape or dtype, before apply() or on a stale context.
   [[nodiscard]] virtual bool cpy_k(int32_t il, const tensor_view& k_cur) noexcept = 0;
   [[nodiscard]] virtual bool cpy_v(int32_t il, const tensor_view& v_cur) noexcept = 0;
   /// View of the cells [0, n_kv) of stream s, ne = {head_dim_k, n_head_kv,
-  /// n_kv, 1}; data == nullptr on error.
+  /// n_kv, 1} in the cache dtype (ggml strides; for q8_0 nb[0] is the block
+  /// size). Valid after apply() until the next mutating call (L1); data ==
+  /// nullptr on error (wrong layer or stream, not applied, stale context).
   [[nodiscard]] virtual tensor_view get_k(int32_t il, uint32_t s) const noexcept = 0;
-  /// Like get_k; rows or transposed (v_trans).
+  /// Like get_k with head_dim_v; rows, or with v_trans the transposed layout
+  /// expressed through the strides (nb[0] > nb[2]).
   [[nodiscard]] virtual tensor_view get_v(int32_t il, uint32_t s) const noexcept = 0;
   /// KQ mask of stream s: rows = stream_tokens(s), columns = cells [0, n_kv);
   /// element (r, j) at dst[r * row_stride + j] (row_stride in elements, no

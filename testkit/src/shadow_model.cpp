@@ -156,6 +156,11 @@ shadow_kv::shadow_kv(const kv_case_config& cfg) : cfg_(cfg) {
   cells_.assign(ns, std::vector<shadow_cell>(cfg.kv_size));
   heads_.assign(ns, 0);
   has_shift_.assign(ns, false);
+  data_.assign(ns, std::vector<uint64_t>(cfg.kv_size, 0));
+}
+
+uint64_t shadow_kv::data(uint32_t stream, uint32_t i) const {
+  return data_.at(stream).at(i);
 }
 
 const shadow_cell& shadow_kv::cell(uint32_t stream, uint32_t i) const {
@@ -348,6 +353,9 @@ errc shadow_kv::seq_rm(seq_id_t s, pos_t p0, pos_t p1) {
       }
       if (emptied) {
         freed = std::min(freed, i);
+        if (fault_ == shadow_fault::rm_zeroes_data) {
+          data_[st][i] = 0;
+        }
       }
     }
     move_head_back(st, freed);
@@ -462,6 +470,9 @@ errc shadow_kv::seq_cp(seq_id_t src, seq_id_t dst, pos_t p0, pos_t p1) {
     }
   }
   heads_[sd] = heads_[ss];
+  if (fault_ != shadow_fault::no_stream_data_copy) {
+    data_[sd] = data_[ss];  // every layer, the whole stream (ops::copy_stream)
+  }
   return errc::ok;
 }
 
@@ -541,10 +552,15 @@ errc shadow_kv::seq_div(seq_id_t s, pos_t p0, pos_t p1, int32_t d) {
   return errc::ok;  // the head stays (S-27)
 }
 
-void shadow_kv::clear() {
+void shadow_kv::clear(bool data) {
   for (auto& cs : cells_) {
     for (shadow_cell& c : cs) {
       clear_cell(c);
+    }
+  }
+  if (data) {
+    for (auto& d : data_) {
+      std::fill(d.begin(), d.end(), 0);
     }
   }
   std::fill(heads_.begin(), heads_.end(), 0);
@@ -812,6 +828,7 @@ void shadow_kv::apply_ubatch(const shadow_slot& slot, const shadow_ubatch& ub) {
       std::sort(c.seqs.begin(), c.seqs.end());
       c.shift = 0;
       c.payload = next_payload_++;
+      data_[slot.strm[g]][slot.idxs[g][k]] = c.payload;
     }
   }
   // I7: an evicted sequence keeps no position up to the evicted one
@@ -879,6 +896,17 @@ std::string shadow_kv::dump() const {
     os << '\n';
   }
   return os.str();
+}
+
+float payload_value(uint64_t payload, int32_t il, bool is_v, uint32_t d) noexcept {
+  // splitmix64 finaliser over the coordinates; 24 random bits -> [-2, 2)
+  uint64_t z = (payload * 0x9E3779B97F4A7C15ULL) ^
+               (static_cast<uint64_t>(static_cast<uint32_t>(il)) << 32U) ^
+               (static_cast<uint64_t>(d) << 1U) ^ (is_v ? 1U : 0U);
+  z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+  z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
+  z ^= z >> 31U;
+  return static_cast<float>(z >> 40U) * 0x1p-22F - 2.0F;
 }
 
 }  // namespace babe::kv::testkit

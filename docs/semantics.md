@@ -303,6 +303,16 @@ Test: `AllTypes/ShiftRowsTest.ShiftsOnlyRowsWithDelta`.
 | Rationale | Plan formula, kept deliberately: it is the safe order, and `n_kv_pad` is babe's single padding knob (256 = llama.cpp fidelity). |
 | Test | `ModelSpecEstimate.IswaUsesTheSwaCacheSize`, `ModelSpecEstimate.IswaSwaSizeMatchesLlamaWithPad256` |
 
+### S-33 Data path of `kv_cache`: one view per stream, immediate writes (M5)
+
+| Field | Content |
+|---|---|
+| Topic | `cpy_k` / `cpy_v` / `get_k` / `get_v` of `kv_cache_context` and the V layout |
+| llama.cpp | Graph ops (`src/llama-kv-cache.cpp:1425-1575`): `cpy_k`/`cpy_v` take `k_cur`/`v_cur` as `[head_dim, n_head_kv, n_tokens]` (asserting packed heads) and `ggml_set_rows` them with global cell indices into the stream-merged tensor; on the CPU the f32 → q8_0 conversion is the SIMD `quantize_row_q8_0` (S-02) and f32 → f16 is F16C. `get_k`/`get_v` view the `ns = s1 - s0 + 1` consecutive streams of the ubatch (llama-verification.md part 1, 3.1); with `v_trans` the V tensor `[n_embd_v_gqa, kv_size, n_stream]` is read transposed and the view has `ne = {n_kv, n_head_kv, head_dim_v, ns}` (3.7). A quantized V needs flash attention, i.e. `v_trans = false` (3.7). |
+| babe_kv | No graph: `cpy_*` writes immediately (`noexcept`, `ops::set_rows`, or `ops::set_cols` for transposed V) into the slot cells of every stream group, converting f32 or f16 input like M1 (f16 RNE, q8_0 with the reference formula, S-02/S-03). Accepted inputs: `{n_embd_gqa, n_tokens}` (plan 5) and llama.cpp's `{head_dim, n_head_kv, n_tokens}` with packed heads, any token stride. A refusal (`false`) writes nothing: before `apply()` of the current ubatch, on an `init_full` reservation, on a stale context (L1: the cache changed; L2: the allocator was re-initialised), for an unknown layer, a wrong shape or a source dtype other than f32/f16. `get_k(il, s)` / `get_v(il, s)` return **one stream**, any stream of the cache (also one without tokens in the ubatch), with the ubatch's `n_kv`: `ne = {head_dim, n_head_kv, n_kv, 1}`. Transposed V keeps this logical shape and expresses the transposition through the strides (`nb[0] = kv_size·es`, `nb[1] = head_dim·kv_size·es`, `nb[2] = es`); the bytes are the same as in llama.cpp (memory layout `[kv_size, n_embd_v_gqa, n_stream]`: element (j, c) of stream s at `s·kv_size·n_embd + j·kv_size + c`). q8_0 V together with `v_trans` is `error(invalid_arg)` in `memory_params::validate` (the verified rule; a q8_0 block cannot be split across cells). `init_full` views all `kv_size` cells. |
+| Rationale | Plan 2 and 6.2 (no graph, engines loop over the streams of `attn_context_i`); a single logical shape lets an attention kernel (`ref::attention`) read both V layouts through the strides. |
+| Test | `KvData.*`, `GoldenKvData.G06_SeqRmKeepsTheBytesOfTheFreedCells`, `GoldenKvData.G11_*`, `PropMB.DataAllTypesAndLayouts`, `PropMB.DataMultiStreamCopies`, `PEqLayout.*` |
+
 ## Corrected plan expectations
 
 ### S-16 Batch validation rules of plan 4.4 (M2)
@@ -341,3 +351,13 @@ Test: `AllTypes/ShiftRowsTest.ShiftsOnlyRowsWithDelta`.
 | babe_kv | `engine_sim` follows these rules exactly (the plan's "halves `n_batch` and retries" is the case without an idle slot to purge). G-14 checks the plan's text as a prefix and the full server text. P-RING: the plan's "full ⇔ `used == kv_size`" holds for caches without SWA and without `require_contiguous` only; the property is checked as "a batch fails exactly when a stream has fewer free cells than tokens for it" for those caches, while with SWA (masked cells are usable although occupied) and with `require_contiguous` (free cells may be too fragmented) the exact placement and failure are checked against the reference ring search of `shadow_kv`. The reference search also shows that the head does not keep every cell below it occupied: `seq_add` sets the head to the first cell it freed (or 0) even if lower cells are free (verified part 1, 3.12), so placements without SWA can wrap around the end of the ring. |
 | Rationale | The tests must model the verified server behaviour (D4); the plan statements were shorthand. |
 | Test | `G14.SlotChosenBySimilarityAndPrefixReused`, `G14.PromptLongerThanTheContextIsRefused`, `G14Halving.*`, `EngineSimSlots.*`, `PropRing.*` |
+
+### S-32 Tolerance of P-EQ for q8_0 caches (M5)
+
+| Field | Content |
+|---|---|
+| Topic | Plan 13.4 P-EQ-1: "Tolerance f32 ≤ 1e-5, f16 ≤ 2e-3, q8_0 ≤ 2e-2 (calibrated in M5, then fixed)" |
+| llama.cpp | not applicable (property of the toy model and the cache dtypes) |
+| babe_kv | Measured maximum of `|incremental − forward_full|` over all output elements (outputs are RMS-normalised to 1) of `ref::toy_transformer` (n_embd 64, 4 query heads, 2 KV heads × 32, RoPE NORM) for 64 model seeds with 3 and 4 layers, 55 tokens decoded as a 32-token prompt, 16 single tokens and a 7-token chunk: f32 **0** (the cache visits the cells in position order, so the summation order equals `forward_full`'s), f16 **1.5e-3**, q8_0 K and V **3.9e-2** (q8_0 K + f16 V 2.5e-2, f16 K + q8_0 V 3.7e-2). The tolerances of the tests are fixed at f32 1e-5 and f16 2e-3 as planned and **q8_0 5e-2** instead of 2e-2. |
+| Rationale | The plan's 2e-2 was an estimate. q8_0 rounds every element by up to `d/2 = amax/254` (0.4 % of the block maximum); a q8_0 K moves the attention scores by about 0.5 % of their spread, a q8_0 V the attended values, and both add up over the layers. A correct implementation (P-MB checks the stored q8_0 bytes bit-exactly against the reference quantization) reaches 3.9e-2, so 2e-2 is provably too tight; 5e-2 keeps a margin of about 1.3 over the worst measurement. |
+| Test | `PEq1.ToleranceCalibration` (prints the measured maxima), `PEqLayout.*`, `PEqRandom.SessionsEqualForwardFull` |

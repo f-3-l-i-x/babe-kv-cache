@@ -1,19 +1,26 @@
 #include <babe_kv/batch_allocr.hpp>
+#include <babe_kv/dtype.hpp>
 #include <babe_kv/error.hpp>
 #include <babe_kv/io.hpp>
 #include <babe_kv/kv_cache.hpp>
 #include <babe_kv/kv_cells.hpp>
 #include <babe_kv/memory.hpp>
+#include <babe_kv/tensor.hpp>
 #include <babe_kv_testkit/kv_runner.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstring>
 #include <exception>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -38,6 +45,9 @@ void run_stats::add(const run_stats& o) {
   cache_full += o.cache_full;
   updates_applied += o.updates_applied;
   seq_ops_ok += o.seq_ops_ok;
+  stream_copies += o.stream_copies;
+  data_checks += o.data_checks;
+  isolation_checks += o.isolation_checks;
 }
 
 std::string run_stats::describe() const {
@@ -48,7 +58,9 @@ std::string run_stats::describe() const {
      << " (multi " << multi_ubatch << ", partial " << partial_applies << "), shared tokens "
      << shared_tokens << ", swa evictions " << swa_evictions << ", ring wraps " << ring_wraps
      << ", head restarts " << head_restarts << ", updates " << updates_applied << ", seq ops ok "
-     << seq_ops_ok << ", invalid_arg " << invalid_arg << ", unsupported " << unsupported;
+     << seq_ops_ok << " (stream copies " << stream_copies << "), invalid_arg " << invalid_arg
+     << ", unsupported " << unsupported << ", data checks " << data_checks << ", isolation checks "
+     << isolation_checks;
   return os.str();
 }
 
@@ -99,10 +111,20 @@ class runner {
       index_ = i;
       ++res_.stats.ops;
       verified_ = false;
+      const seq_id_t target = iso_target(ops[i]);
+      std::vector<pos_t> iso_next;
+      std::vector<uint64_t> iso_before;
+      if (target >= 0) {
+        iso_next = iso_reference();
+        iso_before = iso_hashes(iso_next, target);
+      }
       try {
         step(ops[i]);
       } catch (const std::exception& e) {
         fail("exception", std::string("unexpected exception: ") + e.what());
+      }
+      if (res_.ok && target >= 0) {
+        check_isolation(ops[i], target, iso_next, iso_before);
       }
       if (res_.ok) {
         after_op();
@@ -181,6 +203,300 @@ class runner {
     return {};
   }
 
+  // ---- data (P-MB data part)
+  [[nodiscard]] uint32_t n_embd() const noexcept { return 2 * cfg_.head_dim; }
+
+  // Expected bytes of the K (is_v = false) or V row that holds `payload` in
+  // layer il, in the cache dtype and row layout (zero bytes for payload 0).
+  const std::vector<std::byte>& expected_row(uint64_t payload, int32_t il, bool is_v) {
+    const auto key = std::make_tuple(payload, il, is_v);
+    const auto it = expected_.find(key);
+    if (it != expected_.end()) {
+      return it->second;
+    }
+    const uint32_t n = n_embd();
+    const dtype t = is_v ? cfg_.type_v : cfg_.type_k;
+    std::vector<std::byte> bytes(row_bytes(t, n));
+    if (payload != 0) {
+      std::vector<float> vals(n);
+      for (uint32_t d = 0; d < n; ++d) {
+        vals[d] = payload_value(payload, il, is_v, d);
+      }
+      from_f32(t, vals.data(), bytes.data(), n);
+    }
+    return expected_.emplace(key, std::move(bytes)).first->second;
+  }
+
+  // The bytes of cell i of stream s (row layout; transposed V is gathered).
+  std::vector<std::byte> cell_bytes(int32_t il, bool is_v, uint32_t s, uint32_t i) const {
+    const tensor_view t = is_v ? kv_.v_tensor(il) : kv_.k_tensor(il);
+    const auto* base = static_cast<const std::byte*>(t.data) + static_cast<size_t>(s) * t.nb[2];
+    if (!is_v || !cfg_.v_trans) {
+      const size_t rb = row_bytes(t.type, n_embd());
+      std::vector<std::byte> r(rb);
+      std::memcpy(r.data(), base + static_cast<size_t>(i) * t.nb[1], rb);
+      return r;
+    }
+    const size_t es = t.nb[0];
+    std::vector<std::byte> r(es * n_embd());
+    for (uint32_t j = 0; j < n_embd(); ++j) {
+      std::memcpy(r.data() + j * es, base + j * t.nb[1] + static_cast<size_t>(i) * es, es);
+    }
+    return r;
+  }
+
+  // Raw tensors of every layer against the model's data map.
+  std::string diff_data() {
+    for (const int32_t il : kv_.layer_ids()) {
+      for (uint32_t s = 0; s < sh_.n_stream(); ++s) {
+        for (uint32_t i = 0; i < sh_.size(); ++i) {
+          const uint64_t e = sh_.data(s, i);
+          const shadow_cell& c = sh_.cell(s, i);
+          if (!c.empty() && c.payload != e) {
+            return "model: stream " + std::to_string(s) + " cell " + std::to_string(i) +
+                   " holds token " + std::to_string(c.payload) + " but data of " +
+                   std::to_string(e);
+          }
+          for (const bool is_v : {false, true}) {
+            if (cell_bytes(il, is_v, s, i) != expected_row(e, il, is_v)) {
+              return std::string(is_v ? "V" : "K") + " bytes of layer " + std::to_string(il) +
+                     " stream " + std::to_string(s) + " cell " + std::to_string(i) +
+                     " differ from payload " + std::to_string(e);
+            }
+          }
+        }
+      }
+    }
+    return {};
+  }
+
+  // A get_k / get_v view of n_kv cells of stream s against the data map: the
+  // shape, and the bytes read through the view's strides.
+  std::string diff_view(const tensor_view& v, int32_t il, bool is_v, uint32_t s, uint32_t n_kv) {
+    const char* what = is_v ? "get_v" : "get_k";
+    const dtype t = is_v ? cfg_.type_v : cfg_.type_k;
+    const std::array<int64_t, 4> ne{cfg_.head_dim, 2, n_kv, 1};
+    if (v.data == nullptr || v.type != t || v.ne != ne) {
+      return std::string(what) + " of layer " + std::to_string(il) + " stream " +
+             std::to_string(s) + ": no view or wrong shape";
+    }
+    const bool trans = is_v && cfg_.v_trans;
+    const size_t rb = row_bytes(t, cfg_.head_dim);
+    const size_t es = traits(t).block_bytes;
+    if (!trans && v.nb[0] != es) {
+      return std::string(what) + ": nb[0] is not the block size";
+    }
+    for (uint32_t c = 0; c < n_kv; ++c) {
+      const std::vector<std::byte>& er = expected_row(sh_.data(s, c), il, is_v);
+      for (uint32_t h = 0; h < 2; ++h) {
+        bool same = true;
+        if (!trans) {
+          same = std::memcmp(v.row(h, c), er.data() + h * rb, rb) == 0;
+        } else {
+          for (uint32_t j = 0; j < cfg_.head_dim && same; ++j) {
+            const std::byte* p = v.row(h, c) + static_cast<size_t>(j) * v.nb[0];
+            same = std::memcmp(p, er.data() + (h * cfg_.head_dim + j) * es, es) == 0;
+          }
+        }
+        if (!same) {
+          return std::string(what) + " of layer " + std::to_string(il) + " stream " +
+                 std::to_string(s) + ": head " + std::to_string(h) + " of cell " +
+                 std::to_string(c) + " differs from payload " + std::to_string(sh_.data(s, c));
+        }
+      }
+    }
+    return {};
+  }
+
+  // Full data check: tensors, and every stream through an init_full context
+  // (n_kv = kv_size).
+  void check_data(const std::string& where) {
+    if (!opt_.check_data) {
+      return;
+    }
+    ++res_.stats.data_checks;
+    if (const std::string d = diff_data(); !d.empty()) {
+      fail("data", where + d);
+      return;
+    }
+    memory_context_ptr full = kv_.init_full();
+    attn_context_i* a = full->attn();
+    if (a == nullptr) {
+      fail("data", where + "init_full context without attention view");
+      return;
+    }
+    for (const int32_t il : kv_.layer_ids()) {
+      if (a->get_n_kv(il) != sh_.size()) {
+        fail("data", where + "init_full: n_kv " + std::to_string(a->get_n_kv(il)));
+        return;
+      }
+      for (uint32_t s = 0; s < sh_.n_stream(); ++s) {
+        for (const bool is_v : {false, true}) {
+          const tensor_view v = is_v ? a->get_v(il, s) : a->get_k(il, s);
+          if (const std::string d = diff_view(v, il, is_v, s, sh_.size()); !d.empty()) {
+            fail("data", where + "init_full: " + d);
+            return;
+          }
+        }
+      }
+    }
+  }
+
+  // Writes the K/V rows of the applied ubatch through cpy_k / cpy_v and checks
+  // the views of the batch context.
+  void write_ubatch_data(kv_cache_context& ctx, const shadow_ubatch& sub, const shadow_slot& slot,
+                         size_t k) {
+    const size_t n_groups = slot.idxs.size();
+    const size_t n_tok = sub.n_tokens();
+    const size_t per = n_tok / n_groups;
+    const uint32_t n = n_embd();
+    std::vector<float> kr(n_tok * n);
+    std::vector<float> vr(n_tok * n);
+    for (const int32_t il : kv_.layer_ids()) {
+      for (size_t g = 0; g < n_groups; ++g) {
+        for (size_t q = 0; q < per; ++q) {
+          const uint64_t e = sh_.data(slot.strm[g], slot.idxs[g][q]);
+          const size_t t = g * per + q;
+          for (uint32_t d = 0; d < n; ++d) {
+            kr[t * n + d] = payload_value(e, il, false, d);
+            vr[t * n + d] = payload_value(e, il, true, d);
+          }
+        }
+      }
+      // alternate the two accepted input shapes
+      const auto nt = static_cast<int64_t>(n_tok);
+      const std::array<int64_t, 4> ne = il % 2 == 0
+                                            ? std::array<int64_t, 4>{n, nt, 1, 1}
+                                            : std::array<int64_t, 4>{cfg_.head_dim, 2, nt, 1};
+      if (!ctx.cpy_k(il, tensor_view::contiguous(kr.data(), dtype::f32, ne)) ||
+          !ctx.cpy_v(il, tensor_view::contiguous(vr.data(), dtype::f32, ne))) {
+        fail("data",
+             "ubatch " + std::to_string(k) + ": cpy_k / cpy_v refused layer " + std::to_string(il));
+        return;
+      }
+    }
+    const uint32_t n_kv = sh_.n_kv(slot);
+    for (const int32_t il : kv_.layer_ids()) {
+      for (uint32_t s = 0; s < sh_.n_stream(); ++s) {
+        for (const bool is_v : {false, true}) {
+          const tensor_view v = is_v ? ctx.get_v(il, s) : ctx.get_k(il, s);
+          if (const std::string d = diff_view(v, il, is_v, s, n_kv); !d.empty()) {
+            fail("data", "ubatch " + std::to_string(k) + ": " + d);
+            return;
+          }
+        }
+      }
+    }
+  }
+
+  // ---- isolation (P-ISO)
+  // The sequence an op is about (-1: not a single-sequence op): a decode
+  // whose tokens all belong to one sequence, seq_rm / seq_add / seq_div of a
+  // sequence and the destination of seq_cp.
+  [[nodiscard]] seq_id_t iso_target(const op& o) const {
+    if (!opt_.check_isolation) {
+      return -1;
+    }
+    switch (o.k) {
+      case op::kind::decode: {
+        seq_id_t a = -1;
+        for (const token& t : o.tokens) {
+          for (const seq_id_t q : t.seqs) {
+            if (a == -1) {
+              a = q;
+            } else if (q != a) {
+              return -1;
+            }
+          }
+        }
+        return sh_.valid_seq(a) ? a : -1;
+      }
+      case op::kind::seq_rm:
+      case op::kind::seq_add:
+      case op::kind::seq_div:
+        return sh_.valid_seq(o.seq) ? o.seq : -1;
+      case op::kind::seq_cp:
+        return sh_.valid_seq(o.seq) && sh_.valid_seq(o.dst) && o.seq != o.dst ? o.dst : -1;
+      default:
+        return -1;
+    }
+  }
+
+  // Next position of every sequence before the op: a cell is visible to B if
+  // it is not SWA-masked for B's next token.
+  [[nodiscard]] std::vector<pos_t> iso_reference() const {
+    std::vector<pos_t> next(cfg_.n_seq_max);
+    for (seq_id_t q = 0; q < static_cast<seq_id_t>(cfg_.n_seq_max); ++q) {
+      next[static_cast<size_t>(q)] = kv_.seq_pos_max(q) + 1;
+    }
+    return next;
+  }
+
+  // Hash per sequence over (cell, pos, shift, K/V bytes of every layer) of
+  // the cells it can see; 0 for the target and for sequences without such
+  // cells.
+  [[nodiscard]] std::vector<uint64_t> iso_hashes(const std::vector<pos_t>& next,
+                                                 seq_id_t target) const {
+    std::vector<uint64_t> h(cfg_.n_seq_max, 0);
+    auto mix = [](uint64_t& acc, const void* p, size_t n) {
+      const auto* b = static_cast<const unsigned char*>(p);
+      for (size_t i = 0; i < n; ++i) {
+        acc = (acc ^ b[i]) * 0x100000001B3ULL;
+      }
+    };
+    for (seq_id_t q = 0; q < static_cast<seq_id_t>(cfg_.n_seq_max); ++q) {
+      if (q == target) {
+        continue;
+      }
+      const uint32_t s = kv_.seq_to_stream(q);
+      const kv_cells& c = kv_.cells(s);
+      uint64_t acc = 0xCBF29CE484222325ULL;
+      bool any = false;
+      for (uint32_t i = 0; i < c.size(); ++i) {
+        if (c.is_empty(i) || !c.seq_has(i, q) ||
+            shadow_kv::swa_masked(cfg_.swa, cfg_.n_swa, c.pos_get(i),
+                                  next[static_cast<size_t>(q)])) {
+          continue;
+        }
+        any = true;
+        const pos_t p = c.pos_get(i);
+        const pos_t sh = c.get_shift(i);
+        mix(acc, &i, sizeof i);
+        mix(acc, &p, sizeof p);
+        mix(acc, &sh, sizeof sh);
+        for (const int32_t il : kv_.layer_ids()) {
+          for (const bool is_v : {false, true}) {
+            const std::vector<std::byte> b = cell_bytes(il, is_v, s, i);
+            mix(acc, b.data(), b.size());
+          }
+        }
+      }
+      h[static_cast<size_t>(q)] = any ? acc : 0;
+    }
+    return h;
+  }
+
+  void check_isolation(const op& o, seq_id_t target, const std::vector<pos_t>& next,
+                       const std::vector<uint64_t>& before) {
+    const std::vector<uint64_t> after = iso_hashes(next, target);
+    bool counted = false;
+    for (seq_id_t q = 0; q < static_cast<seq_id_t>(cfg_.n_seq_max); ++q) {
+      const auto qi = static_cast<size_t>(q);
+      if (q == target) {
+        continue;
+      }
+      if (before[qi] != after[qi]) {
+        fail("isolation", o.describe() + " (about sequence " + std::to_string(target) +
+                              ") changed what sequence " + std::to_string(q) + " sees");
+        return;
+      }
+      if (before[qi] != 0 && !counted) {
+        ++res_.stats.isolation_checks;
+        counted = true;
+      }
+    }
+  }
+
   void after_op() {
     // a decode whose last ubatch was just checked needs no second comparison
     if (!verified_) {
@@ -194,6 +510,10 @@ class runner {
         fail("state", d);
         return;
       }
+    }
+    check_data("after the op: ");
+    if (!res_.ok) {
+      return;
     }
     // V5: state_write refuses while a shift is pending. Checked whenever the
     // model's pending flag changes, on every 8th op while a shift is pending
@@ -252,7 +572,7 @@ class runner {
         return;
       case op::kind::clear:
         kv_.clear(o.data);
-        sh_.clear();
+        sh_.clear(o.data);
         return;
     }
   }
@@ -358,6 +678,8 @@ class runner {
     }
     switch (o.k) {
       case op::kind::seq_cp:
+        res_.stats.stream_copies +=
+            o.seq != o.dst && sh_.seq_to_stream(o.seq) != sh_.seq_to_stream(o.dst) ? 1U : 0U;
         sh_.seq_cp(o.seq, o.dst, o.p0, o.p1);
         break;
       case op::kind::seq_keep:
@@ -580,12 +902,29 @@ class runner {
     for (const auto& s : sub.seqs) {
       res_.stats.shared_tokens += s.size() > 1 ? 1U : 0U;
     }
+    if (opt_.check_data) {
+      // no write before apply(): the slot cells are not occupied yet
+      std::vector<float> probe(static_cast<size_t>(n_embd()) * sub.n_tokens(), 1.0F);
+      const tensor_view pv = tensor_view::contiguous(
+          probe.data(), dtype::f32, {n_embd(), static_cast<int64_t>(sub.n_tokens()), 1, 1});
+      const int32_t il0 = kv_.layer_ids().front();
+      if (ctx.cpy_k(il0, pv) || ctx.cpy_v(il0, pv) || ctx.get_k(il0, 0).data != nullptr) {
+        fail("data", "ubatch " + std::to_string(k) + ": cpy / get worked before apply()");
+        return;
+      }
+    }
     if (!ctx.apply()) {
       fail("apply", "apply() of ubatch " + std::to_string(k) + " returned false");
       return;
     }
     sh_.apply_ubatch(slot, sub);
     ++res_.stats.ubatches_applied;
+    if (opt_.check_data) {
+      write_ubatch_data(ctx, sub, slot, k);
+      if (!res_.ok) {
+        return;
+      }
+    }
     try {
       kv_.check_invariants();
     } catch (const std::exception& e) {
@@ -705,6 +1044,7 @@ class runner {
   batch_allocr balloc_;
   shift_fn fn_;
   std::vector<shift_call> calls_;
+  std::map<std::tuple<uint64_t, int32_t, bool>, std::vector<std::byte>> expected_;
   run_result res_;
   size_t index_ = 0;
   bool verified_ = false;      // the state was compared after the last change

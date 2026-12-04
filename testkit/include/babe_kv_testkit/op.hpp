@@ -7,6 +7,7 @@
 // exactly the factory functions below.
 #pragma once
 
+#include <babe_kv/dtype.hpp>
 #include <babe_kv/model_spec.hpp>
 #include <babe_kv/params.hpp>
 #include <babe_kv/types.hpp>
@@ -17,8 +18,8 @@
 
 namespace babe::kv::testkit {
 
-/// The cache a case runs against: a small kv_cache with f32 K/V (only the
-/// metadata matters before M5) and every knob the semantics depend on.
+/// The cache a case runs against: a small kv_cache (f32 K/V by default) and
+/// every knob the semantics and the data layout depend on.
 struct kv_case_config {
   uint32_t kv_size = 16;   // cells per stream
   uint32_t n_seq_max = 2;  // sequences (= streams if !unified)
@@ -30,9 +31,15 @@ struct kv_case_config {
   bool rope = true;  // spec has RoPE: init_update needs a shift_fn
   uint32_t n_layer = 1;
   uint32_t n_kv_pad = 1;
+  // data layout (M5): cache dtypes, transposed V, head size (q8_0 needs a
+  // multiple of 32)
+  dtype type_k = dtype::f32;
+  dtype type_v = dtype::f32;
+  bool v_trans = false;
+  uint32_t head_dim = 4;
 
   [[nodiscard]] uint32_t n_stream() const noexcept { return unified ? 1 : n_seq_max; }
-  /// Spec: n_layer layers with 2 KV heads of dim 4 (attn_swa if swa != none).
+  /// Spec: n_layer layers with 2 KV heads of dim head_dim (attn_swa if swa != none).
   [[nodiscard]] model_memory_spec spec() const;
   [[nodiscard]] memory_params params() const;
   /// One-line description ("kv_size=16 n_seq_max=2 unified ...").

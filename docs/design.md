@@ -186,7 +186,7 @@ S-18 to S-27 (and S-08, now implemented).
 - **`kv_cache_context`:** batch, update (K-shift through `kv_cache::update`)
   and reservation (`init_full`, which owns its `ubatch_reserve` allocator)
   contexts. `stream_tokens`/`slot_indices`/`get_n_kv`/`set_input_kq_mask` are
-  complete; `cpy_k`/`cpy_v`/`get_k`/`get_v` return failure until M5, the
+  complete; `cpy_k`/`cpy_v`/`get_k`/`get_v` returned failure until M5, the
   state I/O throws `error(unsupported)` until M7 (`state_write` already
   throws `pending_update` first, V5).
 - **`state_digest`:** a word-wise 64-bit hash (FNV-style multiply plus a
@@ -255,3 +255,66 @@ Corrected plan expectations: `semantics.md` S-31.
   as a q8_0 scale), reports `returns_zeroed() == false`, zeroes on
   `discard()`, counts allocations and injects OOM (`fail_after`,
   `fail_above`). A cache on it must show no poison after construction.
+
+### Implementation notes M5
+
+The tensor data of the standard cache, the toy transformer and the data
+properties. Deviations: `semantics.md` S-32 (q8_0 tolerance) and S-33 (data
+path and V layout).
+
+- **Data path (`kv_cache_context`):** `cpy_k`/`cpy_v` write the K/V rows of
+  the current ubatch right away. Group `g` of a slot holds the ubatch tokens
+  `[g·n, (g+1)·n)`, so every group is one `ops::set_rows` (or `ops::set_cols`
+  for transposed V) of a row range of the input into its stream; the shapes
+  of all groups are equal, so a refused write never leaves a partial one
+  behind. Inputs: `{n_embd_gqa, n_tokens}` or `{head_dim, n_head_kv,
+  n_tokens}` with packed heads, f32 or f16, any token stride. `get_k`/`get_v`
+  (`kv_cache::k_view`/`v_view`) describe the cells `[0, n_kv)` of one stream
+  with ggml strides; transposed V keeps the logical shape `{head_dim,
+  n_head_kv, n_kv}` with permuted strides. Writes and views need an applied,
+  current context (`data_ready()`: not stale by `generation()`, allocator
+  epoch alive); `init_full` gives read-only views of all cells. Copies
+  between streams (`seq_cp`) copy the whole stream of every layer at once
+  (since M3); `clear(true)` zeroes through `allocator_i::discard`.
+- **`ref::toy_transformer`** (`babe_kv_ref`): pre-norm attention + tanh-MLP
+  blocks with RoPE and GQA, weights from a splitmix64 stream.
+  `forward_full()` is the cache-free oracle (all tokens of one sequence per
+  layer, causal and optional SWA mask written from the definition);
+  `decode()` drives any `memory_i` like `llama_context::decode`
+  (`batch_allocr::init`, `init_batch`, then per ubatch `apply()`, per layer
+  Q/K/V, `cpy_k`/`cpy_v`, and per stream `set_input_kq_mask`, `get_k`/`get_v`
+  and `ref::attention`). Both paths share the per-token code, so an f32 cache
+  gives exactly `forward_full`'s result whenever the visible cells are in
+  position order.
+- **Numerics:** the P-EQ tolerances were calibrated with
+  `PEq1.ToleranceCalibration` (max |incremental − forward_full| of the
+  RMS-normalised outputs): f32 0, f16 1.5e-3, q8_0 3.9e-2 over 64 seeds with
+  3 and 4 layers; the tests use f32 1e-5, f16 2e-3, q8_0 5e-2 (S-32).
+  Zeroing and NaN poison (plan 13.7) are tested in `kv_poison_test.cpp`: NaN
+  in never-written cells leaves the skipping attention finite and correct but
+  turns the dense one into NaN once `n_kv` covers such cells (`n_kv_pad`
+  256); on zeroed buffers dense and skipping attention agree bit for bit.
+- **Testkit, data part of P-MB and P-ISO:** `shadow_kv` tracks, per stream
+  and cell, the payload whose bytes the cell holds (`data()`), which survives
+  `seq_rm`/`seq_keep`/SWA purges and changes only by a placement, a copy
+  between streams (whole stream) and `clear(true)`. After every applied
+  ubatch the `kv_runner` writes `payload_value(payload, il, K/V, d)` through
+  `cpy_k`/`cpy_v` (alternating 2-D and 3-D inputs), and it compares the bytes
+  of every cell of every layer with the model after every ubatch (through the
+  batch context's `get_k`/`get_v`) and after every op (raw tensors and an
+  `init_full` context), for f32/f16/q8_0 and transposed V
+  (`kv_case_config::type_k/type_v/v_trans/head_dim`, `config_space::
+  pct_types/pct_v_trans`). P-ISO hashes, per sequence, position, shift and
+  K/V bytes of the cells the sequence can see (not SWA-masked for its next
+  token) around every single-sequence op. New oracle faults
+  `no_stream_data_copy` and `rm_zeroes_data` prove that the data checks
+  catch missing copies and wrongly cleared data.
+- **P-EQ** (`tests/property/prop_eq_test.cpp`, `eq_session.hpp`): sessions of
+  the toy transformer on a `kv_cache` whose outputs are compared with
+  `forward_full` of each sequence's history (tail removal, whole copies and
+  `seq_keep` only, so the history is exact): P-EQ-1 for seven dtype/layout
+  combinations, P-EQ-2 prompt cache (bit-identical to a fresh run), P-EQ-3
+  branching (unified: `cells_used` unchanged by `seq_cp`), P-EQ-4 unified ≡
+  per stream for `n_ubatch` 1, 3, 512, P-EQ-5 `n_kv_pad` 1 ≡ 256 bit for bit
+  (skipping and dense), a pure-SWA toy model and random sessions
+  (`BABE_KV_PROP_ITERS / 8` cases).

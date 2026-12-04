@@ -53,17 +53,25 @@ namespace babe::kv::testkit {
 /// property run with a fault must fail (otherwise the checks are vacuous).
 enum class shadow_fault : uint8_t {
   none,
-  no_head_jump_back,  // seq_rm never moves the head back
-  keep_all_streams,   // seq_keep clears the other sequences in every stream
-  no_swa_purge,       // placement skips the I7 purge after SWA reuse
-  seq_cp_no_rm,       // seq_cp within a stream keeps dst's old cells (llama.cpp)
+  no_head_jump_back,    // seq_rm never moves the head back
+  keep_all_streams,     // seq_keep clears the other sequences in every stream
+  no_swa_purge,         // placement skips the I7 purge after SWA reuse
+  seq_cp_no_rm,         // seq_cp within a stream keeps dst's old cells (llama.cpp)
+  no_stream_data_copy,  // seq_cp across streams copies the metadata but not the K/V data
+  rm_zeroes_data,       // seq_rm zeroes the K/V data of the cells it empties
 };
+
+/// Element d (of n_embd_{k,v}_gqa) of the K (is_v = false) or V row that the
+/// token with this payload id writes in layer il: a deterministic value in
+/// [-2, 2), different for every (payload, il, K/V, d). Payload 0 means "no
+/// token" (zero bytes) and has no value.
+[[nodiscard]] float payload_value(uint64_t payload, int32_t il, bool is_v, uint32_t d) noexcept;
 
 struct shadow_cell {
   pos_t pos = -1;
   std::vector<seq_id_t> seqs;  // ascending
   pos_t shift = 0;
-  uint64_t payload = 0;  // id of the token whose K/V the cell holds (0 = none)
+  uint64_t payload = 0;  // id of the token placed in the cell (0 = empty cell)
 
   [[nodiscard]] bool empty() const noexcept { return pos < 0; }
   [[nodiscard]] bool has(seq_id_t s) const noexcept;
@@ -126,6 +134,12 @@ class shadow_kv {
   /// Number of cells that are not usable by a new token (occupied and not
   /// SWA-masked for every owner).
   [[nodiscard]] uint32_t unusable(uint32_t stream) const;
+  /// Payload id whose K/V bytes cell i of the stream holds in every layer (0 =
+  /// zero bytes). Unlike shadow_cell::payload it survives seq_rm & co. (the
+  /// cache never touches the data of freed cells) and is only changed by a
+  /// placement (the runner writes the token's K/V), a copy between streams
+  /// (whole stream) and clear(true).
+  [[nodiscard]] uint64_t data(uint32_t stream, uint32_t i) const;
 
   // --- sequence operations: predicted error code; the state changes only on ok
   errc seq_rm(seq_id_t s, pos_t p0, pos_t p1);
@@ -134,7 +148,7 @@ class shadow_kv {
   errc seq_keep(seq_id_t s);
   errc seq_add(seq_id_t s, pos_t p0, pos_t p1, pos_t shift);
   errc seq_div(seq_id_t s, pos_t p0, pos_t p1, int32_t d);
-  void clear();
+  void clear(bool data = false);
 
   /// Status of init_update(fn or nullptr): no_update without pending shift,
   /// failed_compute if the spec has RoPE but no fn is given, else success.
@@ -178,6 +192,7 @@ class shadow_kv {
   std::vector<std::vector<shadow_cell>> cells_;
   std::vector<uint32_t> heads_;
   std::vector<bool> has_shift_;
+  std::vector<std::vector<uint64_t>> data_;  // per stream and cell, see data()
   uint64_t next_payload_ = 1;
   shadow_fault fault_ = shadow_fault::none;
 };

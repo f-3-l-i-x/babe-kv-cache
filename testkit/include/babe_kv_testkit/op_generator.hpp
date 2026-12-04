@@ -33,6 +33,10 @@ struct config_space {
   uint32_t pct_contiguous = 15;  // require_contiguous
   uint32_t pct_rope = 70;
   uint32_t pct_pad = 20;  // n_kv_pad in {4, 256} instead of 1
+  // data layout (M5); 0 keeps the f32 default without consuming randomness,
+  // so the configurations of the metadata properties stay as in M4
+  uint32_t pct_types = 0;    // f16 / q8_0 K and V (q8_0 with head_dim 32)
+  uint32_t pct_v_trans = 0;  // transposed V (only with a float type_v)
 };
 
 /// Mix of the generated ops.

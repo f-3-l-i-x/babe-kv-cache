@@ -267,6 +267,10 @@ TEST(KvPropertyRepro, Example) {
   cfg.rope = true;
   cfg.n_layer = 1;
   cfg.n_kv_pad = 1;
+  cfg.type_k = babe::kv::dtype::f32;
+  cfg.type_v = babe::kv::dtype::f32;
+  cfg.v_trans = false;
+  cfg.head_dim = 4;
   const std::vector<tk::op> ops = {
       tk::op::decode({{0, {0, 1}}, {1, {0, 1}, true}}).with_n_ubatch(1).with_n_apply(1),
       tk::op::rm(1, 1, -1),
@@ -293,6 +297,10 @@ TEST(KvPropertyRepro, Example) {
   cfg.rope = true;
   cfg.n_layer = 1;
   cfg.n_kv_pad = 1;
+  cfg.type_k = babe::kv::dtype::f32;
+  cfg.type_v = babe::kv::dtype::f32;
+  cfg.v_trans = false;
+  cfg.head_dim = 4;
   const std::vector<tk::op> ops = {
       tk::op::decode({{0, {0, 1}}, {1, {0, 1}, true}}).with_n_ubatch(1).with_n_apply(1),
       tk::op::rm(1, 1, -1),

@@ -8,9 +8,12 @@
 // kv_size counts cells per stream. n_stream = unified ? 1 : n_seq_max and
 // sequence s lives in stream seq_to_stream(s) = unified ? 0 : s.
 //
-// M3 implements the metadata side; cpy_k/cpy_v/get_k/get_v (M5) and the
-// state I/O (M7) are declared but not functional yet (they fail with false /
-// a null view / error(unsupported)).
+// Tensor data (M5): the attention context writes the K/V rows of a ubatch
+// into its slot cells (cpy_k / cpy_v, converted to the cache dtype like
+// ggml_set_rows) and exposes the cells [0, n_kv) of a stream as views in
+// ggml's stride convention (get_k / get_v). Copies between streams
+// (seq_cp) happen immediately. The state I/O (M7) is declared but not
+// functional yet (error(unsupported)).
 #pragma once
 
 #include <babe_kv/batch_allocr.hpp>
@@ -146,6 +149,16 @@ class BABE_KV_EXPORT kv_cache final : public memory_i, public detail::composable
   /// unknown layer.
   [[nodiscard]] tensor_view k_tensor(int32_t il) const noexcept;
   [[nodiscard]] tensor_view v_tensor(int32_t il) const noexcept;
+  /// View of the cells [0, n_kv) of stream s of layer il in the layout of
+  /// attn_context_i::get_k / get_v: ne = {head_dim, n_head_kv, n_kv, 1}.
+  /// K and row-major V: nb = {block bytes, row_bytes(head_dim),
+  /// row_bytes(n_embd_gqa), stream stride}. Transposed V (v_trans, f32/f16
+  /// only): element (j, h, c) lies at (h * head_dim + j) * kv_size + c, i.e.
+  /// nb = {kv_size * es, head_dim * kv_size * es, es, stream stride} (the
+  /// same bytes as llama.cpp's view {n_kv, n_head_kv, head_dim_v}).
+  /// data == nullptr for an unknown layer, s >= n_stream() or n_kv > kv_size.
+  [[nodiscard]] tensor_view k_view(int32_t il, uint32_t s, uint32_t n_kv) const noexcept;
+  [[nodiscard]] tensor_view v_view(int32_t il, uint32_t s, uint32_t n_kv) const noexcept;
   /// Changes on every mutation (seq_*, clear, apply_ubatch, update); a
   /// context created before a mutation is stale and refuses apply().
   [[nodiscard]] uint64_t generation() const noexcept { return gen_; }
@@ -251,6 +264,10 @@ class BABE_KV_EXPORT kv_cache_context final : public memory_context_i, public at
 
  private:
   void build_stream_maps();
+  /// The current ubatch was applied and neither the cache nor the allocator
+  /// changed since (L1, L2): views and writes are valid.
+  [[nodiscard]] bool data_ready() const noexcept;
+  [[nodiscard]] bool cpy(int32_t il, const tensor_view& cur, bool is_v) const noexcept;
 
   memory_status status_ = memory_status::success;
   kv_cache* kv_ = nullptr;

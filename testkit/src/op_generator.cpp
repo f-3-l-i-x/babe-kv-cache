@@ -25,6 +25,17 @@ kv_case_config random_config(rng& r, const config_space& sp) {
   if (r.percent(sp.pct_pad)) {
     c.n_kv_pad = r.percent(50) ? 4 : 256;
   }
+  if (sp.pct_types > 0 && r.percent(sp.pct_types)) {
+    const std::array<dtype, 3> types{dtype::f32, dtype::f16, dtype::q8_0};
+    c.type_k = types[r.below(3)];
+    c.type_v = types[r.below(3)];
+    if (c.type_k == dtype::q8_0 || c.type_v == dtype::q8_0) {
+      c.head_dim = 32;  // params.validate: q8_0 needs head_dim % 32 == 0 (S-14)
+    }
+  }
+  if (sp.pct_v_trans > 0 && r.percent(sp.pct_v_trans) && c.type_v != dtype::q8_0) {
+    c.v_trans = true;  // q8_0 V cannot be transposed (params.validate)
+  }
   return c;
 }
 
@@ -63,7 +74,7 @@ void apply_to_model(shadow_kv& m, const op& o) {
       }
       return;
     case op::kind::clear:
-      m.clear();
+      m.clear(o.data);
       return;
   }
 }

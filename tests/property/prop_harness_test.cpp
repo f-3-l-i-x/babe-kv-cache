@@ -65,7 +65,10 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Values(fault_case{shadow_fault::no_head_jump_back, "NoHeadJumpBack", true, false},
                       fault_case{shadow_fault::keep_all_streams, "KeepAllStreams", false, false},
                       fault_case{shadow_fault::no_swa_purge, "NoSwaPurge", true, true},
-                      fault_case{shadow_fault::seq_cp_no_rm, "SeqCpNoRm", true, false}),
+                      fault_case{shadow_fault::seq_cp_no_rm, "SeqCpNoRm", true, false},
+                      fault_case{shadow_fault::no_stream_data_copy, "NoStreamDataCopy", false,
+                                 false},
+                      fault_case{shadow_fault::rm_zeroes_data, "RmZeroesData", true, false}),
     [](const ::testing::TestParamInfo<fault_case>& p) { return p.param.name; });
 
 }  // namespace

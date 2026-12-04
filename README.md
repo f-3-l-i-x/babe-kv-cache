@@ -20,10 +20,12 @@ through a stable C ABI v1.
 
 ## Status
 
-Milestones **M0 to M4** are done: scaffold and CI, core types and numerics,
-batch allocator, the metadata side of the standard KV cache, and the testkit
-with the property tests. The order of the remaining milestones (M5 to M11,
-v0.1 scope) is described in [`docs/plan.md`](docs/plan.md), section 15.
+Milestones **M0 to M5** are done: scaffold and CI, core types and numerics,
+batch allocator, the standard KV cache (metadata and tensor data), the
+testkit with the property tests, and a toy transformer that checks decoding
+through the cache against a cache-free reference. The order of the remaining
+milestones (M6 to M11, v0.1 scope) is described in
+[`docs/plan.md`](docs/plan.md), section 15.
 
 ## Build
 

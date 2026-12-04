@@ -1,5 +1,6 @@
-// kv_cache: port of llama_kv_cache (src/llama-kv-cache.cpp at 32da68d),
-// metadata side. Deviations: docs/semantics.md (S-18 ff.).
+// kv_cache: port of llama_kv_cache (src/llama-kv-cache.cpp at 32da68d):
+// metadata, tensor data (cpy_k/cpy_v/get_k/get_v) and immediate stream
+// copies. Deviations: docs/semantics.md (S-18 ff.).
 #include <babe_kv/allocator.hpp>
 #include <babe_kv/batch_allocr.hpp>
 #include <babe_kv/dtype.hpp>
@@ -58,6 +59,53 @@ size_t tensor_bytes(dtype t, const std::array<int64_t, 4>& ne) {
 
 [[noreturn]] void fail_invariant(const std::string& msg) {
   throw error(errc::internal, "kv_cache invariant violated: " + msg);
+}
+
+// The K or V rows of a ubatch as a 2-D view {n_embd, n_tokens} with dense
+// rows. Accepted inputs (f32 or f16): {n_embd, n_tokens, 1, 1} (plan 5) or
+// {head_dim, n_head_kv, n_tokens, 1} with packed heads (nb[1] ==
+// row_bytes(head_dim), llama_kv_cache::cpy_k/cpy_v). The token stride is free.
+bool token_rows(const tensor_view& cur, int64_t head_dim, int64_t n_head_kv, int64_t n_tokens,
+                tensor_view& rows) noexcept {
+  if (cur.data == nullptr || (cur.type != dtype::f32 && cur.type != dtype::f16) || cur.ne[3] != 1) {
+    return false;
+  }
+  const size_t es = cur.type == dtype::f32 ? sizeof(float) : sizeof(uint16_t);
+  const int64_t n_embd = head_dim * n_head_kv;
+  size_t stride = 0;
+  if (cur.ne[0] == head_dim && cur.ne[1] == n_head_kv && cur.ne[2] == n_tokens && cur.nb[0] == es &&
+      (n_head_kv == 1 || cur.nb[1] == static_cast<size_t>(head_dim) * es)) {
+    stride = cur.nb[2];
+  } else if (cur.ne[0] == n_embd && cur.ne[1] == n_tokens && cur.ne[2] == 1 && cur.nb[0] == es) {
+    stride = cur.nb[1];
+  } else {
+    return false;
+  }
+  if (n_tokens > 1 && stride < static_cast<size_t>(n_embd) * es) {
+    return false;  // rows would overlap
+  }
+  rows = tensor_view{};
+  rows.data = cur.data;
+  rows.type = cur.type;
+  rows.ne = {n_embd, n_tokens, 1, 1};
+  rows.nb = {es, stride, 0, 0};
+  return true;
+}
+
+// Rows [first, first + n) of a 2-D view from token_rows.
+tensor_view row_range(const tensor_view& rows, int64_t first, int64_t n) noexcept {
+  tensor_view v = rows;
+  v.data = static_cast<std::byte*>(rows.data) + static_cast<size_t>(first) * rows.nb[1];
+  v.ne[1] = n;
+  return v;
+}
+
+// Stream s of a cache tensor (ne[2] = streams).
+tensor_view stream_of(const tensor_view& t, uint32_t s) noexcept {
+  tensor_view v = t;
+  v.data = static_cast<std::byte*>(t.data) + static_cast<size_t>(s) * t.nb[2];
+  v.ne[2] = 1;
+  return v;
 }
 
 }  // namespace
@@ -229,6 +277,42 @@ tensor_view kv_cache::k_tensor(int32_t il) const noexcept {
 tensor_view kv_cache::v_tensor(int32_t il) const noexcept {
   const auto it = map_layer_ids_.find(il);
   return it == map_layer_ids_.end() ? tensor_view{} : layers_[it->second].v.view();
+}
+
+tensor_view kv_cache::k_view(int32_t il, uint32_t s, uint32_t n_kv) const noexcept {
+  const auto it = map_layer_ids_.find(il);
+  if (it == map_layer_ids_.end() || s >= n_stream_ || n_kv > kv_size_) {
+    return {};
+  }
+  const tensor_view t = layers_[it->second].k.view();
+  const layer_spec& ls = spec_.layers[static_cast<size_t>(il)];
+  tensor_view v;
+  v.data = stream_of(t, s).data;
+  v.type = t.type;
+  v.ne = {ls.head_dim_k, ls.n_head_kv, n_kv, 1};
+  v.nb = {t.nb[0], try_row_bytes(t.type, ls.head_dim_k).value_or(0), t.nb[1], t.nb[2]};
+  return v;
+}
+
+tensor_view kv_cache::v_view(int32_t il, uint32_t s, uint32_t n_kv) const noexcept {
+  const auto it = map_layer_ids_.find(il);
+  if (it == map_layer_ids_.end() || s >= n_stream_ || n_kv > kv_size_) {
+    return {};
+  }
+  const tensor_view t = layers_[it->second].v.view();
+  const layer_spec& ls = spec_.layers[static_cast<size_t>(il)];
+  tensor_view v;
+  v.data = stream_of(t, s).data;
+  v.type = t.type;
+  v.ne = {ls.head_dim_v, ls.n_head_kv, n_kv, 1};
+  if (!params_.v_trans) {
+    v.nb = {t.nb[0], try_row_bytes(t.type, ls.head_dim_v).value_or(0), t.nb[1], t.nb[2]};
+  } else {
+    // t = [kv_size, n_embd_v_gqa, n_stream]: t.nb[0] = element size,
+    // t.nb[1] = kv_size elements (one dimension of every cell)
+    v.nb = {t.nb[1], t.nb[1] * ls.head_dim_v, t.nb[0], t.nb[2]};
+  }
+  return v;
 }
 
 bool kv_cache::has_pending_shift() const noexcept {
@@ -1243,20 +1327,56 @@ uint32_t kv_cache_context::get_n_kv(int32_t il) const noexcept {
   return has_layer(il) ? n_kv_ : 0;
 }
 
-bool kv_cache_context::cpy_k(int32_t /*il*/, const tensor_view& /*k_cur*/) noexcept {
-  return false;  // M5
+bool kv_cache_context::data_ready() const noexcept {
+  return kv_ != nullptr && !is_update_ && applied_ && i_cur_ < ubatches_.size() &&
+         i_cur_ < sinfos_.size() && kv_->generation() == gen_ && !epoch_.expired();
 }
 
-bool kv_cache_context::cpy_v(int32_t /*il*/, const tensor_view& /*v_cur*/) noexcept {
-  return false;  // M5
+bool kv_cache_context::cpy(int32_t il, const tensor_view& cur, bool is_v) const noexcept {
+  // init_full is a reservation: its slot cells are not occupied
+  if (!data_ready() || is_full_ || !kv_->has_layer(il)) {
+    return false;
+  }
+  const ubatch& ub = ubatches_[i_cur_];
+  const kv_cache::slot_info& si = sinfos_[i_cur_];
+  const layer_spec& ls = kv_->spec().layers[static_cast<size_t>(il)];
+  tensor_view rows;
+  if (!token_rows(cur, is_v ? ls.head_dim_v : ls.head_dim_k, ls.n_head_kv, ub.n_tokens, rows)) {
+    return false;
+  }
+  const tensor_view t = is_v ? kv_->v_tensor(il) : kv_->k_tensor(il);
+  const bool trans = is_v && kv_->params().v_trans;
+  const auto per = static_cast<int64_t>(si.size());
+  // Group g holds the ubatch tokens [g * per, (g + 1) * per) (slot_info).
+  // All groups have the same shapes, so if the first write passes the
+  // validation of the op, every later one does too: a refusal never leaves a
+  // partial write behind.
+  for (uint32_t g = 0; g < si.n_groups(); ++g) {
+    const tensor_view src = row_range(rows, static_cast<int64_t>(g) * per, per);
+    const tensor_view dst = stream_of(t, si.strm[g]);
+    const bool ok =
+        trans ? ops::set_cols(dst, src, si.idxs[g]) : ops::set_rows(dst, src, si.idxs[g]);
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
 }
 
-tensor_view kv_cache_context::get_k(int32_t /*il*/, uint32_t /*s*/) const noexcept {
-  return {};  // M5
+bool kv_cache_context::cpy_k(int32_t il, const tensor_view& k_cur) noexcept {
+  return cpy(il, k_cur, false);
 }
 
-tensor_view kv_cache_context::get_v(int32_t /*il*/, uint32_t /*s*/) const noexcept {
-  return {};  // M5
+bool kv_cache_context::cpy_v(int32_t il, const tensor_view& v_cur) noexcept {
+  return cpy(il, v_cur, true);
+}
+
+tensor_view kv_cache_context::get_k(int32_t il, uint32_t s) const noexcept {
+  return data_ready() ? kv_->k_view(il, s, n_kv_) : tensor_view{};
+}
+
+tensor_view kv_cache_context::get_v(int32_t il, uint32_t s) const noexcept {
+  return data_ready() ? kv_->v_view(il, s, n_kv_) : tensor_view{};
 }
 
 bool kv_cache_context::set_input_kq_mask(int32_t il, uint32_t s, float* dst, size_t row_stride,

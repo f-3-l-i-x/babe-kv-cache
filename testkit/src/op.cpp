@@ -22,6 +22,18 @@ const char* swa_cpp(swa_type t) {
   return "babe::kv::swa_type::none";
 }
 
+const char* dtype_cpp(dtype t) {
+  switch (t) {
+    case dtype::f32:
+      return "babe::kv::dtype::f32";
+    case dtype::f16:
+      return "babe::kv::dtype::f16";
+    case dtype::q8_0:
+      return "babe::kv::dtype::q8_0";
+  }
+  return "babe::kv::dtype::f32";
+}
+
 const char* b(bool v) {
   return v ? "true" : "false";
 }
@@ -40,7 +52,7 @@ std::string seqs_str(const std::vector<seq_id_t>& seqs) {
 // kv_case_config
 
 model_memory_spec kv_case_config::spec() const {
-  model_memory_spec s = model_memory_spec::transformer(n_layer, 2, 4);
+  model_memory_spec s = model_memory_spec::transformer(n_layer, 2, head_dim);
   s.arch = "testkit";
   if (swa != swa_type::none) {
     for (auto& l : s.layers) {
@@ -50,7 +62,7 @@ model_memory_spec kv_case_config::spec() const {
     s.n_swa = n_swa;
   }
   if (rope) {
-    s.rope = rope_spec{4, 0, 10000.0f, 1.0f};
+    s.rope = rope_spec{static_cast<int32_t>(head_dim), 0, 10000.0f, 1.0f};
   }
   return s;
 }
@@ -61,8 +73,9 @@ memory_params kv_case_config::params() const {
   p.n_seq_max = n_seq_max;
   p.unified = unified;
   p.n_ubatch = n_ubatch;
-  p.type_k = dtype::f32;
-  p.type_v = dtype::f32;
+  p.type_k = type_k;
+  p.type_v = type_v;
+  p.v_trans = v_trans;
   p.require_contiguous = require_contiguous;
   p.n_kv_pad = n_kv_pad;
   return p;
@@ -73,7 +86,8 @@ std::string kv_case_config::describe() const {
   os << "kv_size=" << kv_size << " n_seq_max=" << n_seq_max << " unified=" << b(unified)
      << " n_ubatch=" << n_ubatch << " swa=" << to_string(swa) << " n_swa=" << n_swa
      << " require_contiguous=" << b(require_contiguous) << " rope=" << b(rope)
-     << " n_layer=" << n_layer << " n_kv_pad=" << n_kv_pad;
+     << " n_layer=" << n_layer << " n_kv_pad=" << n_kv_pad << " type_k=" << traits(type_k).name
+     << " type_v=" << traits(type_v).name << " v_trans=" << b(v_trans) << " head_dim=" << head_dim;
   return os.str();
 }
 
@@ -90,6 +104,10 @@ std::string kv_case_config::to_cpp(const std::string& var) const {
   os << "  " << var << ".rope = " << b(rope) << ";\n";
   os << "  " << var << ".n_layer = " << n_layer << ";\n";
   os << "  " << var << ".n_kv_pad = " << n_kv_pad << ";\n";
+  os << "  " << var << ".type_k = " << dtype_cpp(type_k) << ";\n";
+  os << "  " << var << ".type_v = " << dtype_cpp(type_v) << ";\n";
+  os << "  " << var << ".v_trans = " << b(v_trans) << ";\n";
+  os << "  " << var << ".head_dim = " << head_dim << ";\n";
   return os.str();
 }
 

@@ -21,6 +21,20 @@
 //   shift_fn         the K-shift callback got wrong layers, streams or deltas
 //   mask             KQ mask / n_kv / stream maps differ from the model
 //   capacity         P-RING: failed_prepare <=> not enough free cells
+//   data             P-MB data part: cpy_k/cpy_v refused, or the K/V bytes of
+//                    a cell (any cell, any layer, also freed ones) differ from
+//                    the payload the model says it holds, read from the
+//                    tensors and through get_k/get_v (batch context after
+//                    every ubatch, init_full context after every op)
+//   isolation        P-ISO: an op on sequence A changed position, shift or
+//                    K/V bytes of a cell that another sequence B can still
+//                    see (hash per sequence)
+//
+// Data: after every applied ubatch the runner writes, for every layer, the
+// K/V rows h(payload) = payload_value(payload, il, K/V, d) of each token
+// (f32 input, as {n_embd, n_tokens} or {head_dim, n_head_kv, n_tokens} in
+// alternating layers) through cpy_k / cpy_v; the expected bytes are those
+// values converted to the cache dtype (from_f32).
 //
 // The runner never uses gtest assertions, so it can be re-run by the
 // shrinker; it returns the first failure.
@@ -39,6 +53,8 @@ namespace babe::kv::testkit {
 struct run_options {
   shadow_fault fault = shadow_fault::none;  // mutation tests of the harness
   bool check_mask = true;
+  bool check_data = true;       // P-MB data part (write via cpy, read via get)
+  bool check_isolation = true;  // P-ISO
 };
 
 /// Counters of what a run exercised (the property tests assert coverage).
@@ -61,6 +77,9 @@ struct run_stats {
   uint64_t cache_full = 0;       // failed_prepare with every cell used
   uint64_t updates_applied = 0;
   uint64_t seq_ops_ok = 0;
+  uint64_t stream_copies = 0;     // successful seq_cp across streams
+  uint64_t data_checks = 0;       // full data comparisons
+  uint64_t isolation_checks = 0;  // P-ISO comparisons with at least one other sequence
 
   void add(const run_stats& o);
   [[nodiscard]] std::string describe() const;

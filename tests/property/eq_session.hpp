@@ -1,0 +1,257 @@
+// Equivalence harness of P-EQ-1..5 (docs/plan.md 13.4): a toy_transformer
+// session on a kv_cache whose decodes are compared with forward_full of the
+// sequences' histories.
+//
+// Histories are kept per sequence as the token ids at positions 0, 1, 2, ...;
+// the session only uses operations that keep this exact (tail removal,
+// whole-sequence copies, seq_keep), so forward_full of a history is the
+// result a fresh run would give.
+#pragma once
+
+#include <gtest/gtest.h>
+
+#include <babe_kv/batch_allocr.hpp>
+#include <babe_kv/dtype.hpp>
+#include <babe_kv/kv_cache.hpp>
+#include <babe_kv/params.hpp>
+#include <babe_kv_ref/toy_transformer.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace babe::kv::test {
+
+/// Calibrated tolerances (max abs difference of the outputs, which are
+/// RMS-normalised to 1) of incremental decoding against forward_full, per
+/// cache dtype, measured in M5 (PEq1.ToleranceCalibration): f32 0 (same
+/// summation order), f16 <= 1.5e-3, q8_0 <= 3.9e-2 over 64 model seeds with
+/// 3 and 4 layers. q8_0 is 5e-2 instead of the plan's 2e-2
+/// (docs/semantics.md S-32).
+constexpr float tolerance(dtype t) noexcept {
+  switch (t) {
+    case dtype::f32:
+      return 1e-5F;
+    case dtype::f16:
+      return 2e-3F;
+    case dtype::q8_0:
+      return 5e-2F;
+  }
+  return 0.0F;
+}
+
+struct eq_layout {
+  dtype type_k = dtype::f32;
+  dtype type_v = dtype::f32;
+  bool v_trans = false;
+
+  [[nodiscard]] float tol() const noexcept {
+    return std::max(tolerance(type_k), tolerance(type_v));
+  }
+  [[nodiscard]] std::string name() const {
+    std::string n = std::string("K_") + traits(type_k).name + "_V_" + traits(type_v).name;
+    return v_trans ? n + "_trans" : n;
+  }
+};
+
+struct cache_setup {
+  eq_layout layout;
+  bool unified = true;
+  uint32_t n_seq_max = 1;
+  uint32_t kv_size = 128;  // cells per stream
+  uint32_t n_kv_pad = 1;
+  uint32_t n_ubatch = 512;  // params.n_ubatch
+};
+
+using part = std::pair<seq_id_t, std::vector<int32_t>>;  // tokens appended to a sequence
+
+/// max |a - b| over two equally long vectors (inf if the sizes differ).
+inline float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
+  if (a.size() != b.size()) {
+    return INFINITY;
+  }
+  float m = 0.0F;
+  for (size_t i = 0; i < a.size(); ++i) {
+    const float d = std::fabs(a[i] - b[i]);
+    m = (d > m || std::isnan(d)) ? d : m;
+  }
+  return m;
+}
+
+class eq_session {
+ public:
+  eq_session(const ref::toy_transformer& model, const cache_setup& cs)
+      : model_(&model),
+        cs_(cs),
+        kv_(model.spec(), params(cs)),
+        hist_(cs.n_seq_max),
+        pending_(cs.n_seq_max) {}
+
+  static memory_params params(const cache_setup& cs) {
+    memory_params p;
+    p.kv_size = cs.kv_size;
+    p.n_seq_max = cs.n_seq_max;
+    p.unified = cs.unified;
+    p.n_ubatch = cs.n_ubatch;
+    p.n_kv_pad = cs.n_kv_pad;
+    p.type_k = cs.layout.type_k;
+    p.type_v = cs.layout.type_v;
+    p.v_trans = cs.layout.v_trans;
+    return p;
+  }
+
+  /// Appends the parts (tokens of different parts interleaved round-robin
+  /// unless `interleave` is false) and decodes them with every token as an
+  /// output. Fails the test if the decode does not succeed. The outputs are
+  /// compared with forward_full by error().
+  void decode(const std::vector<part>& parts, uint32_t n_ubatch = 0, bool interleave = true,
+              ref::toy_run_options opt = {}) {
+    std::vector<ref::toy_token> batch;
+    std::vector<std::pair<seq_id_t, size_t>> where;  // per batch token: sequence, position
+    std::vector<size_t> next(parts.size(), 0);
+    std::vector<std::vector<int32_t>> after = hist_;
+    auto push = [&](size_t p) {
+      const seq_id_t s = parts[p].first;
+      std::vector<int32_t>& h = after[static_cast<size_t>(s)];
+      batch.push_back({parts[p].second[next[p]], static_cast<pos_t>(h.size()), {s}, true});
+      where.emplace_back(s, h.size());
+      h.push_back(parts[p].second[next[p]]);
+      ++next[p];
+    };
+    if (interleave) {
+      for (bool any = true; any;) {
+        any = false;
+        for (size_t p = 0; p < parts.size(); ++p) {
+          if (next[p] < parts[p].second.size()) {
+            push(p);
+            any = true;
+          }
+        }
+      }
+    } else {
+      for (size_t p = 0; p < parts.size(); ++p) {
+        while (next[p] < parts[p].second.size()) {
+          push(p);
+        }
+      }
+    }
+    run(batch, where, after, n_ubatch, opt);
+  }
+
+  /// Tokens that belong to all `seqs` at once (unified cache; the histories
+  /// of the sequences must be equal).
+  void decode_shared(const std::vector<seq_id_t>& seqs, const std::vector<int32_t>& ids,
+                     uint32_t n_ubatch = 0) {
+    std::vector<ref::toy_token> batch;
+    std::vector<std::pair<seq_id_t, size_t>> where;
+    std::vector<std::vector<int32_t>> after = hist_;
+    for (const int32_t id : ids) {
+      const auto pos = static_cast<pos_t>(after[static_cast<size_t>(seqs[0])].size());
+      batch.push_back({id, pos, seqs, true});
+      where.emplace_back(seqs[0], after[static_cast<size_t>(seqs[0])].size());
+      for (const seq_id_t s : seqs) {
+        after[static_cast<size_t>(s)].push_back(id);
+      }
+    }
+    run(batch, where, after, n_ubatch, {});
+  }
+
+  void rm_tail(seq_id_t s, pos_t p0) {
+    verify(s);
+    EXPECT_TRUE(kv_.seq_rm(s, p0, -1));
+    auto& h = hist_[static_cast<size_t>(s)];
+    h.resize(std::min(h.size(), static_cast<size_t>(p0)));
+  }
+  void cp(seq_id_t src, seq_id_t dst) {
+    verify(dst);
+    kv_.seq_cp(src, dst, -1, -1);
+    hist_[static_cast<size_t>(dst)] = hist_[static_cast<size_t>(src)];
+  }
+  void keep(seq_id_t s) {
+    kv_.seq_keep(s);
+    for (seq_id_t q = 0; q < static_cast<seq_id_t>(hist_.size()); ++q) {
+      if (q != s && kv_.seq_to_stream(q) == kv_.seq_to_stream(s)) {
+        verify(q);
+        hist_[static_cast<size_t>(q)].clear();
+      }
+    }
+  }
+
+  /// Largest |output - forward_full| since the last call. Every output of
+  /// the cache run is compared once with forward_full of its sequence's
+  /// history (causality: the output at position p depends on positions <= p
+  /// only, so one forward_full per sequence covers all its pending outputs).
+  float error() {
+    for (seq_id_t q = 0; q < static_cast<seq_id_t>(hist_.size()); ++q) {
+      verify(q);
+    }
+    const float e = err_;
+    err_ = 0.0F;
+    return e;
+  }
+
+  [[nodiscard]] kv_cache& kv() noexcept { return kv_; }
+  [[nodiscard]] const std::vector<int32_t>& history(seq_id_t s) const {
+    return hist_[static_cast<size_t>(s)];
+  }
+  /// Outputs of the last decode, per batch token.
+  [[nodiscard]] const std::vector<std::vector<float>>& outputs() const noexcept { return out_; }
+
+ private:
+  void verify(seq_id_t s) {
+    auto& pend = pending_[static_cast<size_t>(s)];
+    if (pend.empty()) {
+      return;
+    }
+    const auto full = model_->forward_full(hist_[static_cast<size_t>(s)]);
+    for (const auto& [pos, out] : pend) {
+      err_ = std::max(err_, max_abs_diff(out, full[pos]));
+    }
+    pend.clear();
+  }
+
+  void run(const std::vector<ref::toy_token>& batch,
+           const std::vector<std::pair<seq_id_t, size_t>>& where,
+           const std::vector<std::vector<int32_t>>& after, uint32_t n_ubatch,
+           ref::toy_run_options opt) {
+    opt.n_seq_max = cs_.n_seq_max;
+    opt.n_ubatch = n_ubatch != 0 ? n_ubatch : cs_.n_ubatch;
+    const ref::toy_decode_result r = model_->decode(kv_, balloc_, batch, opt);
+    EXPECT_EQ(r.status, memory_status::success);
+    kv_.check_invariants();
+    out_ = r.out;
+    if (r.status != memory_status::success) {
+      err_ = INFINITY;
+      return;
+    }
+    hist_ = after;
+    for (size_t i = 0; i < batch.size(); ++i) {
+      pending_[static_cast<size_t>(where[i].first)].emplace_back(where[i].second, r.out[i]);
+    }
+  }
+
+  const ref::toy_transformer* model_;
+  cache_setup cs_;
+  kv_cache kv_;
+  batch_allocr balloc_;
+  std::vector<std::vector<int32_t>> hist_;
+  std::vector<std::vector<std::pair<size_t, std::vector<float>>>> pending_;
+  std::vector<std::vector<float>> out_;
+  float err_ = 0.0F;
+};
+
+/// Deterministic token ids.
+inline std::vector<int32_t> tokens(uint32_t n, uint32_t salt, uint32_t n_vocab = 64) {
+  std::vector<int32_t> t(n);
+  uint32_t x = salt * 2654435761U + 12345U;
+  for (uint32_t i = 0; i < n; ++i) {
+    x = x * 1664525U + 1013904223U;
+    t[i] = static_cast<int32_t>((x >> 8U) % n_vocab);
+  }
+  return t;
+}
+
+}  // namespace babe::kv::test

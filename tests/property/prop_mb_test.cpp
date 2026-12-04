@@ -1,10 +1,14 @@
-// P-MB, metadata part (docs/plan.md 13.4): random op sequences against the
-// shadow model. After every op (and every applied ubatch) the runner checks
-// the invariants (V4), every cell, head, used count and seq_pos_min/max of
-// the cache against the model, the visible (seq, pos) sets through the KQ
-// mask, V1 (init_batch changes nothing), V2 (a throwing op changes nothing),
-// V3 (can_seq_rm == seq_rm) and V5 (a pending shift blocks init_batch and
-// state_write).
+// P-MB (docs/plan.md 13.4): random op sequences against the shadow model.
+// After every op (and every applied ubatch) the runner checks the invariants
+// (V4), every cell, head, used count and seq_pos_min/max of the cache against
+// the model, the visible (seq, pos) sets through the KQ mask, V1 (init_batch
+// changes nothing), V2 (a throwing op changes nothing), V3 (can_seq_rm ==
+// seq_rm) and V5 (a pending shift blocks init_batch and state_write).
+// Data part (M5): every token's K/V rows h(payload) are written through
+// cpy_k / cpy_v and the bytes of every cell (also freed ones) are compared
+// with the model through the tensors and through get_k / get_v, after every
+// ubatch and every op (seq_rm, seq_cp within and across streams, seq_keep,
+// seq_add, clear, ...). P-ISO is checked on every single-sequence op.
 #include <gtest/gtest.h>
 
 #include <babe_kv_testkit/property.hpp>
@@ -68,6 +72,33 @@ TEST(PropMB, RequireContiguous) {
   const property_report rep = check_property(spec);
   if (enough_cases(rep)) {
     EXPECT_GT(rep.stats.failed_prepare, 0u);
+  }
+}
+
+TEST(PropMB, DataAllTypesAndLayouts) {
+  property_spec spec = mb_spec("PropMB_Data");
+  spec.space.pct_types = 100;
+  spec.space.pct_v_trans = 40;
+  const property_report rep = check_property(spec);
+  if (enough_cases(rep)) {
+    EXPECT_GT(rep.stats.data_checks, 0u);
+    EXPECT_GT(rep.stats.stream_copies, 0u);  // immediate copies across streams
+    EXPECT_GT(rep.stats.isolation_checks, 0u);
+    EXPECT_GT(rep.stats.swa_evictions, 0u);
+  }
+}
+
+TEST(PropMB, DataMultiStreamCopies) {
+  property_spec spec = mb_spec("PropMB_DataStreams");
+  spec.space.pct_unified = 0;
+  spec.space.seq_max = 3;
+  spec.space.pct_types = 50;
+  spec.space.pct_v_trans = 30;
+  spec.gen.w_cp = 16;
+  const property_report rep = check_property(spec);
+  if (enough_cases(rep)) {
+    EXPECT_GT(rep.stats.stream_copies, 0u);
+    EXPECT_GT(rep.stats.isolation_checks, 0u);
   }
 }
 

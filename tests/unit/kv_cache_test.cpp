@@ -1215,18 +1215,9 @@ TEST(KvCacheContext, FailedContextIsInert) {
   EXPECT_EQ(ctx.recr(), nullptr);
 }
 
-TEST(KvCacheContext, DataPathIsNotImplementedYet) {
+TEST(KvCacheContext, StateIoIsNotImplementedYet) {
+  // the data path (cpy_k/cpy_v/get_k/get_v) exists since M5: kv_data_test.cpp
   kv_cache kv(small_spec(), small_params(16));
-  mask_fixture mf(kv);
-  batch_builder b;
-  b.add_run(0, 0, 2, true);
-  attn_context_i* a = mf.start(b.view());
-  float x[16] = {};
-  const tensor_view cur = tensor_view::contiguous(x, dtype::f32, {8, 2, 1, 1});
-  EXPECT_FALSE(a->cpy_k(0, cur));
-  EXPECT_FALSE(a->cpy_v(0, cur));
-  EXPECT_EQ(a->get_k(0, 0).data, nullptr);
-  EXPECT_EQ(a->get_v(0, 0).data, nullptr);
   buffer_writer w;
   EXPECT_EQ(code_of([&] { kv.state_write(w); }), errc::unsupported);
   const std::vector<std::byte> none;

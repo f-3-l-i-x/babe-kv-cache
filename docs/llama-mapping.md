@@ -11,7 +11,7 @@ milestone. Each row names the source in llama.cpp and the counterpart in
 |---|---|---|
 | `llama_memory_i`, `llama_memory_context_i`, `llama_memory_status` (+ `_combine`, `_is_fail`) | `memory_i`, `memory_context_i`, `attn_context_i`, `recr_context_i`, `memory_status` (`combine`, `is_fail`), `detail::composable_i` | implemented (M3) |
 | `llama_kv_cells` (`src/llama-kv-cells.h`) | `kv_cells`, `seq_set` | implemented (M3), see S-08, S-24, S-25 |
-| `llama_kv_cache`, `slot_info`, `llama_kv_cache_context` (`src/llama-kv-cache.{h,cpp}`) | `kv_cache`, `kv_cache::slot_info`, `kv_cache_context` | metadata implemented (M3: `find_slot`, `apply_ubatch`, `prepare`, `seq_*`, mask, `init_*`, `update`), data path M5, state M7; see S-18 to S-27 |
+| `llama_kv_cache`, `slot_info`, `llama_kv_cache_context` (`src/llama-kv-cache.{h,cpp}`) | `kv_cache`, `kv_cache::slot_info`, `kv_cache_context` | metadata implemented (M3: `find_slot`, `apply_ubatch`, `prepare`, `seq_*`, mask, `init_*`, `update`), data path implemented (M5: `cpy_k`/`cpy_v`/`get_k`/`get_v`, immediate stream copies), state M7; see S-18 to S-27, S-33 |
 | `llama_hparams::is_masked_swa` (`src/llama-hparams.h:569-603`) | `kv_cache::is_masked_swa` | implemented (M3) |
 | `llama_kv_cache_iswa` | `kv_cache_iswa` | planned (M8) |
 | `llama_memory_recurrent` | `memory_recurrent` | planned (M9) |
