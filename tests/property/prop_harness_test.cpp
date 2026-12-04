@@ -68,7 +68,12 @@ INSTANTIATE_TEST_SUITE_P(
                       fault_case{shadow_fault::seq_cp_no_rm, "SeqCpNoRm", true, false},
                       fault_case{shadow_fault::no_stream_data_copy, "NoStreamDataCopy", false,
                                  false},
-                      fault_case{shadow_fault::rm_zeroes_data, "RmZeroesData", true, false}),
+                      fault_case{shadow_fault::rm_zeroes_data, "RmZeroesData", true, false},
+                      // the oracle's own split (not batch_allocr's) must be
+                      // compared: split_simple (one stream) and split_equal /
+                      // split_seq (several streams)
+                      fault_case{shadow_fault::split_short, "SplitShortUnified", true, false},
+                      fault_case{shadow_fault::split_short, "SplitShortMultiStream", false, false}),
     [](const ::testing::TestParamInfo<fault_case>& p) { return p.param.name; });
 
 }  // namespace

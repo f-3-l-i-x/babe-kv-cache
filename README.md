@@ -60,6 +60,15 @@ case seed and a minimised C++ reproducer:
 ```sh
 ctest --preset dev-release -L property
 BABE_KV_PROP_ITERS=20000 ctest --preset dev-release -L property   # nightly
+BABE_KV_PROP_ITERS=1000 BABE_KV_SEED=0x5EED5EED ctest --preset asan-ubsan -L property  # nightly
+```
+
+The P-EQ tolerance calibration (docs/semantics.md S-32) runs 8 model seeds by
+default; `BABE_KV_PEQ_CALIB_SEEDS=1000` repeats the full measurement:
+
+```sh
+BABE_KV_PEQ_CALIB_SEEDS=1000 build/dev-release/tests/property/babe_kv_property \
+    --gtest_filter=PEq1.ToleranceCalibration
 ```
 
 Important CMake options: `BABE_KV_BUILD_TESTS`, `BABE_KV_WERROR`,

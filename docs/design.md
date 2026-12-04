@@ -211,9 +211,16 @@ Corrected plan expectations: `semantics.md` S-31.
   S-16) and the exact placement of every ubatch with a reference ring search
   (start at the head, or 0 if `head > used + 2n`; first `n` usable cells in
   ring order, or the first non-wrapping block with `require_contiguous`;
-  usable = empty or SWA-masked for every owner). The split itself is taken
-  from `batch_allocr` (tested in M2). The payload ids are carried for the
-  K/V checks of M5 (`h(payload, il, d)`).
+  usable = empty or SWA-masked for every owner). The model resolves
+  automatic positions itself and splits the batch with its own reference
+  split (`reference_split`, plain loops written from plan 4.4, S-11 and
+  S-27: `split_simple` with one stream, `split_seq` with `embd_all`,
+  otherwise `split_equal(n_ubatch, sequential)`); `batch_allocr` is used only
+  on the implementation side, and the runner compares every ubatch of the
+  context with the model's (batch index, output flag, position and sequence
+  ids of every token, `n_seqs`, `n_seqs_unq`, `equal_seqs`). The oracle fault
+  `split_short` proves that the comparison is not vacuous. The payload ids
+  are carried for the K/V checks of M5 (`h(payload, il, d)`).
 - **`kv_runner`** executes an op sequence against a `kv_cache` and the model
   and compares, after every op and every applied ubatch, every cell, head,
   used count, shift and `seq_pos_min/max`, the stream maps, `n_kv` and the
@@ -232,7 +239,9 @@ Corrected plan expectations: `semantics.md` S-31.
   positions, partial cross-stream copies, seq_add on shared cells,
   `n_ubatch` too large) exercise the error paths. Random numbers come from a
   splitmix64 generator with integer-only helpers, so a seed reproduces the
-  same ops with every compiler and standard library. `state_roundtrip` and
+  same ops with every compiler and standard library. Position arithmetic is
+  done in 64 bits and saturates at `max_pos + 1` (a deliberately invalid
+  position) instead of overflowing. `state_roundtrip` and
   `checkpoint` ops (plan 13.1) join with the state I/O in M7.
 - **`shrinker`**: Zeller's ddmin over the ops (keeping the same check id),
   then over the tokens of every decode, then simplification of the decode
@@ -259,8 +268,10 @@ Corrected plan expectations: `semantics.md` S-31.
 ### Implementation notes M5
 
 The tensor data of the standard cache, the toy transformer and the data
-properties. Deviations: `semantics.md` S-32 (q8_0 tolerance) and S-33 (data
-path and V layout).
+properties. Deviations: `semantics.md` S-32 (P-EQ tolerances), S-33 (data
+path and V layout), S-34 (no Hadamard rotation of quantized K/V), S-35
+(transposed V with the widest layer's row count), S-36 (`n_kv_pad` default)
+and S-37 (G-01c).
 
 - **Data path (`kv_cache_context`):** `cpy_k`/`cpy_v` write the K/V rows of
   the current ubatch right away. Group `g` of a slot holds the ubatch tokens
@@ -288,8 +299,11 @@ path and V layout).
   position order.
 - **Numerics:** the P-EQ tolerances were calibrated with
   `PEq1.ToleranceCalibration` (max |incremental − forward_full| of the
-  RMS-normalised outputs): f32 0, f16 1.5e-3, q8_0 3.9e-2 over 64 seeds with
-  3 and 4 layers; the tests use f32 1e-5, f16 2e-3, q8_0 5e-2 (S-32).
+  RMS-normalised outputs) over 1000 model seeds with 2, 3 and 4 layers,
+  incremental sessions and pure-SWA ring sessions (`BABE_KV_PEQ_CALIB_SEEDS=
+  1000`; the test runs 8 seeds by default): f32 0 (2.8e-6 in the ring),
+  f16 2.3e-3, q8_0 5.6e-2; the tests use f32 1e-5, f16 3e-3, q8_0 7.5e-2
+  (S-32). The error maxima propagate NaN (`max_err`), so a NaN output fails.
   Zeroing and NaN poison (plan 13.7) are tested in `kv_poison_test.cpp`: NaN
   in never-written cells leaves the skipping attention finite and correct but
   turns the dense one into NaN once `n_kv` covers such cells (`n_kv_pad`
@@ -300,6 +314,8 @@ path and V layout).
   between streams (whole stream) and `clear(true)`. After every applied
   ubatch the `kv_runner` writes `payload_value(payload, il, K/V, d)` through
   `cpy_k`/`cpy_v` (alternating 2-D and 3-D inputs), and it compares the bytes
+  (expected bytes from the transcribed ggml reference converters in
+  `babe_kv_testkit/ggml_oracle.hpp`, not from babe's own `from_f32`)
   of every cell of every layer with the model after every ubatch (through the
   batch context's `get_k`/`get_v`) and after every op (raw tensors and an
   `init_full` context), for f32/f16/q8_0 and transposed V

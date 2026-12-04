@@ -13,6 +13,9 @@
 
 #include <babe_kv_testkit/property.hpp>
 
+#include <cstdint>
+#include <vector>
+
 #include "prop_util.hpp"
 
 namespace babe::kv::testkit {
@@ -112,6 +115,32 @@ TEST(PropMB, AnyConfiguration) {
     EXPECT_GT(rep.stats.decode_ok, 0u);
     EXPECT_GT(rep.stats.seq_ops_ok, 0u);
   }
+}
+
+// Regression: once a sequence reached max_pos (seq_add with shift =
+// max_pos, S-28), the generator overflowed signed position arithmetic
+// (undefined behaviour; the asan-ubsan build aborted). These cases of
+// PropMB_Unified reach that state; the generator now saturates at
+// max_pos + 1, an invalid position on purpose, and the cases pass.
+TEST(PropMB, GeneratorSaturatesPositionsBeyondMaxPos) {
+  property_spec spec = mb_spec("PropMB_Unified");  // the same cases as UnifiedWithoutSwa
+  spec.space.pct_unified = 100;
+  spec.space.pct_swa = 0;
+  spec.seed = 0x5eed5f5fULL;
+  spec.n_cases = 4;
+  bool saturated = false;
+  for (uint32_t i = 0; i < spec.n_cases; ++i) {
+    kv_case_config cfg;
+    std::vector<op> ops;
+    make_case(spec, spec.seed + i, cfg, ops);
+    for (const op& o : ops) {
+      for (const token& t : o.tokens) {
+        saturated = saturated || t.pos == max_pos + 1;
+      }
+    }
+  }
+  EXPECT_TRUE(saturated) << "the cases no longer reach max_pos; pick other seeds";
+  check_property(spec);
 }
 
 }  // namespace

@@ -7,14 +7,13 @@
 #include <gtest/gtest.h>
 
 #include <babe_kv/fp16.hpp>
+#include <babe_kv_testkit/ggml_oracle.hpp>
 
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <random>
-
-#include "ggml_oracle.hpp"
 
 namespace bk = babe::kv;
 

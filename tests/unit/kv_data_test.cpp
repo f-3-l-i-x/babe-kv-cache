@@ -301,6 +301,73 @@ TEST(KvData, TransposedVLayoutAndView) {
   }
 }
 
+TEST(KvData, TransposedVOfHeterogeneousLayersUsesTheWidestLayerLikeLlama) {
+  // layer 0: 2 KV heads x 4 (n_embd_v_gqa 8), layer 1: 8 KV heads x 4 (32).
+  // llama.cpp allocates every transposed V with n_embd_v_gqa_max() rows
+  // (llama-kv-cache.cpp:208-210) and pads v_cur (S-35); rows layout keeps the
+  // per-layer width.
+  model_memory_spec spec = model_memory_spec::transformer(2, 2, 4);
+  spec.layers[1].n_head_kv = 8;
+  ASSERT_EQ(spec.n_embd_v_gqa_max(), 32u);
+  for (const bool trans : {false, true}) {
+    SCOPED_TRACE(trans ? "v_trans" : "rows");
+    const memory_params p = params_of(16, dtype::f16, dtype::f16, trans, 2, false);
+    kv_cache kv(spec, p);
+    const tensor_view v0 = kv.v_tensor(0);
+    const int64_t ev0 = trans ? 32 : 8;
+    EXPECT_EQ(v0.ne, (trans ? std::array<int64_t, 4>{16, ev0, 2, 1}
+                            : std::array<int64_t, 4>{ev0, 16, 2, 1}));
+    // llama.cpp sizes: K 2 * 16 * (8 + 32) halves, V the same without v_trans,
+    // 2 * 16 * (32 + 32) halves with it
+    const memory_breakdown b = kv.get_breakdown();
+    EXPECT_EQ(b.k_bytes, 2u * 16 * (8 + 32) * 2);
+    EXPECT_EQ(b.v_bytes, 2u * 16 * (trans ? 32 + 32 : 8 + 32) * 2);
+    EXPECT_EQ(spec.estimate_bytes(p), b.k_bytes + b.v_bytes);
+
+    ctx_fixture f(kv);
+    batch_builder bb;
+    bb.add_run(1, 0, 3, true);  // stream 1
+    attn_context_i* a = f.start(bb.view());
+    auto v = rows({{1, 0}, {1, 1}, {1, 2}}, 8, 0, true);
+    ASSERT_TRUE(a->cpy_v(0, view2d(v, 8)));
+    auto v1 = rows({{1, 0}, {1, 1}, {1, 2}}, 32, 1, true);
+    ASSERT_TRUE(a->cpy_v(1, view2d(v1, 32)));
+    const tensor_view gv = a->get_v(0, 1);
+    EXPECT_EQ(gv.ne, (std::array<int64_t, 4>{4, 2, 3, 1}));
+    const auto* base = static_cast<const std::byte*>(v0.data);
+    if (trans) {
+      // element (j, c) of stream s at s * kv_size * n_embd_v_gqa_max + j * kv_size + c
+      constexpr size_t es = 2;  // f16
+      EXPECT_EQ(gv.nb, (std::array<size_t, 4>{es * 16, es * 16 * 4, es, es * 16 * 32}));
+      EXPECT_EQ(gv.data, base + es * 16 * 32);
+      for (uint32_t c = 0; c < 3; ++c) {
+        for (uint32_t j = 0; j < 32; ++j) {
+          uint16_t h16 = 0;
+          std::memcpy(&h16, base + (size_t{16} * 32 + size_t{j} * 16 + c) * es, es);
+          // rows 8..31 of layer 0 are padding and stay zero
+          const float want =
+              j < 8 ? stored(dtype::f16, val(1, static_cast<pos_t>(c), 0, j, true)) : 0.0f;
+          EXPECT_EQ(fp16_to_fp32(h16), want) << "c " << c << " j " << j;
+        }
+      }
+    }
+    for (int64_t c = 0; c < 3; ++c) {
+      for (uint32_t d = 0; d < 8; ++d) {
+        EXPECT_EQ(at(gv, d % 4, d / 4, c),
+                  stored(dtype::f16, val(1, static_cast<pos_t>(c), 0, d, true)));
+      }
+    }
+    const tensor_view gv1 = a->get_v(1, 1);
+    EXPECT_EQ(gv1.ne, (std::array<int64_t, 4>{4, 8, 3, 1}));
+    for (int64_t c = 0; c < 3; ++c) {
+      for (uint32_t d = 0; d < 32; ++d) {
+        EXPECT_EQ(at(gv1, d % 4, d / 4, c),
+                  stored(dtype::f16, val(1, static_cast<pos_t>(c), 1, d, true)));
+      }
+    }
+  }
+}
+
 // --- lifetime (L1, L2), init_full -------------------------------------------------
 
 TEST(KvData, ViewsAndWritesEndWithTheNextMutation) {

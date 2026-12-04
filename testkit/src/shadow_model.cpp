@@ -1,8 +1,8 @@
-#include <babe_kv/batch_allocr.hpp>
 #include <babe_kv/error.hpp>
 #include <babe_kv_testkit/shadow_model.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <ostream>
@@ -25,51 +25,6 @@ std::string seqs_str(const std::vector<seq_id_t>& seqs) {
   return s + "}";
 }
 
-// Read-only memory_i view of the model for batch_allocr::init (positions of
-// automatic batches, validation against the stored positions, stream count).
-class shadow_memory_view final : public memory_i {
- public:
-  explicit shadow_memory_view(const shadow_kv& m) : m_(m) {
-    info_.name = "shadow";
-    info_.n_stream = m.n_stream();
-    info_.unified = m.config().unified;
-  }
-  [[nodiscard]] const memory_info& info() const override { return info_; }
-  [[nodiscard]] pos_t seq_pos_min(seq_id_t s) const override { return m_.seq_pos_min(s); }
-  [[nodiscard]] pos_t seq_pos_max(seq_id_t s) const override { return m_.seq_pos_max(s); }
-
-  memory_context_ptr init_batch(batch_allocr& /*b*/, uint32_t /*n*/, bool /*e*/) override {
-    unsupported();
-  }
-  memory_context_ptr init_full() override { unsupported(); }
-  memory_context_ptr init_update(const shift_fn* /*fn*/, bool /*o*/) override { unsupported(); }
-  [[nodiscard]] bool get_can_shift() const override { return true; }
-  void clear(bool /*data*/) override { unsupported(); }
-  [[nodiscard]] bool can_seq_rm(seq_id_t /*s*/, pos_t /*a*/, pos_t /*b*/) const override {
-    unsupported();
-  }
-  bool seq_rm(seq_id_t /*s*/, pos_t /*a*/, pos_t /*b*/) override { unsupported(); }
-  void seq_cp(seq_id_t /*s*/, seq_id_t /*d*/, pos_t /*a*/, pos_t /*b*/) override { unsupported(); }
-  void seq_keep(seq_id_t /*s*/) override { unsupported(); }
-  void seq_add(seq_id_t /*s*/, pos_t /*a*/, pos_t /*b*/, pos_t /*d*/) override { unsupported(); }
-  void seq_div(seq_id_t /*s*/, pos_t /*a*/, pos_t /*b*/, int /*d*/) override { unsupported(); }
-  void state_write(io_write_i& /*io*/, seq_id_t /*s*/, uint32_t /*f*/) const override {
-    unsupported();
-  }
-  void state_read(io_read_i& /*io*/, seq_id_t /*s*/, uint32_t /*f*/) override { unsupported(); }
-  [[nodiscard]] uint64_t state_digest() const override { return 0; }
-  [[nodiscard]] memory_breakdown get_breakdown() const override { return {}; }
-  void check_invariants() const override {}
-  void dump(std::ostream& os) const override { os << m_.dump(); }
-
- private:
-  [[noreturn]] static void unsupported() {
-    throw error(errc::unsupported, "shadow_memory_view: not available");
-  }
-  const shadow_kv& m_;
-  memory_info info_;
-};
-
 std::vector<seq_id_t> dedup_keep_order(const std::vector<seq_id_t>& in) {
   std::vector<seq_id_t> out;
   for (const seq_id_t s : in) {
@@ -91,8 +46,12 @@ bool shadow_cell::has(seq_id_t s) const noexcept {
 
 shadow_ubatch shadow_ubatch::from(const ubatch& ub) {
   shadow_ubatch r;
+  r.n_seqs = ub.n_seqs;
   r.n_seqs_unq = ub.n_seqs_unq;
+  r.equal_seqs = ub.equal_seqs;
   for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+    r.idx.push_back(i < ub.batch_idx.size() ? ub.batch_idx[i] : ~0U);
+    r.output.push_back(i < ub.output.size() && ub.output[i] != 0);
     r.pos.push_back(ub.pos[i]);
     std::vector<seq_id_t> s;
     for (int32_t k = 0; k < ub.n_seq_id[i]; ++k) {
@@ -106,9 +65,17 @@ shadow_ubatch shadow_ubatch::from(const ubatch& ub) {
 std::string shadow_ubatch::describe() const {
   std::string s = "[";
   for (size_t i = 0; i < pos.size(); ++i) {
-    s += (i != 0 ? " " : "") + std::to_string(pos[i]) + seqs_str(seqs[i]);
+    s += (i != 0 ? " " : "");
+    if (i < idx.size()) {
+      s += "t" + std::to_string(idx[i]) + ":";
+    }
+    s += std::to_string(pos[i]) + seqs_str(seqs[i]);
+    if (i < output.size() && output[i]) {
+      s += "*";
+    }
   }
-  return s + "]";
+  return s + "] n_seqs " + std::to_string(n_seqs) + " n_seqs_unq " + std::to_string(n_seqs_unq) +
+         (equal_seqs ? " equal" : "");
 }
 
 std::string shadow_slot::describe() const {
@@ -683,6 +650,93 @@ bool shadow_kv::batch_valid(const op& o, std::vector<pos_t>& positions, std::str
   return true;
 }
 
+std::vector<std::vector<uint32_t>> shadow_kv::reference_split(
+    const std::vector<std::vector<seq_id_t>>& seqs, uint32_t n_ubatch, bool embd_all) const {
+  uint32_t n_ub = n_ubatch;
+  if (fault_ == shadow_fault::split_short && n_ub > 1) {
+    --n_ub;
+  }
+  const auto n = static_cast<uint32_t>(seqs.size());
+  std::vector<std::vector<uint32_t>> parts;
+  if (n_stream() == 1) {
+    // split_simple: the tokens in input order, n_ub at a time
+    for (uint32_t i = 0; i < n; i += n_ub) {
+      std::vector<uint32_t> part;
+      for (uint32_t k = i; k < n && k < i + n_ub; ++k) {
+        part.push_back(k);
+      }
+      parts.push_back(std::move(part));
+    }
+    return parts;
+  }
+  // several streams: every token has exactly one sequence (batch_valid), so
+  // a "sequence set" is a single sequence; per sequence its unused tokens
+  // in input order
+  std::vector<std::vector<uint32_t>> queue(cfg_.n_seq_max);
+  for (uint32_t i = 0; i < n; ++i) {
+    queue[static_cast<size_t>(seqs[i][0])].push_back(i);
+  }
+  std::vector<size_t> taken(cfg_.n_seq_max, 0);
+  auto first_unused_seq = [&]() -> seq_id_t {
+    // the sequence of the first unused token in input order (-1 if none)
+    uint32_t best = n;
+    seq_id_t res = -1;
+    for (seq_id_t s = 0; s < static_cast<seq_id_t>(cfg_.n_seq_max); ++s) {
+      const auto& q = queue[static_cast<size_t>(s)];
+      if (taken[static_cast<size_t>(s)] < q.size() && q[taken[static_cast<size_t>(s)]] < best) {
+        best = q[taken[static_cast<size_t>(s)]];
+        res = s;
+      }
+    }
+    return res;
+  };
+  auto remaining = [&](seq_id_t s) {
+    return queue[static_cast<size_t>(s)].size() - taken[static_cast<size_t>(s)];
+  };
+  while (true) {
+    const seq_id_t s0 = first_unused_seq();
+    if (s0 < 0) {
+      break;
+    }
+    std::vector<seq_id_t> chosen{s0};
+    if (!embd_all) {
+      // split_equal(n_ub, sequential = true): scanning the unused tokens in
+      // input order, a sequence joins when it is the successor of the last
+      // one that joined (llama.cpp's "seq_id == last_seq_id + 1" at the
+      // token where it is met), so s+1 joins only with an unused token
+      // behind the token at which s joined; at most n_ub sequences (S-11).
+      uint32_t at = queue[static_cast<size_t>(s0)][taken[static_cast<size_t>(s0)]];
+      for (seq_id_t s = s0 + 1; s < static_cast<seq_id_t>(cfg_.n_seq_max) && chosen.size() < n_ub;
+           ++s) {
+        const auto& q = queue[static_cast<size_t>(s)];
+        const auto it = std::upper_bound(
+            q.begin() + static_cast<std::ptrdiff_t>(taken[static_cast<size_t>(s)]), q.end(), at);
+        if (it == q.end()) {
+          break;
+        }
+        at = *it;
+        chosen.push_back(s);
+      }
+    }
+    // the same number of tokens from every chosen sequence, as many as fit
+    // (split_seq: the one sequence, up to n_ub of its tokens)
+    size_t per = n_ub / chosen.size();
+    for (const seq_id_t s : chosen) {
+      per = std::min(per, remaining(s));
+    }
+    std::vector<uint32_t> part;
+    for (const seq_id_t s : chosen) {
+      const auto& q = queue[static_cast<size_t>(s)];
+      size_t& t = taken[static_cast<size_t>(s)];
+      for (size_t k = 0; k < per; ++k) {
+        part.push_back(q[t++]);
+      }
+    }
+    parts.push_back(std::move(part));
+  }
+  return parts;
+}
+
 shadow_decode_plan shadow_kv::plan_decode(const op& o) const {
   shadow_decode_plan plan;
   if (!batch_valid(o, plan.positions, plan.note)) {
@@ -700,30 +754,32 @@ shadow_decode_plan shadow_kv::plan_decode(const op& o) const {
     return plan;  // failed_prepare
   }
 
-  // the split is batch_allocr's job (tested in M2); the model only places
-  const shadow_memory_view view(*this);
-  const batch_storage storage(o);
-  batch_allocr balloc;
-  try {
-    balloc.init(storage.view(), &view, cfg_.n_seq_max, false);
-  } catch (const error& e) {
-    plan.split_disagrees = true;
-    plan.note = std::string("batch_allocr rejected a batch the model accepts: ") + e.what();
-    return plan;
+  // the split: an independent reference written from plan 4.4 / S-27 (the
+  // implementation side uses batch_allocr), on the positions resolved above
+  std::vector<std::vector<seq_id_t>> seqs(o.tokens.size());
+  for (size_t i = 0; i < o.tokens.size(); ++i) {
+    seqs[i] = dedup_keep_order(o.tokens[i].seqs);
   }
-  while (true) {
-    const ubatch ub = n_stream() == 1 ? balloc.split_simple(n_ub)
-                      : o.embd_all    ? balloc.split_seq(n_ub)
-                                      : balloc.split_equal(n_ub, true);
-    if (ub.n_tokens == 0) {
-      break;
+  for (const std::vector<uint32_t>& part : reference_split(seqs, n_ub, o.embd_all)) {
+    shadow_ubatch ub;
+    std::vector<seq_id_t> unq;
+    for (const uint32_t i : part) {
+      ub.idx.push_back(i);
+      ub.pos.push_back(plan.positions[i]);
+      ub.seqs.push_back(seqs[i]);
+      ub.output.push_back(o.tokens[i].output);
+      unq.insert(unq.end(), seqs[i].begin(), seqs[i].end());
     }
-    plan.ubatches.push_back(shadow_ubatch::from(ub));
-  }
-  if (plan.ubatches.empty() || balloc.n_used() < balloc.n_tokens()) {
-    plan.note = "the split does not cover the batch";
-    plan.ubatches.clear();
-    return plan;
+    std::sort(unq.begin(), unq.end());
+    ub.n_seqs_unq = static_cast<uint32_t>(std::unique(unq.begin(), unq.end()) - unq.begin());
+    if (n_stream() == 1) {  // split_simple: one token per "sequence"
+      ub.n_seqs = ub.n_tokens();
+      ub.equal_seqs = false;
+    } else {  // split_equal / split_seq: rectangular, one sequence per row
+      ub.n_seqs = ub.n_seqs_unq;
+      ub.equal_seqs = true;
+    }
+    plan.ubatches.push_back(std::move(ub));
   }
 
   if (plan.ubatches.size() == 1) {  // common case: no simulation copy needed

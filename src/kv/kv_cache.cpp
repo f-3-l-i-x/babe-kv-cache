@@ -183,12 +183,16 @@ kv_cache::kv_cache(const model_memory_spec& spec, const memory_params& params,
   size_t total = 0;
   const auto kv = static_cast<int64_t>(kv_size_);
   const auto ns = static_cast<int64_t>(n_stream_);
+  // like llama.cpp, a transposed V has n_embd_v_gqa_max rows in every layer
+  // (llama-kv-cache.cpp:208-210, TAG_V_CACHE_VARIABLE); a layer with fewer
+  // uses the first n_embd_v_gqa(il) rows, the others stay zero (S-35)
+  const auto ev_max = static_cast<int64_t>(spec_.n_embd_v_gqa_max());
   for (const int32_t il : ids) {
     const auto ek = static_cast<int64_t>(spec_.n_embd_k_gqa(il));
     const auto ev = static_cast<int64_t>(spec_.n_embd_v_gqa(il));
     plan_t p{il, {ek, kv, ns, 1}, {ev, kv, ns, 1}, 0, 0};
     if (params_.v_trans) {
-      p.ne_v = {kv, ev, ns, 1};
+      p.ne_v = {kv, ev_max, ns, 1};
     }
     p.off_k = total;
     total = align_up(total + tensor_bytes(params_.type_k, p.ne_k));
@@ -1353,7 +1357,10 @@ bool kv_cache_context::cpy(int32_t il, const tensor_view& cur, bool is_v) const 
   // partial write behind.
   for (uint32_t g = 0; g < si.n_groups(); ++g) {
     const tensor_view src = row_range(rows, static_cast<int64_t>(g) * per, per);
-    const tensor_view dst = stream_of(t, si.strm[g]);
+    tensor_view dst = stream_of(t, si.strm[g]);
+    if (trans) {
+      dst.ne[1] = rows.ne[0];  // the layer's n_embd_v_gqa of the n_embd_v_gqa_max rows (S-35)
+    }
     const bool ok =
         trans ? ops::set_cols(dst, src, si.idxs[g]) : ops::set_rows(dst, src, si.idxs[g]);
     if (!ok) {

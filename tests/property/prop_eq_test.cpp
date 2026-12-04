@@ -3,7 +3,7 @@
 // get_k/get_v, ref::attention) equals the cache-free forward_full.
 //
 //   P-EQ-1  incremental == forward_full for every cache dtype and V layout;
-//           tolerance calibration (f32 1e-5, f16 2e-3, q8_0 5e-2: S-32)
+//           tolerance calibration (f32 1e-5, f16 3e-3, q8_0 7.5e-2: S-32)
 //   P-EQ-2  prompt cache (seq_rm(n_past, -1) + remainder) == fresh run
 //   P-EQ-3  branching via seq_cp == two fresh runs (unified: used does not grow)
 //   P-EQ-4  unified == one stream per sequence; n_ubatch 1 == 3 == 512
@@ -17,7 +17,9 @@
 #include <babe_kv_testkit/rng.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <string>
@@ -72,24 +74,93 @@ TEST_P(PEqLayout, P1_IncrementalEqualsForwardFull) {
   EXPECT_LE(err, l.tol());
 }
 
-// The measurement behind the tolerances: 8 model seeds x 2 token streams per
-// layout, 3 layers. The maxima are printed (docs/semantics.md S-32).
+// Pure-SWA model (all layers windowed, window 6) in a ring cache that reuses
+// cells: two sequences, interleaved decodes. Max error over the session.
+float swa_ring_run(uint64_t seed, uint32_t n_layer, swa_type t, const eq_layout& l, uint32_t salt) {
+  ref::toy_config c;
+  c.seed = seed;
+  c.n_layer = n_layer;
+  c.swa = t;
+  c.n_swa = 6;
+  c.swa_layers.assign(n_layer, true);
+  const ref::toy_transformer m(c);
+  cache_setup cs;
+  cs.layout = l;
+  cs.unified = true;
+  cs.n_seq_max = 2;
+  cs.n_ubatch = 8;
+  cs.kv_size = 2 * 6 + 8;  // n_swa * n_seq + n_ubatch: the ring wraps
+  eq_session s(m, cs);
+  float err = 0.0F;
+  s.decode({{0, tokens(8, salt)}});
+  err = max_err(err, s.error());
+  s.decode({{1, tokens(8, salt + 1)}});
+  err = max_err(err, s.error());
+  for (uint32_t i = 0; i < 6; ++i) {
+    s.decode({{0, tokens(5, salt + 10 + i)}, {1, tokens(3, salt + 20 + i)}});
+    err = max_err(err, s.error());
+  }
+  return err;
+}
+
+// The measurement behind the tolerances (docs/semantics.md S-32): model seeds
+// 1..N with 2, 3 and 4 layers; per seed, layer count and layout the
+// incremental_run protocol with two token streams (salt 7 + s, 14 + s)
+// and a pure-SWA ring session (standard window, cells reused). N is
+// BABE_KV_PEQ_CALIB_SEEDS (default 8, so the test stays fast); S-32 reports
+// the run with BABE_KV_PEQ_CALIB_SEEDS=1000. The maxima are printed.
 TEST(PEq1, ToleranceCalibration) {
-  std::map<std::string, float> worst;
-  for (uint64_t seed = 1; seed <= 8; ++seed) {
-    const ref::toy_transformer m = toy(seed, 3);
-    for (const eq_layout& l : all_layouts()) {
-      for (uint32_t salt = 1; salt <= 2; ++salt) {
-        float& w = worst[l.name()];
-        w = std::max(w, incremental_run(m, l, salt * 7 + static_cast<uint32_t>(seed)));
+  uint32_t n_seeds = 8;
+  if (const char* e = std::getenv("BABE_KV_PEQ_CALIB_SEEDS"); e != nullptr && *e != '\0') {
+    n_seeds = static_cast<uint32_t>(std::max(1L, std::strtol(e, nullptr, 10)));
+  }
+  std::map<std::string, float> worst_inc;
+  std::map<std::string, float> worst_swa;
+  for (uint64_t seed = 1; seed <= n_seeds; ++seed) {
+    for (const uint32_t n_layer : {2U, 3U, 4U}) {
+      const ref::toy_transformer m = toy(seed, n_layer);
+      for (const eq_layout& l : all_layouts()) {
+        float& w = worst_inc[l.name()];
+        for (uint32_t salt = 1; salt <= 2; ++salt) {
+          w = max_err(w, incremental_run(m, l, salt * 7 + static_cast<uint32_t>(seed)));
+        }
+        float& ws = worst_swa[l.name()];
+        ws = max_err(ws, swa_ring_run(seed, n_layer, swa_type::standard, l,
+                                      static_cast<uint32_t>(seed) * 31U));
       }
     }
   }
   for (const eq_layout& l : all_layouts()) {
-    const float w = worst[l.name()];
-    std::cout << "[ calibration ] " << l.name() << ": max |incremental - forward_full| = " << w
+    const float w = worst_inc[l.name()];
+    const float ws = worst_swa[l.name()];
+    std::cout << "[ calibration ] " << n_seeds << " seeds, " << l.name()
+              << ": max |incremental - forward_full| = " << w << ", SWA ring " << ws
               << " (tolerance " << l.tol() << ")\n";
     EXPECT_LE(w, l.tol()) << l.name();
+    EXPECT_LE(ws, l.tol()) << l.name();
+  }
+}
+
+// Harness self-test: a NaN (or infinite) output must make error() fail the
+// tolerance check; std::max-style reductions would drop a NaN.
+TEST(PEq1, NanOutputIsNotHiddenByTheErrorMetric) {
+  EXPECT_TRUE(std::isnan(max_err(0.0F, std::nanf(""))));
+  EXPECT_TRUE(std::isnan(max_err(std::nanf(""), 1.0F)));
+  EXPECT_TRUE(std::isnan(max_abs_diff({0.0F, 1.0F}, {0.0F, std::nanf("")})));
+  EXPECT_EQ(max_err(0.5F, 0.25F), 0.5F);
+  const ref::toy_transformer m = toy();
+  for (const float bad : {std::nanf(""), INFINITY}) {
+    cache_setup cs;
+    eq_session s(m, cs);
+    s.decode({{0, tokens(6, 1)}});
+    s.decode({{0, tokens(3, 2)}});
+    ASSERT_TRUE(s.corrupt_pending_output(0, bad));
+    const float err = s.error();
+    EXPECT_FALSE(err <= cs.layout.tol()) << "error() = " << err;
+    EXPECT_FALSE(std::isfinite(err));
+    // the next window starts fresh
+    s.decode({{0, tokens(2, 3)}});
+    EXPECT_LE(s.error(), cs.layout.tol());
   }
 }
 
@@ -240,7 +311,7 @@ TEST_P(PEqLayout, P4_UnifiedEqualsPerStreamForEveryUbatchSize) {
       ASSERT_EQ(out.size(), first.size());
       float d = 0.0F;
       for (size_t i = 0; i < out.size(); ++i) {
-        d = std::max(d, max_abs_diff(out[i], first[i]));
+        d = max_err(d, max_abs_diff(out[i], first[i]));
       }
       EXPECT_LE(d, l.tol());
     }

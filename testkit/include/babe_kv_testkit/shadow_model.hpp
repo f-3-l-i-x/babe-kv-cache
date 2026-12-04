@@ -21,9 +21,11 @@
 //     overflow beyond max_pos is invalid_arg (S-28), a negative position
 //     clears the cell; seq_add resets the head (first freed cell, else 0),
 //     seq_div leaves it (S-27); shifts accumulate new - old (S-08);
-//   - decode: batch validation (S-09, S-16), V5 (pending shift ->
-//     failed_prepare), split by batch_allocr (the split itself is tested in
-//     M2), then per ubatch a reference ring search (find_slot) and placement
+//   - decode: batch validation (S-09, S-16) with its own automatic
+//     positions, V5 (pending shift -> failed_prepare), its own reference
+//     split (reference_split, written from plan 4.4 / S-11 / S-27 as plain
+//     loops; batch_allocr is used only on the implementation side), then
+//     per ubatch a reference ring search (find_slot) and placement
 //     with SWA eviction and the I7 purge (plan 6.2, S-27). The search is the
 //     llama.cpp rule written as a scan: start at the head (or at 0 if
 //     head > used + 2 n), take the first n usable cells in ring order, or
@@ -59,6 +61,7 @@ enum class shadow_fault : uint8_t {
   seq_cp_no_rm,         // seq_cp within a stream keeps dst's old cells (llama.cpp)
   no_stream_data_copy,  // seq_cp across streams copies the metadata but not the K/V data
   rm_zeroes_data,       // seq_rm zeroes the K/V data of the cells it empties
+  split_short,          // the reference split uses n_ubatch - 1 (n_ubatch > 1)
 };
 
 /// Element d (of n_embd_{k,v}_gqa) of the K (is_v = false) or V row that the
@@ -78,11 +81,16 @@ struct shadow_cell {
   friend bool operator==(const shadow_cell&, const shadow_cell&) = default;
 };
 
-/// Owned copy of a ubatch (positions and sequence ids per token).
+/// Owned copy of a ubatch: per token its index in the batch, output flag,
+/// position and sequence ids, plus the shape fields.
 struct shadow_ubatch {
+  std::vector<uint32_t> idx;  // batch_idx
+  std::vector<bool> output;
   std::vector<pos_t> pos;
   std::vector<std::vector<seq_id_t>> seqs;
+  uint32_t n_seqs = 0;
   uint32_t n_seqs_unq = 0;
+  bool equal_seqs = false;
 
   [[nodiscard]] uint32_t n_tokens() const noexcept { return static_cast<uint32_t>(pos.size()); }
   [[nodiscard]] static shadow_ubatch from(const ubatch& ub);
@@ -108,7 +116,6 @@ struct shadow_decode_plan {
   std::vector<shadow_slot> slots;  // per ubatch, on success
   std::vector<pos_t> positions;    // per token (resolved auto positions)
   std::string note;                // why it fails (for messages)
-  bool split_disagrees = false;    // the batch_allocr rejected a batch the model accepted
 };
 
 class shadow_kv {
@@ -161,6 +168,12 @@ class shadow_kv {
   // --- decode
   /// Predicts init_batch for the op (no change).
   [[nodiscard]] shadow_decode_plan plan_decode(const op& o) const;
+  /// Reference split of init_batch, independent of batch_allocr: the token
+  /// indices of every ubatch. One stream: split_simple (input order, n_ubatch
+  /// at a time); several streams (one sequence per token): split_seq with
+  /// embd_all, otherwise split_equal(n_ubatch, sequential = true).
+  [[nodiscard]] std::vector<std::vector<uint32_t>> reference_split(
+      const std::vector<std::vector<seq_id_t>>& seqs, uint32_t n_ubatch, bool embd_all) const;
   /// Places one ubatch (eviction, I7 purge, heads).
   void apply_ubatch(const shadow_slot& slot, const shadow_ubatch& ub);
   /// Reference ring search; empty slot if there is no room.

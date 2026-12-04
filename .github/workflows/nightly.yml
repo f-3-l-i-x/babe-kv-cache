@@ -1,6 +1,7 @@
 # Nightly jobs (docs/plan.md section 14): property tests (label "property",
-# milestone M4) with 20 000 cases per test; a failure prints the case seed and
-# a minimised C++ reproducer.
+# milestone M4) with 20 000 cases per test in the release build, and with
+# 1000 cases per test and three seeds under ASan/UBSan; a failure prints the
+# case seed and a minimised C++ reproducer.
 # Fuzzing (v0.2) will be added here as well.
 name: nightly
 
@@ -34,3 +35,30 @@ jobs:
         run: cmake --build --preset dev-release
       - name: Property tests
         run: ctest --test-dir build/dev-release -L property --output-on-failure --no-tests=ignore
+
+  # The property tests under ASan/UBSan (-fno-sanitize-recover) with fewer
+  # cases but several seeds: undefined behaviour in the library or in the
+  # testkit (e.g. signed overflow in the op generator) aborts the run.
+  property-asan-ubsan:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: ["", "0x5EED5EED", "0x5eed5f5f"]
+    env:
+      CC: gcc-13
+      CXX: g++-13
+      BABE_KV_PROP_ITERS: 1000
+      BABE_KV_SEED: ${{ matrix.seed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build gcc-13 g++-13
+      - name: Configure
+        run: cmake --preset asan-ubsan
+      - name: Build
+        run: cmake --build --preset asan-ubsan
+      - name: Property tests
+        run: ctest --test-dir build/asan-ubsan -L property --output-on-failure --no-tests=ignore

@@ -4,7 +4,9 @@
 //
 // Layout per layer (allocated once in the constructor, zeroed):
 //   K: [n_embd_k_gqa, kv_size, n_stream]
-//   V: [n_embd_v_gqa, kv_size, n_stream], with v_trans [kv_size, n_embd_v_gqa, n_stream]
+//   V: [n_embd_v_gqa, kv_size, n_stream], with v_trans [kv_size, n_embd_v_gqa_max, n_stream]
+//      (every transposed V has the row count of the widest layer, like
+//      llama.cpp; docs/semantics.md S-35)
 // kv_size counts cells per stream. n_stream = unified ? 1 : n_seq_max and
 // sequence s lives in stream seq_to_stream(s) = unified ? 0 : s.
 //

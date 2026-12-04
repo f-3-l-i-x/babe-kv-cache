@@ -1,4 +1,5 @@
-// Test oracles: transcriptions of ggml's reference code (llama.cpp 32da68d),
+// Test oracles (shared by the numeric tests and the kv_runner data checks):
+// transcriptions of ggml's reference code (llama.cpp 32da68d),
 // written in the style of the C original and independent of the babe_kv
 // implementation (which uses integer arithmetic for fp16).
 //   ggml_fp16_to_fp32 / ggml_fp32_to_fp16: ggml/src/ggml-impl.h:439-486

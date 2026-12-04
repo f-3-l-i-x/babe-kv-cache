@@ -5,6 +5,7 @@
 
 #include <babe_kv/fp16.hpp>
 #include <babe_kv/q8_0.hpp>
+#include <babe_kv_testkit/ggml_oracle.hpp>
 
 #include <bit>
 #include <cmath>
@@ -13,8 +14,6 @@
 #include <limits>
 #include <random>
 #include <vector>
-
-#include "ggml_oracle.hpp"
 
 namespace bk = babe::kv;
 

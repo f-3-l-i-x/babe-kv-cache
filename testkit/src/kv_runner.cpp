@@ -6,6 +6,7 @@
 #include <babe_kv/kv_cells.hpp>
 #include <babe_kv/memory.hpp>
 #include <babe_kv/tensor.hpp>
+#include <babe_kv_testkit/ggml_oracle.hpp>
 #include <babe_kv_testkit/kv_runner.hpp>
 
 #include <algorithm>
@@ -222,7 +223,26 @@ class runner {
       for (uint32_t d = 0; d < n; ++d) {
         vals[d] = payload_value(payload, il, is_v, d);
       }
-      from_f32(t, vals.data(), bytes.data(), n);
+      // independent of babe's converters (ops::convert_row / from_f32): the
+      // transcribed ggml reference (fp32 -> fp16 float trick, q8_0 _ref)
+      switch (t) {
+        case dtype::f32:
+          std::memcpy(bytes.data(), vals.data(), sizeof(float) * n);
+          break;
+        case dtype::f16:
+          for (uint32_t d = 0; d < n; ++d) {
+            const uint16_t h = oracle::ggml_fp32_to_fp16(vals[d]);
+            std::memcpy(bytes.data() + sizeof(uint16_t) * d, &h, sizeof h);
+          }
+          break;
+        case dtype::q8_0: {
+          static_assert(sizeof(oracle::block_q8_0) == 34);
+          std::vector<oracle::block_q8_0> blocks(n / 32);
+          oracle::quantize_row_q8_0_ref(vals.data(), blocks.data(), n);
+          std::memcpy(bytes.data(), blocks.data(), blocks.size() * sizeof(oracle::block_q8_0));
+          break;
+        }
+      }
     }
     return expected_.emplace(key, std::move(bytes)).first->second;
   }
@@ -756,10 +776,6 @@ class runner {
   void decode(const op& o) {
     ++res_.stats.decodes;
     const shadow_decode_plan plan = sh_.plan_decode(o);
-    if (plan.split_disagrees) {
-      fail("batch_validation", plan.note);
-      return;
-    }
     const batch_storage storage(o);
     const uint64_t d0 = kv_.state_digest();
     try {

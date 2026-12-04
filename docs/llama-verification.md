@@ -290,7 +290,7 @@ for (s < sinfo.n_stream())
 - With FA on and a quantized K, `n_embd_head_k % blck_size(type_k) == 0` is required for all layers (`:4585-4592`). For q8_0 that means head_dim % 32. The plan checks `n_embd_k_gqa % 32`. **DEVIATES (minor):** check `head_dim_k % 32 == 0` (and `head_dim_v % 32`), which is stricter and correct per head.
 - **V tensor layout:** the V tensor is always allocated as `ggml_new_tensor_3d(type_v, n_embd_v_gqa, kv_size, n_stream)` (`:242-243`), whatever `v_trans` is. With `v_trans` the same bytes are interpreted transposed: element (dim j, cell c) of stream s is at `s*kv_size*n_embd_v_gqa + j*kv_size + c` (`set_input_v_idxs`, `:1665-1676`; `get_v` view `:1467-1474`).
   - So the plan's memory layout `[kv_size, n_embd_v_gqa, n_stream]` (ne0 = kv_size) is **CONFIRMED** as the memory layout.
-  - Also, with `v_trans`, `n_embd_v_gqa` is the **max over all layers** (`hparams.n_embd_v_gqa_max()`, `:228`) and rows are padded. This is irrelevant while babe requires a constant head dim.
+  - Also, with `v_trans`, `n_embd_v_gqa` is the **max over all layers** (`hparams.n_embd_v_gqa_max()`, `:208-210`, `[TAG_V_CACHE_VARIABLE]`) for **every** layer's V tensor; `cpy_v` pads `v_cur` with zeros to that width (`ggml_pad`, `:1573-1575`) and `set_input_v_idxs` uses it for the dim and stream strides (`:1665-1676`). The earlier note "irrelevant while babe requires a constant head dim" was wrong: `memory_params::validate` accepts per-layer `n_head_kv` / `head_dim_v`. **Correction (M5 review):** babe allocates every transposed V with `n_embd_v_gqa_max` rows as well; sizes, `estimate_bytes` and the bytes agree with llama.cpp for heterogeneous specs (`docs/semantics.md` S-35). The state format writes `n_embd_v_gqa(il)` rows per layer (`:2619`) and is not affected.
 
 ### 3.8 `kv_size` per stream vs `n_ctx_seq`; server default `kv_unified` — DEVIATES (padding + server default)
 `src/llama-context.cpp:394-411`:
@@ -387,7 +387,7 @@ else {
   - Conditions: `n_embd_head % 64 == 0`, constant head dim, not disabled by env `LLAMA_ATTN_ROT_DISABLE` / `llama_model_set_attn_rot`. See `src/llama-kv-cache.cpp:320-368`, applied in `src/llama-graph.cpp:3524-3530, 3806-3814`.
   - With q8_0 K/V, the bytes stored by llama.cpp are quantized *rotated* vectors.
   - `n_rot_k`/`n_rot_v` are part of the state format (3.17).
-  - **Plan:** byte-level q8_0 comparison against llama.cpp requires `LLAMA_ATTN_ROT_DISABLE=1`. Note this in the crosscheck docs. Not something babe must implement.
+  - **Plan:** byte-level q8_0 comparison against llama.cpp requires `LLAMA_ATTN_ROT_DISABLE=1`. Note this in the crosscheck docs. Not something babe must implement. Recorded as the deliberate deviation `docs/semantics.md` S-34 (babe never rotates).
 
 ### 3.14 `set_input_kq_mask` rules — CONFIRMED (GGML_KQ_MASK_PAD no longer exists)
 `src/llama-kv-cache.cpp:1716-1874` (`set_input_attn_mask_impl`), `:1922-1993`:

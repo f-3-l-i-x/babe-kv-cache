@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,18 +28,21 @@ namespace babe::kv::test {
 
 /// Calibrated tolerances (max abs difference of the outputs, which are
 /// RMS-normalised to 1) of incremental decoding against forward_full, per
-/// cache dtype, measured in M5 (PEq1.ToleranceCalibration): f32 0 (same
-/// summation order), f16 <= 1.5e-3, q8_0 <= 3.9e-2 over 64 model seeds with
-/// 3 and 4 layers. q8_0 is 5e-2 instead of the plan's 2e-2
-/// (docs/semantics.md S-32).
+/// cache dtype (docs/semantics.md S-32). Measured with
+/// PEq1.ToleranceCalibration and BABE_KV_PEQ_CALIB_SEEDS=1000 (model seeds
+/// 1..1000 with 2, 3 and 4 layers, the incremental_run protocol with two
+/// token streams and a pure-SWA ring session per seed, layer count and
+/// layout): f32 0 (2.8e-6 in the SWA ring, whose cells are not in position
+/// order), f16 2.3e-3, q8_0 5.6e-2. The tolerances keep a margin of about
+/// 1.3: f32 1e-5, f16 3e-3 (plan 2e-3), q8_0 7.5e-2 (plan 2e-2).
 constexpr float tolerance(dtype t) noexcept {
   switch (t) {
     case dtype::f32:
       return 1e-5F;
     case dtype::f16:
-      return 2e-3F;
+      return 3e-3F;
     case dtype::q8_0:
-      return 5e-2F;
+      return 7.5e-2F;
   }
   return 0.0F;
 }
@@ -68,15 +72,25 @@ struct cache_setup {
 
 using part = std::pair<seq_id_t, std::vector<int32_t>>;  // tokens appended to a sequence
 
-/// max |a - b| over two equally long vectors (inf if the sizes differ).
+/// max(acc, d) for error maxima that propagates NaN: once a NaN difference
+/// was seen the result stays NaN, so EXPECT_LE(err, tol) fails
+/// (std::max(0.0F, NaN) would return 0 and hide a NaN output).
+inline float max_err(float acc, float d) noexcept {
+  if (std::isnan(acc) || std::isnan(d)) {
+    return std::numeric_limits<float>::quiet_NaN();
+  }
+  return d > acc ? d : acc;
+}
+
+/// max |a - b| over two equally long vectors (inf if the sizes differ, NaN
+/// if any difference is NaN).
 inline float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
   if (a.size() != b.size()) {
     return INFINITY;
   }
   float m = 0.0F;
   for (size_t i = 0; i < a.size(); ++i) {
-    const float d = std::fabs(a[i] - b[i]);
-    m = (d > m || std::isnan(d)) ? d : m;
+    m = max_err(m, std::fabs(a[i] - b[i]));
   }
   return m;
 }
@@ -197,6 +211,16 @@ class eq_session {
   [[nodiscard]] const std::vector<int32_t>& history(seq_id_t s) const {
     return hist_[static_cast<size_t>(s)];
   }
+  /// Harness self-test hook: overwrites element 0 of the first output of s
+  /// that has not been compared yet (false if there is none).
+  bool corrupt_pending_output(seq_id_t s, float v) {
+    auto& pend = pending_[static_cast<size_t>(s)];
+    if (pend.empty() || pend.front().second.empty()) {
+      return false;
+    }
+    pend.front().second[0] = v;
+    return true;
+  }
   /// Outputs of the last decode, per batch token.
   [[nodiscard]] const std::vector<std::vector<float>>& outputs() const noexcept { return out_; }
 
@@ -208,7 +232,7 @@ class eq_session {
     }
     const auto full = model_->forward_full(hist_[static_cast<size_t>(s)]);
     for (const auto& [pos, out] : pend) {
-      err_ = std::max(err_, max_abs_diff(out, full[pos]));
+      err_ = max_err(err_, max_abs_diff(out, full[pos]));
     }
     pend.clear();
   }

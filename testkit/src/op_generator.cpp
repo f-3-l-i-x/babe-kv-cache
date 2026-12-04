@@ -3,9 +3,24 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace babe::kv::testkit {
+
+namespace {
+
+// Position arithmetic of the generator is done in int64_t and saturated
+// here: a result above max_pos becomes max_pos + 1 (INT32_MAX, the first
+// position that is not storable, S-28), so sequences that reached max_pos
+// (e.g. through seq_add with shift = max_pos) produce deliberately invalid
+// positions instead of signed overflow.
+pos_t sat_pos(int64_t v) noexcept {
+  return static_cast<pos_t>(
+      std::clamp<int64_t>(v, std::numeric_limits<pos_t>::min(), int64_t{max_pos} + 1));
+}
+
+}  // namespace
 
 kv_case_config random_config(rng& r, const config_space& sp) {
   kv_case_config c;
@@ -165,8 +180,8 @@ class generator {
         p1 = r_.percent(50) ? p0 : p0 - 1 - r_.range(0, 2);
         break;
       default:  // anything
-        p0 = r_.range(-2, hi + 3);
-        p1 = r_.range(-2, hi + 3);
+        p0 = r_.range(-2, sat_pos(int64_t{hi} + 3));
+        p1 = r_.range(-2, sat_pos(int64_t{hi} + 3));
         break;
     }
   }
@@ -207,7 +222,7 @@ class generator {
         const uint32_t m = 1 + r_.below(max_len);
         std::vector<token> shared;
         for (uint32_t i = 0; i < m; ++i) {
-          shared.push_back(token{p + static_cast<pos_t>(i), order, false});
+          shared.push_back(token{sat_pos(int64_t{p} + i), order, false});
         }
         runs.push_back(std::move(shared));
         // individual continuations follow the shared run
@@ -215,7 +230,7 @@ class generator {
           const uint32_t extra = r_.below(3);
           std::vector<token> run;
           for (uint32_t i = 0; i < extra; ++i) {
-            run.push_back(token{p + static_cast<pos_t>(m + i), {t}, false});
+            run.push_back(token{sat_pos(int64_t{p} + m + i), {t}, false});
           }
           if (!run.empty()) {
             runs.push_back(std::move(run));
@@ -239,7 +254,7 @@ class generator {
         const uint32_t n = 1 + r_.below(max_len);
         std::vector<token> run;
         for (uint32_t i = 0; i < n; ++i) {
-          run.push_back(token{p + static_cast<pos_t>(i), {s}, false});
+          run.push_back(token{sat_pos(int64_t{p} + i), {s}, false});
         }
         runs.push_back(std::move(run));
       }
@@ -299,7 +314,7 @@ class generator {
     token& t = o.tokens[r_.below(static_cast<uint32_t>(o.tokens.size()))];
     switch (r_.below(4)) {
       case 0:  // gap or wrong start
-        t.pos += 1 + static_cast<pos_t>(r_.below(2));
+        t.pos = sat_pos(int64_t{t.pos} + 1 + r_.below(2));
         o.auto_pos = false;
         break;
       case 1:  // repeated / decreasing position
@@ -460,7 +475,7 @@ class generator {
       const seq_id_t s = busy_seq();
       const pos_t lo = m_.seq_pos_min(s);
       if (lo >= 0) {
-        emit(op::rm(s, -1, lo + 1 + r_.range(0, 3)));
+        emit(op::rm(s, -1, sat_pos(int64_t{lo} + 1 + r_.range(0, 3))));
       }
     } else if (u < 88) {
       emit(make_decode(1 + r_.below(cfg_.kv_size)));
@@ -472,7 +487,7 @@ class generator {
       const seq_id_t s = busy_seq();
       const pos_t lo = m_.seq_pos_min(s);
       if (lo >= 0) {
-        emit(op::add(s, -1, -1, -(lo + 1 + r_.range(0, 3))));
+        emit(op::add(s, -1, -1, -sat_pos(int64_t{lo} + 1 + r_.range(0, 3))));
       }
     } else if (u < 96) {
       emit(make_rm());

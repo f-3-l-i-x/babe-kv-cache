@@ -110,6 +110,10 @@ struct BABE_KV_EXPORT model_memory_spec {
   /// is out of range or the product does not fit in uint32_t.
   [[nodiscard]] uint32_t n_embd_k_gqa(int32_t il) const;
   [[nodiscard]] uint32_t n_embd_v_gqa(int32_t il) const;
+  /// Largest n_embd_v_gqa over all attention layers (0 without one), like
+  /// llama_hparams::n_embd_v_gqa_max(): the row count of every transposed V
+  /// tensor (v_trans), so that all layers share one V stride (S-35).
+  [[nodiscard]] uint32_t n_embd_v_gqa_max() const;
 
   /// 64-bit FNV-1a over a canonical little-endian encoding of every field
   /// (docs/state-format.md, "Model fingerprint"). Independent of the host,

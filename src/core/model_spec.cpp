@@ -172,6 +172,16 @@ uint32_t model_memory_spec::n_embd_v_gqa(int32_t il) const {
   return checked_embd(l.n_head_kv, l.head_dim_v, il);
 }
 
+uint32_t model_memory_spec::n_embd_v_gqa_max() const {
+  uint32_t m = 0;
+  for (size_t i = 0; i < layers.size(); ++i) {
+    if (is_attention(layers[i].kind)) {
+      m = std::max(m, n_embd_v_gqa(static_cast<int32_t>(i)));
+    }
+  }
+  return m;
+}
+
 uint64_t model_memory_spec::fingerprint() const noexcept {
   fnv1a h;
   h.bytes(k_fingerprint_tag.data(), k_fingerprint_tag.size());
@@ -227,8 +237,10 @@ uint64_t model_memory_spec::estimate_bytes(const memory_params& params) const {
       const uint64_t cells = (kind == memory_kind::attention_swa && l.kind == layer_kind::attn_swa)
                                  ? swa_cells
                                  : params.kv_size;
-      const uint64_t row = add_checked(row_bytes(params.type_k, n_embd_k_gqa(il)),
-                                       row_bytes(params.type_v, n_embd_v_gqa(il)));
+      // a transposed V has n_embd_v_gqa_max rows in every layer (S-35)
+      const uint32_t ev = params.v_trans ? n_embd_v_gqa_max() : n_embd_v_gqa(il);
+      const uint64_t row =
+          add_checked(row_bytes(params.type_k, n_embd_k_gqa(il)), row_bytes(params.type_v, ev));
       total = add_checked(total, mul_checked(mul_checked(row, cells), params.n_stream()));
     } else if (l.kind == layer_kind::recurrent) {
       const uint64_t row = mul_checked(static_cast<uint64_t>(l.n_embd_r) + l.n_embd_s,
