@@ -7,6 +7,7 @@
 #include <babe_kv/fp16.hpp>
 #include <babe_kv/q8_0.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>

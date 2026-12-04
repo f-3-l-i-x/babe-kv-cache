@@ -13,7 +13,9 @@ function(babe_kv_enable_coverage)
   if(NOT (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
     message(FATAL_ERROR "BABE_KV_COVERAGE requires GCC or Clang")
   endif()
-  add_compile_options(--coverage -O0 -g)
+  # Atomic counters: tests that run threads (e.g. PL-12) otherwise race on the
+  # gcov counters and produce negative hit counts that gcovr refuses to parse.
+  add_compile_options(--coverage -fprofile-update=atomic -O0 -g)
   add_link_options(--coverage)
   message(STATUS "babe_kv: coverage instrumentation enabled")
 endfunction()
