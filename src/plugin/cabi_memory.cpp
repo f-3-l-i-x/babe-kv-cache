@@ -238,7 +238,7 @@ class cabi_mctx final : public memory_context_i {
     [[nodiscard]] tensor_view get(int32_t il, uint32_t which, uint32_t s) const noexcept {
       babe_kv_tensor_view out{};
       out.struct_size = sizeof(out);
-      if (plugin_call(vt().get_kv, c(), il, which, s, &out) != BABE_KV_OK) {
+      if (o_->epoch_.expired() || plugin_call(vt().get_kv, c(), il, which, s, &out) != BABE_KV_OK) {
         return {};
       }
       return cabi::from_c(&out);  // buffer_kind != 0 -> data == nullptr
@@ -260,9 +260,7 @@ class cabi_mctx final : public memory_context_i {
       }
     }
     [[nodiscard]] int32_t cell(uint32_t i_seq) const noexcept override {
-      int32_t cell = -1;
-      int32_t copy = -1;
-      return plugin_call(vt().recr_cell, c(), i_seq, &cell, &copy) == BABE_KV_OK ? cell : -1;
+      return cell_and_copy(i_seq).first;
     }
     [[nodiscard]] tensor_view get_r(int32_t il) const noexcept override {
       return get(il, BABE_KV_WHICH_R);
@@ -271,18 +269,27 @@ class cabi_mctx final : public memory_context_i {
       return get(il, BABE_KV_WHICH_S);
     }
     [[nodiscard]] int32_t s_copy(uint32_t i_seq) const noexcept override {
-      int32_t cell = -1;
-      int32_t copy = -1;
-      return plugin_call(vt().recr_cell, c(), i_seq, &cell, &copy) == BABE_KV_OK ? copy : -1;
+      return cell_and_copy(i_seq).second;
     }
 
    private:
+    // L2 is enforced by the host: the plugin's context forwards to its own
+    // allocator, whose epoch never ends while the context lives.
+    [[nodiscard]] std::pair<int32_t, int32_t> cell_and_copy(uint32_t i_seq) const noexcept {
+      int32_t cell = -1;
+      int32_t copy = -1;
+      if (o_->epoch_.expired() ||
+          plugin_call(vt().recr_cell, c(), i_seq, &cell, &copy) != BABE_KV_OK) {
+        return {-1, -1};
+      }
+      return {cell, copy};
+    }
     [[nodiscard]] const babe_kv_mctx_vtbl& vt() const noexcept { return o_->b_->cvt; }
     [[nodiscard]] babe_kv_mctx* c() const noexcept { return o_->c_; }
     [[nodiscard]] tensor_view get(int32_t il, uint32_t which) const noexcept {
       babe_kv_tensor_view out{};
       out.struct_size = sizeof(out);
-      if (plugin_call(vt().get_rs, c(), il, which, &out) != BABE_KV_OK) {
+      if (o_->epoch_.expired() || plugin_call(vt().get_rs, c(), il, which, &out) != BABE_KV_OK) {
         return {};
       }
       return cabi::from_c(&out);
@@ -528,12 +535,14 @@ class cabi_memory final : public memory_i, public detail::composable_i {
     for (const ubatch& u : ubatches) {
       cub.push_back(cabi::to_c(u));
     }
+    // copied before the plugin call: nothing may throw between the call and
+    // finish(), which owns the plugin's context
+    std::vector<ubatch> kept(ubatches.begin(), ubatches.end());
     babe_kv_error err = make_error();
     babe_kv_mctx* c = nullptr;
     const babe_kv_status st = plugin_call(b_->mvt.init_ubatches, m_, cub.data(),
                                           static_cast<uint32_t>(cub.size()), &c, &err);
-    return finish(st, c, err, "init_ubatches", nullptr,
-                  std::vector<ubatch>(ubatches.begin(), ubatches.end()), {}, nullptr);
+    return finish(st, c, err, "init_ubatches", nullptr, std::move(kept), {}, nullptr);
   }
 
   /// The ABI has no dry run of the sequence operations; plugin children of
@@ -602,8 +611,16 @@ class cabi_memory final : public memory_i, public detail::composable_i {
     if (c == nullptr) {
       throw error(errc::abi, b_->name + ": " + op + " returned OK without a context");
     }
-    return std::make_unique<cabi_mctx>(b_, c, std::move(splitter), std::move(ubatches),
-                                       std::move(epoch), std::move(shift));
+    // The host owns c from here on: if the adapter cannot be allocated, c is
+    // destroyed while the splitter and shift it may reference still live
+    // (make_unique moves the arguments only once the allocation succeeded).
+    try {
+      return std::make_unique<cabi_mctx>(b_, c, std::move(splitter), std::move(ubatches),
+                                         std::move(epoch), std::move(shift));
+    } catch (...) {
+      plugin_call(b_->cvt.destroy, c);
+      throw;
+    }
   }
 
   std::shared_ptr<const plugin_binding> b_;

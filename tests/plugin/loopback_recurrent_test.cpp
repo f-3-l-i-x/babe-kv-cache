@@ -56,6 +56,7 @@ class recr_tracer {
     step("keep 0", [&] { mem_.seq_keep(0); });
     step("decode 1 new", [&] { decode({{0, 1}, {1, 1}}, false); });
     step("bad id", [&] { mem_.seq_cp(0, 7, -1, -1); });
+    step("kept after L2", [&] { kept_after_l2(); });
     step("rm all", [&] { out_ << mem_.seq_rm(-1, -1, -1); });
     return trace_;
   }
@@ -112,6 +113,30 @@ class recr_tracer {
         }
       }
     } while (ctx->next());
+  }
+
+  // A context kept beyond a re-initialisation of its allocator (L2): the
+  // host refuses its views on every path, the C ABI included.
+  void kept_after_l2() {
+    batch_builder b;
+    b.add(0, {2}, true);
+    batch_allocr balloc;
+    balloc.init(b.view(), &mem_, params_.n_seq_max, false);
+    memory_context_ptr ctx = mem_.init_batch(balloc, params_.n_ubatch, false);
+    out_ << "apply " << ctx->apply();
+    recr_context_i* r = ctx->recr();
+    const auto views = [&] {
+      out_ << " cell " << r->cell(0) << " copy " << r->s_copy(0) << " r "
+           << (r->get_r(1).data != nullptr) << " s " << (r->get_s(1).data != nullptr) << " n_seqs "
+           << r->n_seqs() << " ub " << ctx->get_ubatch().n_tokens;
+    };
+    views();
+    batch_builder c;
+    c.add(1, {2}, true);
+    balloc.init(c.view(), &mem_, params_.n_seq_max, false);
+    out_ << " | after L2";
+    views();
+    out_ << " apply " << ctx->apply();
   }
 
   void step(const char* what, const std::function<void()>& f) {
@@ -185,6 +210,10 @@ TEST(LoopbackRecurrent, DirectInProcessAndDlopenAgree) {
       << all;
   EXPECT_NE(all.find("rm partial -> 0"), std::string::npos) << all;
   EXPECT_NE(all.find("add shared ->  throws unsupported"), std::string::npos) << all;
+  EXPECT_NE(all.find("kept after L2 -> apply 1 cell 2 copy -1 r 1 s 1 n_seqs 1 ub 1 | after L2 "
+                     "cell -1 copy -1 r 0 s 0 n_seqs 0 ub 0 apply 0"),
+            std::string::npos)
+      << all;
 }
 
 TEST(LoopbackRecurrent, StatesMoveBetweenAllPaths) {

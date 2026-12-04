@@ -824,7 +824,7 @@ void memory_recurrent::seq_add(seq_id_t seq, pos_t p0, pos_t p1, pos_t shift) {
   }
   const int64_t p = static_cast<int64_t>(c.pos) + shift;
   if (p < 0) {
-    // like kv_cells::pos_add: a position moved below 0 drops the state (S-64)
+    // like kv_cells::pos_add: a position moved below 0 drops the state (S-66)
     drop_seq(seq);
     move_head_back(static_cast<uint32_t>(t));
   } else {
@@ -1263,7 +1263,10 @@ memory_recurrent_context::memory_recurrent_context(memory_recurrent* mem,
 std::unique_ptr<memory_recurrent_context> memory_recurrent_context::make_full(
     memory_recurrent* mem) {
   const uint32_t ns = mem->n_seq_max();
-  const uint32_t per = std::max<uint32_t>(1, mem->params().n_ubatch / ns);
+  // like llama_context::graph_reserve: n_ubatch rounded up to a multiple of
+  // the sequences, so the reservation covers every real ubatch (S-64)
+  const auto per = static_cast<uint32_t>(
+      std::max<uint64_t>(1, (uint64_t{mem->params().n_ubatch} + ns - 1) / ns));
   auto balloc = std::make_shared<batch_allocr>();
   const ubatch ub = balloc->ubatch_reserve(per, ns);
   auto ctx = std::make_unique<memory_recurrent_context>(mem, std::vector<ubatch>{ub});

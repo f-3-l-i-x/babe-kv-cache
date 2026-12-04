@@ -661,6 +661,35 @@ TEST(CabiContext, StaleBatchAllocatorIsRefused) {  // L2 on the host side
   EXPECT_EQ(mem->seq_pos_max(0), -1);
 }
 
+// L2 for the views of an applied context kept beyond a re-initialisation of
+// its allocator: the host refuses them like the built-in kv_cache does,
+// although the plugin's own (forwarding) allocator never ends.
+TEST(CabiContext, ViewsOfAKeptContextEndWithTheAllocator) {
+  const model_memory_spec spec = model_memory_spec::transformer(1, 2, 4);
+  const auto abi = make_plugin_factory(sdk::descriptor<loopback::kv_def>(), nullptr, "in-process")
+                       .create(spec, f32_params());
+  kv_cache direct(spec, f32_params());
+  for (memory_i* mem : {static_cast<memory_i*>(abi.get()), static_cast<memory_i*>(&direct)}) {
+    SCOPED_TRACE(mem->info().name);
+    batch_allocr balloc;
+    batch_builder b;
+    b.add_run(0, 0, 3, true);
+    balloc.init(b.view(), mem, 1, false);
+    auto ctx = mem->init_batch(balloc, 4, false);
+    ASSERT_TRUE(ctx->apply());
+    attn_context_i* a = ctx->attn();
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(a->get_k(0, 0).data, nullptr);
+    ASSERT_NE(a->get_v(0, 0).data, nullptr);
+    batch_builder c;
+    c.add(3, {0}, true);
+    balloc.init(c.view(), mem, 1, false);  // L2
+    EXPECT_EQ(a->get_k(0, 0).data, nullptr);
+    EXPECT_EQ(a->get_v(0, 0).data, nullptr);
+    EXPECT_TRUE(ctx->get_ubatch().empty());
+  }
+}
+
 TEST(CabiContext, InitUbatchesAndInitFullThroughTheAbi) {
   const model_memory_spec spec = model_memory_spec::transformer(2, 2, 4);
   const memory_params p = f32_params(16, 2, false);

@@ -3,7 +3,10 @@
 // deviations S-07, S-64 ff.).
 #include <gtest/gtest.h>
 
+#include <babe_kv/allocator.hpp>
+#include <babe_kv/batch.hpp>
 #include <babe_kv/batch_allocr.hpp>
+#include <babe_kv/composite_memory.hpp>
 #include <babe_kv/error.hpp>
 #include <babe_kv/io.hpp>
 #include <babe_kv/memory.hpp>
@@ -18,9 +21,12 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "batch_builder.hpp"
@@ -124,6 +130,29 @@ TEST(Recurrent, SizeTensorsAndInfo) {
             errc::invalid_arg);
   memory_recurrent only1(spec, recr_params(), [](int32_t il) { return il == 1; });
   EXPECT_EQ(only1.layer_ids(), (std::vector<int32_t>{1}));
+}
+
+// Counts the bytes a memory allocates through memory_params::alloc.
+struct counting_allocator final : allocator_i {
+  size_t total = 0;
+  void* allocate(size_t bytes, size_t align) override {
+    total += bytes;
+    return default_allocator().allocate(bytes, align);
+  }
+  void release(void* p, size_t bytes) noexcept override { default_allocator().release(p, bytes); }
+  [[nodiscard]] bool returns_zeroed() const noexcept override {
+    return default_allocator().returns_zeroed();
+  }
+};
+
+TEST(Recurrent, BufferHoldsExactlyTheAlignedTensors) {
+  counting_allocator a;
+  memory_params p = recr_params(3);
+  p.alloc = &a;
+  { const memory_recurrent m(recr_spec(), p); }
+  // 3 cells: r1 3*3*4 = 36, s1 5*3*4 = 60, r2 2*3*4 = 24, s2 4*3*4 = 48
+  // bytes, each tensor padded to 64 bytes
+  EXPECT_EQ(a.total, 4u * buffer_alignment);
 }
 
 // ---------------------------------------------------------------------------
@@ -304,6 +333,41 @@ TEST(Recurrent, HeadHeuristicAndCopyOnWriteIntoAFreeCell) {
   m.check_invariants();
 }
 
+// find_slot's head heuristic (B4): head > used + 2 * n_seqs restarts the
+// search for an empty cell at 0; the cell indices match llama.cpp (S-64).
+TEST(Recurrent, HeadHeuristicRestartsAtZero) {
+  memory_recurrent m(recr_spec(), recr_params(5, 8));
+  recr_engine e(m);
+  for (seq_id_t s = 0; s < 5; ++s) {
+    run(e, s, 0, 2);  // cells 0..4, head 4
+  }
+  for (seq_id_t s = 0; s < 4; ++s) {
+    m.seq_cp(4, s, -1, -1);  // cells 0..3 freed, the head stays at 4
+    e.on_seq_cp(4, s);
+  }
+  ASSERT_EQ(m.get_head(), 4u);
+  ASSERT_EQ(m.get_used(), 1u);
+  run(e, 0, 2, 1);  // head 4 > 1 + 2 * 1: copy on write into cell 0
+  EXPECT_EQ(m.tail(0), 0);
+  e.check();
+  m.check_invariants();
+}
+
+TEST(Recurrent, HeadHeuristicKeepsTheHead) {
+  memory_recurrent m(recr_spec(), recr_params(4, 8));
+  recr_engine e(m);
+  for (seq_id_t s = 0; s < 4; ++s) {
+    run(e, s, 0, 2);  // cells 0..3, head 3
+  }
+  m.seq_cp(3, 0, -1, -1);  // cell 0 freed, the head stays at 3
+  e.on_seq_cp(3, 0);
+  ASSERT_EQ(m.get_head(), 3u);
+  run(e, 0, 2, 1);  // head 3 <= 3 + 2 * 1: the ring search from 3 finds cell 4
+  EXPECT_EQ(m.tail(0), 4);
+  e.check();
+  m.check_invariants();
+}
+
 TEST(Recurrent, MultiSequenceTokensShareACell) {
   memory_recurrent m(recr_spec(), recr_params(3));
   recr_engine e(m);
@@ -402,6 +466,101 @@ TEST(Recurrent, PositionsMustFollowTheState) {
   ASSERT_EQ(m.init_batch(balloc, 16, false)->get_status(), memory_status::success);
 }
 
+// A ubatch built by hand (one sequence id per token, every token an output),
+// as a composite or another allocator may pass to init_ubatches.
+struct hand_ubatch {
+  std::vector<pos_t> pos;
+  std::vector<int32_t> n_seq_id;
+  std::vector<seq_id_t> ids;
+  std::vector<const seq_id_t*> ptrs;
+  std::vector<seq_id_t> unq;
+  std::vector<int32_t> idx = std::vector<int32_t>(max_seq, -1);
+  std::vector<int8_t> out;
+  ubatch ub;
+
+  hand_ubatch(std::vector<pos_t> p, std::vector<seq_id_t> s, uint32_t n_seq_tokens, uint32_t n_seqs,
+              std::vector<seq_id_t> u)
+      : pos(std::move(p)), ids(std::move(s)), unq(std::move(u)) {
+    const auto n = static_cast<uint32_t>(pos.size());
+    n_seq_id.assign(n, 1);
+    out.assign(n, 1);
+    for (uint32_t i = 0; i < n; ++i) {
+      ptrs.push_back(&ids[i]);
+    }
+    for (size_t k = 0; k < unq.size(); ++k) {
+      if (unq[k] >= 0 && unq[k] < max_seq) {
+        idx[static_cast<size_t>(unq[k])] = static_cast<int32_t>(k);
+      }
+    }
+    ub.n_tokens = n;
+    ub.n_seq_tokens = n_seq_tokens;
+    ub.n_seqs = n_seqs;
+    ub.n_seqs_unq = static_cast<uint32_t>(unq.size());
+    ub.equal_seqs = true;
+    ub.pos = pos;
+    ub.n_seq_id = n_seq_id;
+    ub.seq_id = ptrs;
+    ub.seq_id_unq = unq;
+    ub.seq_idx = idx;
+    ub.output = out;
+  }
+  // ub points into the vectors: not copyable or movable
+  hand_ubatch(const hand_ubatch&) = delete;
+  hand_ubatch& operator=(const hand_ubatch&) = delete;
+  hand_ubatch(hand_ubatch&&) = delete;
+  hand_ubatch& operator=(hand_ubatch&&) = delete;
+  ~hand_ubatch() = default;
+};
+
+errc init_code(memory_recurrent& m, const std::vector<ubatch>& ubs) {
+  return code_of([&] { static_cast<void>(m.init_ubatches(ubs)); });
+}
+
+// Every rule of S-65, one malformed ubatch each; nothing changes.
+TEST(Recurrent, MalformedUbatchesAreInvalidBatch) {
+  memory_recurrent m(recr_spec(), recr_params(3, 4));
+  recr_engine e(m);
+  run(e, 2, 0, 2);
+  const snapshot before = snap(m);
+  const auto code = [&](const hand_ubatch& h) { return init_code(m, {h.ub}); };
+  // the well-formed reference: sets {0} and {1}, one token each
+  EXPECT_EQ(code(hand_ubatch({0, 0}, {0, 1}, 1, 2, {0, 1})), errc::ok);
+  // n_tokens 2 != n_seq_tokens 1 * n_seqs 1
+  EXPECT_EQ(code(hand_ubatch({0, 0}, {0, 1}, 1, 1, {0})), errc::invalid_batch);
+  // sequence 0 in two sets
+  EXPECT_EQ(code(hand_ubatch({0, 1}, {0, 0}, 1, 2, {0})), errc::invalid_batch);
+  // seq_id_unq misses sequence 1
+  EXPECT_EQ(code(hand_ubatch({0, 0}, {0, 1}, 1, 2, {0})), errc::invalid_batch);
+  // seq_id_unq names sequence 2, which is not in the ubatch
+  EXPECT_EQ(code(hand_ubatch({0, 0}, {0, 1}, 1, 2, {0, 2})), errc::invalid_batch);
+  // a token names sequence 0 twice
+  {
+    hand_ubatch h({0}, {0}, 1, 1, {0});
+    static constexpr seq_id_t twice[2] = {0, 0};
+    h.ptrs[0] = twice;
+    h.n_seq_id[0] = 2;
+    EXPECT_EQ(code(h), errc::invalid_batch);
+  }
+  // INT32_MAX is not a storable position (S-28)
+  EXPECT_EQ(code(hand_ubatch({std::numeric_limits<pos_t>::max()}, {0}, 1, 1, {0})),
+            errc::invalid_batch);
+  // sequence 3 >= n_seq_max 3 (but < rs_size 4) and a negative id
+  EXPECT_EQ(code(hand_ubatch({0}, {3}, 1, 1, {3})), errc::invalid_batch);
+  EXPECT_EQ(code(hand_ubatch({0}, {-1}, 1, 1, {-1})), errc::invalid_batch);
+  // a position at or before the stored state of sequence 2 (pos 1)
+  EXPECT_EQ(code(hand_ubatch({1}, {2}, 1, 1, {2})), errc::invalid_batch);
+  // the second ubatch repeats the position of the first
+  {
+    const hand_ubatch a({1}, {0}, 1, 1, {0});
+    const hand_ubatch b({1}, {0}, 1, 1, {0});
+    EXPECT_EQ(init_code(m, {a.ub, b.ub}), errc::invalid_batch);
+    const hand_ubatch c({2}, {0}, 1, 1, {0});
+    EXPECT_EQ(init_code(m, {a.ub, c.ub}), errc::ok);
+  }
+  EXPECT_EQ(snap(m), before);
+  m.check_invariants();
+}
+
 // ---------------------------------------------------------------------------
 // seq_rm (B5, S-07)
 
@@ -433,6 +592,7 @@ TEST(RecurrentSeqRm, Matrix) {
       {-1, 0, -1, true, true},    {-2, -1, -1, true, true},   // every negative id means "all"
       {-1, 0, 10, false, false},                              // S-07: anything else is refused
       {-1, 5, -1, false, false},  {-1, 60, -1, false, false},
+      {-1, 0, 100, false, false},  // S-07: a finite p1 is refused even beyond every position
   };
   for (const rm_case& c : cases) {
     SCOPED_TRACE("seq_rm(" + std::to_string(c.seq) + ", " + std::to_string(c.p0) + ", " +
@@ -477,6 +637,18 @@ TEST(RecurrentSeqRm, MinusOneDropsEveryStateAndTail) {
   recr_engine e2(m);
   run(e2, 2, 0, 3);
   e2.check();
+}
+
+TEST(RecurrentSeqRm, DropAllResetsTheHead) {
+  memory_recurrent m(recr_spec(), recr_params(3, 8));
+  recr_engine e(m);
+  run(e, 0, 0, 2);
+  run(e, 1, 0, 2);
+  run(e, 2, 0, 2);
+  ASSERT_EQ(m.get_head(), 2u);
+  ASSERT_TRUE(m.seq_rm(-1, -1, -1));
+  EXPECT_EQ(m.get_head(), 0u);  // S-07
+  m.check_invariants();
 }
 
 TEST(RecurrentSeqRm, SharedStateIsDroppedOnlyForOneSequence) {
@@ -682,6 +854,123 @@ TEST(RecurrentContext, StaleContextsAreRefused) {
   EXPECT_EQ(l2->recr()->n_seqs(), 0u);
 }
 
+// L1: applying one context is a mutation that ends every other context
+// built from the same state.
+TEST(RecurrentContext, ApplyEndsOtherContexts) {
+  memory_recurrent m(recr_spec(), recr_params(2));
+  batch_builder b;
+  b.add(0, {0}, true);
+  batch_allocr balloc;
+  balloc.init(b.view(), &m, 2, false);
+  memory_context_ptr c1 = m.init_batch(balloc, 16, false);
+  memory_context_ptr c2 = m.init_batch(balloc, 16, false);
+  ASSERT_TRUE(c1->apply());
+  EXPECT_FALSE(c2->apply());
+  EXPECT_EQ(m.seq_pos_max(0), 0);
+  m.check_invariants();
+}
+
+// L2: the views of an applied context end when its allocator is
+// re-initialised.
+TEST(RecurrentContext, ViewsEndWithTheAllocator) {
+  memory_recurrent m(recr_spec(), recr_params(2));
+  batch_builder b;
+  b.add(0, {0}, true);
+  batch_allocr balloc;
+  balloc.init(b.view(), &m, 2, false);
+  memory_context_ptr ctx = m.init_batch(balloc, 16, false);
+  ASSERT_TRUE(ctx->apply());
+  recr_context_i* r = ctx->recr();
+  ASSERT_NE(r->get_s(1).data, nullptr);
+  ASSERT_EQ(r->cell(0), 0);
+  batch_builder c;
+  c.add(0, {1}, true);
+  balloc.init(c.view(), &m, 2, false);
+  EXPECT_EQ(r->get_s(1).data, nullptr);
+  EXPECT_EQ(r->get_r(1).data, nullptr);
+  EXPECT_EQ(r->cell(0), -1);
+  EXPECT_EQ(r->s_copy(0), -1);
+}
+
+// A composite with a single recurrent child: the composite forwards the
+// allocator epoch to the child's context, so its views end with the
+// allocator too (L2).
+class recurrent_only_composite final : public composite_memory {
+ public:
+  recurrent_only_composite(const model_memory_spec& spec, const memory_params& params)
+      : composite_memory(spec, params, children(spec, params), split, info_of(spec, params)) {}
+
+ private:
+  static std::optional<std::vector<ubatch>> split(batch_allocr& balloc, uint32_t n_ubatch,
+                                                  bool /*embd_all*/, uint32_t attempt) {
+    if (attempt > 0) {
+      return std::nullopt;
+    }
+    std::vector<ubatch> ubs;
+    for (ubatch ub = balloc.split_equal(n_ubatch, true); ub.n_tokens != 0;
+         ub = balloc.split_equal(n_ubatch, true)) {
+      ubs.push_back(ub);
+    }
+    return ubs;
+  }
+  static std::vector<child> children(const model_memory_spec& spec, const memory_params& params) {
+    std::vector<child> c(1);
+    auto m = std::make_unique<memory_recurrent>(spec, params);
+    c[0].comp = m.get();
+    c[0].mem = std::move(m);
+    c[0].layers = [](int32_t il) { return il == 1 || il == 2; };
+    c[0].name = "rec";
+    c[0].tag = 1;
+    return c;
+  }
+  static memory_info info_of(const model_memory_spec& spec, const memory_params& params) {
+    return memory_recurrent(spec, params).info();
+  }
+};
+
+TEST(RecurrentContext, CompositeChildViewsEndWithTheAllocator) {
+  recurrent_only_composite m(recr_spec(), recr_params(2));
+  batch_builder b;
+  b.add(0, {0}, true);
+  batch_allocr balloc;
+  balloc.init(b.view(), &m, 2, false);
+  memory_context_ptr ctx = m.init_batch(balloc, 16, false);
+  ASSERT_EQ(ctx->get_status(), memory_status::success);
+  ASSERT_TRUE(ctx->apply());
+  recr_context_i* r = ctx->recr();
+  ASSERT_NE(r, nullptr);
+  ASSERT_NE(r->get_s(1).data, nullptr);
+  ASSERT_EQ(r->cell(0), 0);
+  batch_builder c;
+  c.add(0, {1}, true);
+  balloc.init(c.view(), &m, 2, false);
+  EXPECT_EQ(r->get_s(1).data, nullptr);
+  EXPECT_EQ(r->get_r(1).data, nullptr);
+  EXPECT_EQ(r->cell(0), -1);
+}
+
+// L1: the truncation of a memory without recurrent layers (only the position
+// moves back) is a mutation.
+TEST(RecurrentContext, TruncationEndsContexts) {
+  memory_recurrent m(recr_spec(), recr_params(2), [](int32_t /*il*/) { return false; });
+  batch_builder b;
+  b.add_run(0, 0, 20, true);
+  batch_allocr balloc;
+  balloc.init(b.view(), &m, 2, false);
+  memory_context_ptr ctx = m.init_batch(balloc, 16, false);
+  do {
+    ASSERT_TRUE(ctx->apply());
+  } while (ctx->next());
+  batch_builder c;
+  c.add(20, {0}, true);
+  balloc.init(c.view(), &m, 2, false);
+  memory_context_ptr next = m.init_batch(balloc, 16, false);
+  ASSERT_EQ(next->get_status(), memory_status::success);
+  ASSERT_TRUE(m.seq_rm(0, 10, -1));
+  EXPECT_EQ(m.seq_pos_max(0), 9);
+  EXPECT_FALSE(next->apply());
+}
+
 TEST(RecurrentContext, InitFullIsAReservation) {
   memory_recurrent m(recr_spec(), recr_params(3));
   const snapshot before = snap(m);
@@ -695,9 +984,29 @@ TEST(RecurrentContext, InitFullIsAReservation) {
   for (uint32_t i = 0; i < 3; ++i) {
     EXPECT_EQ(r->cell(i), static_cast<int32_t>(i));
   }
+  for (uint32_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(r->s_copy(i), static_cast<int32_t>(i));  // every cell is its own source
+  }
   EXPECT_EQ(r->get_r(1).ne[1], 3);
-  EXPECT_EQ(ctx->get_ubatch().n_tokens, 3u * (16 / 3));
+  // n_ubatch rounded up to a multiple of the sequences, like llama.cpp's
+  // graph_reserve: ceil(16 / 3) = 6 tokens per sequence (S-64)
+  EXPECT_EQ(ctx->get_ubatch().n_tokens, 3u * 6u);
+  EXPECT_EQ(ctx->get_ubatch().n_seq_tokens, 6u);
   EXPECT_EQ(snap(m), before);
+  {
+    // n_ubatch 10, 4 sequences: 12 >= 10 tokens (a real ubatch of one
+    // sequence can hold all 10)
+    memory_params p = recr_params(4);
+    p.n_ubatch = 10;
+    memory_recurrent m4(recr_spec(), p);
+    memory_context_ptr c4 = m4.init_full();
+    EXPECT_EQ(c4->get_ubatch().n_tokens, 12u);
+    EXPECT_EQ(c4->get_ubatch().n_seqs, 4u);
+    // fewer tokens than sequences: one token each
+    p.n_ubatch = 2;
+    memory_recurrent m2(recr_spec(), p);
+    EXPECT_EQ(m2.init_full()->get_ubatch().n_tokens, 4u);
+  }
   EXPECT_EQ(memory_recurrent_context(memory_status::failed_prepare).recr(), nullptr);
 }
 

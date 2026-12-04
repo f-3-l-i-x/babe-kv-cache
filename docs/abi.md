@@ -170,8 +170,11 @@ prefix `"<vendor>.<name>"`, unique) and binding conflicts (PL-09).
   Contexts without a host ubatch (`init_full`, update, failed) report -1, and
   `get_ubatch()` is empty.
 - The host enforces L2 itself: once its `batch_allocr` is re-initialised or
-  destroyed, `apply`, `cpy_*` and the mask return false and `get_ubatch()` is
-  empty, without calling the plugin.
+  destroyed, `apply`, `cpy_*` and the mask return false, `get_k` / `get_v`
+  (`get_kv`) and `get_r` / `get_s` (`get_rs`) return an empty view,
+  `cell` / `s_copy` (`recr_cell`) return -1 and `get_ubatch()` is empty,
+  without calling the plugin (the plugin's context forwards to an allocator
+  of its own, which never ends while the context lives).
 - `init_update` passes the host's `shift_fn` as `babe_kv_shift_cb`; the plugin
   copies the struct, `user` stays valid until the context is destroyed. The
   RoPE parameters handed to the `shift_fn` are the host's copy of the spec's.

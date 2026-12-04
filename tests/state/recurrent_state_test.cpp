@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -55,6 +56,16 @@ struct bytes_builder {
   bytes_builder& rows(const tensor_view& t, int32_t c) {
     const std::byte* p = t.row(c);
     b.insert(b.end(), p, p + t.nb[1]);
+    return *this;
+  }
+  // The data part for recr_spec() with n rows per tensor: s_trans 0, three
+  // layers, the r rows of layers 1 and 2, then their s rows (f32).
+  bytes_builder& data(uint32_t n) {
+    put<uint32_t>(0).put<uint32_t>(3);
+    for (const uint64_t row : {12U, 8U, 20U, 16U}) {
+      put<int32_t>(0).put<uint64_t>(row);
+      b.insert(b.end(), row * n, std::byte{0x11});
+    }
     return *this;
   }
 };
@@ -158,6 +169,43 @@ TEST(RecurrentState, WholeRoundtrip) {
   b.check_invariants();
 }
 
+// A whole read is clear(true) followed by the payload (B11): rows of cells
+// the payload does not fill are zero, as in a fresh memory.
+TEST(RecurrentState, WholeReadEqualsAFreshMemory) {
+  memory_recurrent a(recr_spec(), recr_params(3));
+  recr_engine ea(a);
+  run(ea, 0, 0, 3);
+  memory_recurrent b(recr_spec(), recr_params(3));
+  recr_engine eb(b);
+  run(eb, 0, 0, 2);
+  run(eb, 1, 0, 2);
+  run(eb, 2, 0, 2);
+  const std::vector<std::byte> p = payload(a);
+  read(b, p);
+  memory_recurrent c(recr_spec(), recr_params(3));
+  read(c, p);
+  EXPECT_EQ(b.state_digest(), c.state_digest());
+  EXPECT_EQ(payload(b), payload(c));
+}
+
+// A sequence read frees the target's cell first (the head moves back to it)
+// and then places the state like find_slot: the state lands in the freed
+// cell, as with llama.cpp's seq_rm + find_slot (S-64, S-67).
+TEST(RecurrentState, SequenceReadReusesTheFreedCell) {
+  memory_recurrent m(recr_spec(), recr_params(2, 6));
+  recr_engine e(m);
+  run(e, 0, 0, 2);  // cell 0
+  run(e, 1, 0, 2);  // cell 1, head 1
+  ASSERT_EQ(m.tail(0), 0);
+  ASSERT_EQ(m.get_head(), 1u);
+  const std::vector<std::byte> p = payload(m, 0);
+  read(m, p, 0);
+  EXPECT_EQ(m.tail(0), 0);
+  EXPECT_EQ(m.tail(1), 1);
+  EXPECT_EQ(payload(m, 0), p);
+  m.check_invariants();
+}
+
 TEST(RecurrentState, SequenceRoundtripIntoAnotherSequenceAndMemory) {
   const auto a = sample();
   // another layout: more cells than sequences
@@ -254,6 +302,42 @@ TEST(RecurrentState, FailedReadsLeaveTheMemoryUnchanged) {
   EXPECT_EQ(try_read(patched(seq, 8, le<uint32_t>(1)), 1), errc::state_format);  // ids
   // trailing data is left to the caller (the envelope checks the length)
   unchanged("damaged sequence state");
+
+  // Well-formed payloads (every length and every other field valid) that
+  // break exactly one rule of S-67. Each control payload is accepted by a
+  // fresh memory, so the refusal comes from the one rule.
+  const auto accepted = [](const std::vector<std::byte>& p, seq_id_t target) {
+    memory_recurrent fresh(recr_spec(), recr_params(3));
+    buffer_reader r(p);
+    return code_of([&] { fresh.state_read(r, target); });
+  };
+  {
+    bytes_builder one;
+    one.put<uint32_t>(1).put<int32_t>(3).put<uint32_t>(0).data(1);
+    EXPECT_EQ(accepted(one.b, 1), errc::ok);
+    // a sequence state with two cells (two rows per tensor)
+    bytes_builder two;
+    two.put<uint32_t>(2).put<int32_t>(3).put<uint32_t>(0).put<int32_t>(4).put<uint32_t>(0).data(2);
+    EXPECT_EQ(try_read(two.b, 1), errc::state_format);
+  }
+  {
+    bytes_builder one;
+    one.put<uint32_t>(1).put<int32_t>(3).put<uint32_t>(1).put<int32_t>(0).data(1);
+    EXPECT_EQ(accepted(one.b, -1), errc::ok);
+    // a cell of a whole state without a sequence
+    bytes_builder none;
+    none.put<uint32_t>(1).put<int32_t>(3).put<uint32_t>(0).data(1);
+    EXPECT_EQ(try_read(none.b, -1), errc::state_format);
+    // a cell position above max_pos (S-28)
+    bytes_builder far;
+    far.put<uint32_t>(1)
+        .put<int32_t>(std::numeric_limits<int32_t>::max())
+        .put<uint32_t>(1)
+        .put<int32_t>(0)
+        .data(1);
+    EXPECT_EQ(try_read(far.b, -1), errc::state_format);
+  }
+  unchanged("payloads breaking one rule");
 
   // invalid arguments
   EXPECT_EQ(try_read(whole, 3), errc::invalid_arg);
