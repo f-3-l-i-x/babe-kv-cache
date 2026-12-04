@@ -94,7 +94,7 @@ void rope_shift_rows(tensor_view k_rows, uint32_t head_dim, std::span<const pos_
   for (int64_t c = 0; c < k_rows.ne[1]; ++c) {
     const pos_t d = delta[static_cast<size_t>(c)];
     if (d == 0) {
-      continue;
+      continue;  // deliberate: not rotated by 0 like llama.cpp (semantics.md S-04)
     }
     rope_cache(d, rp, cache);
     std::byte* r = k_rows.row(c);

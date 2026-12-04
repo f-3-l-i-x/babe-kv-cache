@@ -42,6 +42,9 @@ void rope_f32(float* x, int64_t head_dim, pos_t p, const rope_params& rp);
 ///   f32  : in place on the n_rot dims of every head;
 ///   f16  : per element f16 -> f32 -> rotate -> f16 (RNE); other dims keep their bits;
 ///   q8_0 : dequantize the row -> rotate -> requantize the whole row.
+/// Rows with delta[c] == 0 keep their exact bits (shift_fn contract). llama.cpp
+/// rotates them by 0, which can turn -0 into +0 or a value next to inf/NaN
+/// into NaN; see docs/semantics.md S-04.
 /// Throws babe::kv::error(invalid_arg) if delta.size() != n_cells or the
 /// shapes/parameters are invalid.
 void rope_shift_rows(tensor_view k_rows, uint32_t head_dim, std::span<const pos_t> delta,

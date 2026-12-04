@@ -15,9 +15,11 @@
 // roundf(x[j]*id). That is exact whenever the block is finite and NaN-free
 // (|x[j]*id| <= 127.5). Otherwise (NaN or inf inputs, a tiny subnormal amax
 // with 1/d == inf, or elements before a NaN that MAX forgot) C leaves it
-// undefined; babe_kv defines it as x86-64 executes the reference: truncate to
-// int32 (NaN/inf/out of range -> INT32_MIN), keep the low byte. See
-// docs/semantics.md.
+// undefined. babe_kv defines the result itself, modelled on gcc's scalar x86-64
+// code (cvttss2si): truncate to int32 (NaN/inf/out of range -> INT32_MIN),
+// keep the low byte. This is not a property of the reference: other compilers
+// or vectorized code (e.g. clang -O3, saturating packs) store -128/127
+// instead. See docs/semantics.md S-01.
 #pragma once
 
 #include <babe_kv/export.h>

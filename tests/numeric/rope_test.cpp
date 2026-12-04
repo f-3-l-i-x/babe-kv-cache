@@ -11,8 +11,10 @@
 #include <babe_kv_ref/rope.hpp>
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -179,5 +181,30 @@ INSTANTIATE_TEST_SUITE_P(AllTypes, ShiftRowsTest,
                          [](const auto& pinfo) {
                            return std::string(bk::traits(pinfo.param).name);
                          });
+
+// semantics.md S-04: rows with delta 0 keep their exact bits, including -0
+// next to a negative partner and finite values next to inf/NaN, where a
+// rotation by 0 (as llama.cpp does it) would give +0 resp. NaN.
+TEST(RefRope, ZeroDeltaRowsKeepSpecialValuesBitExact) {
+  constexpr int64_t head_dim = 4;
+  const ref::rope_params rp{4, ref::rope_mode_norm, 10000.0f, 1.0f};
+  const float inf = std::numeric_limits<float>::infinity();
+  const std::vector<float> row{-0.0f, -1.0f, 1.0f, inf};
+  bk::buffer buf(64, bk::default_allocator());
+  const auto k = bk::tensor_view::contiguous(buf.data(), bk::dtype::f32, {head_dim, 2, 1, 1});
+  std::vector<std::byte> bytes(16);
+  std::memcpy(bytes.data(), row.data(), bytes.size());
+  std::memcpy(k.row(0), bytes.data(), bytes.size());
+  std::memcpy(k.row(1), bytes.data(), bytes.size());
+  const std::vector<bk::pos_t> delta{0, 0};
+  ref::rope_shift_rows(k, head_dim, delta, rp);
+  EXPECT_EQ(std::memcmp(k.row(0), bytes.data(), bytes.size()), 0);
+  EXPECT_EQ(std::memcmp(k.row(1), bytes.data(), bytes.size()), 0);
+  // what a rotation by 0 computes for the first pair: -0*1 - (-1)*0 = +0
+  const float c = 1.0f;
+  const float sn = 0.0f;
+  EXPECT_FALSE(std::signbit(row[0] * c - row[1] * sn));
+  EXPECT_TRUE(std::isnan(row[2] * c - row[3] * sn));
+}
 
 }  // namespace

@@ -50,7 +50,7 @@ TEST(TensorView, OverflowingShapesGiveNullData) {
   constexpr int64_t p31 = int64_t{1} << 31;
   constexpr int64_t p40 = int64_t{1} << 40;
   const std::array<std::pair<bk::dtype, ne_t>, 6> cases{{
-      {bk::dtype::f32, {p31, p31, 4, 1}},            // total 2^66
+      {bk::dtype::f32, {p31, p31, 4, 1}},             // total 2^66
       {bk::dtype::f32, {int64_t{1} << 62, 1, 1, 1}},  // nb[1] = 2^64
       {bk::dtype::f16, {p40, int64_t{1} << 30, 1, 1}},
       {bk::dtype::f32, {16, int64_t{1} << 60, 2, 1}},
@@ -74,7 +74,8 @@ TEST(TensorView, OverflowingShapesGiveNullData) {
   // 2^61 f32 elements = 2^63 bytes > PTRDIFF_MAX; one row less fits
   EXPECT_EQ(bk::tensor_view::contiguous(dummy, bk::dtype::f32, {p31, int64_t{1} << 30, 1, 1}).data,
             nullptr);
-  const auto ok = bk::tensor_view::contiguous(dummy, bk::dtype::f32, {p31, (int64_t{1} << 30) - 1, 1, 1});
+  const auto ok =
+      bk::tensor_view::contiguous(dummy, bk::dtype::f32, {p31, (int64_t{1} << 30) - 1, 1, 1});
   EXPECT_EQ(ok.data, dummy);
   EXPECT_EQ(ok.nb[3], size_t{4} * static_cast<size_t>(p31) * ((size_t{1} << 30) - 1));
 }

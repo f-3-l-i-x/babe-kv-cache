@@ -1,21 +1,23 @@
 # babe_kvConfig.cmake: package configuration for find_package(babe_kv).
 #
-# Provides (once installed targets exist, see docs/plan.md section 14):
-#   babe_kv::babe_kv             core library (incl. C facade)
+# Provides (docs/plan.md section 14; later targets arrive with their milestone):
+#   babe_kv::babe_kv             core library (C facade from M6)
 #   babe_kv::babe_kv_static_pic  static PIC library for plugins
-#   babe_kv::babe_kv_policies    engine-side helpers
-#   babe_kv::babe_kv_ref         reference attention / toy models (optional)
-#   babe_kv::plugin_sdk          header-only plugin SDK
+#   babe_kv::babe_kv_policies    engine-side helpers (M7)
+#   babe_kv::babe_kv_ref         reference attention / toy models (optional,
+#                                BABE_KV_INSTALL_REF)
+#   babe_kv::plugin_sdk          header-only plugin SDK (M6)
 # and the CMake function babe_kv_add_plugin() (BabeKvPlugin.cmake).
 
 @PACKAGE_INIT@
 
-include(CMakeFindDependencyMacro)
-find_dependency(Threads)
+# No installed target has external dependencies yet. find_dependency(Threads)
+# is added together with the first target that links Threads::Threads (M6
+# registry).
 
-# The exported targets file is installed together with the first library
-# target. It is optional so that the M0 scaffold package stays loadable.
-include("${CMAKE_CURRENT_LIST_DIR}/babe_kvTargets.cmake" OPTIONAL)
+# Installed together with the library targets; a missing file means a broken
+# install and must fail here, not later with "target not found".
+include("${CMAKE_CURRENT_LIST_DIR}/babe_kvTargets.cmake")
 
 include("${CMAKE_CURRENT_LIST_DIR}/BabeKvPlugin.cmake")
 

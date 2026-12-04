@@ -14,8 +14,9 @@ namespace {
 // conversion. For |x0| <= 127.5 (every finite block without NaN) this is exact.
 // Outside that range C leaves it undefined; reachable only through a NaN in
 // the block (ggml's MAX forgets the elements before it) or a non-finite id.
-// Define it as x86-64 executes the reference: cvttss2si to int32 (NaN, inf
-// and out-of-range give INT32_MIN), then keep the low byte.
+// babe_kv defines it, modelled on gcc's scalar x86-64 code generation:
+// cvttss2si to int32 (NaN, inf and out-of-range give INT32_MIN), then keep the
+// low byte. Other compilers/vectorization may saturate instead (S-01).
 int8_t to_int8_like_x86(float r) noexcept {
   const int32_t i =
       (r >= -2147483648.0f && r < 2147483648.0f) ? static_cast<int32_t>(r) : INT32_MIN;

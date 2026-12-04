@@ -46,7 +46,7 @@ Siehe `plan.md`, Abschnitt 14.
 
 Kerntypen in `include/babe_kv/` und `src/core/`, Referenzmathematik in
 `ref/` (`babe_kv_ref`). Verifizierte Fakten zu den (zv)-Punkten stehen in
-`llama-verification.md`; Abweichungen in `semantics.md` (S-01 bis S-04).
+`llama-verification.md`; Abweichungen in `semantics.md` (S-01 bis S-06).
 
 - **Export:** `GenerateExportHeader` erzeugt `babe_kv/export.h` im Build-Baum
   (`BABE_KV_EXPORT`, leer mit `BABE_KV_STATIC_DEFINE`). `babe_kv_static_pic`
@@ -73,7 +73,11 @@ Kerntypen in `include/babe_kv/` und `src/core/`, Referenzmathematik in
 - **`tensor_view`** hat Standardwerte und Helfer (`contiguous`,
   `has_dense_rows`, `nelements`, `nrows`, `row`, `flat_row`).
   `tensor::stream(s)` schneidet `ne[2]` und liefert bei ungültigem `s` eine
-  Sicht mit `data == nullptr` (der Hot Path wirft nicht).
+  Sicht mit `data == nullptr` (der Hot Path wirft nicht). Alle Größen werden
+  geprüft multipliziert (`detail::checked_mul`, Grenze `PTRDIFF_MAX`), Element-
+  und Zeilenzahl müssen in `int64_t` passen (`detail::element_counts_fit`);
+  siehe S-06. `is_contiguous` entspricht `ggml_is_contiguous` genau (auch
+  `nb[0]` ist egal, wenn `ne[0]` genau ein Block ist).
 - **`ops`** liefern `[[nodiscard]] bool` statt `void`: Alle Formen und Indizes
   werden zuerst geprüft; bei `false` ist `dst` unverändert. Zeilen werden über
   `ne[1..3]` flach adressiert (Zeile `r = i1 + ne1·(i2 + ne2·i3)`), sodass
@@ -86,6 +90,13 @@ Kerntypen in `include/babe_kv/` und `src/core/`, Referenzmathematik in
   (f32/f16). `dense` liest alle Einträge (0·NaN = NaN als Nachweis für das
   Nullen), `skipping` fasst maskierte Einträge nie an. Eine voll maskierte Zeile
   ergibt in `dense` NaN und in `skipping` 0.
+- **Config-Paket:** `babe_kvTargets.cmake` wird ohne `OPTIONAL` eingebunden
+  (fehlt die Datei, scheitert `find_package`), `find_dependency(Threads)`
+  kommt erst mit dem ersten Target, das Threads linkt (M6).
+- **Plugin-Linkflags:** `babe_kv_add_plugin` lässt `--no-undefined` bei Clang
+  mit Sanitizern weg (S-05). `tests/plugin` baut schon jetzt ein Smoke-Modul
+  über `babe_kv_add_plugin` und lädt es per `dlopen`, damit Linkprobleme der
+  Plugin-Flags vor M6 auffallen.
 - **`ref::rope`** ist schon in M1 enthalten (Parameter als eigene Struktur
   `ref::rope_params`); die Überladung mit `rope_spec` als `shift_fn` folgt in M7.
 - **G-12** vergleicht gegen `tests/data/g12_attention.bin`, das

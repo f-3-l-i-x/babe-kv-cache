@@ -55,8 +55,10 @@ struct block_q8_0 {
 #define ORACLE_MAX(a, b) ((a) > (b) ? (a) : (b))
 
 // quantize_row_q8_0_ref. The final float -> int8_t conversion is undefined in
-// C for non-finite or out-of-range values; it is spelled out here the way an
-// x86-64 compiler executes it (cvttss2si, low byte), see q8_0.hpp.
+// C for non-finite or out-of-range values; it is spelled out here the way
+// babe_kv defines it, modelled on gcc's scalar x86-64 code (cvttss2si, low
+// byte). Not every compiler produces this (clang -O3 saturates), see q8_0.hpp
+// and docs/semantics.md S-01.
 inline int8_t x86_float_to_int8(float r) {
   const int32_t i =
       (r >= -2147483648.0f && r < 2147483648.0f) ? static_cast<int32_t>(r) : INT32_MIN;
