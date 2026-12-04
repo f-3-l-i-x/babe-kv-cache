@@ -104,3 +104,52 @@ Core types in `include/babe_kv/` and `src/core/`, reference math in
   are exact in f32 and therefore reproducible.
 - **Local sanitizers:** clang ASan needs `libclang-rt-18-dev`, which is missing
   locally; locally gcc ASan/UBSan and clang without sanitizers run, CI covers clang ASan.
+
+### Implementation notes M2
+
+Model description, params, batches and splits: `model_spec.hpp`,
+`params.hpp`, `memory.hpp` (subset), `batch.hpp`, `batch_allocr.hpp` in
+`include/babe_kv/`, sources in `src/core/` and `src/batch/`; the
+`babe_kv_policies` library starts with `policies/include/babe_kv/policies/sizing.hpp`.
+Deviations: `semantics.md` S-09 to S-17. Rules in detail: `policies.md`.
+
+- **`memory_i` subset (`memory.hpp`):** `batch_allocr::init` takes a
+  `const memory_i*`, as in the plan. M2 declares `memory_info` (complete, plan
+  section 5) and `memory_i` with only `info()`, `seq_pos_min` and
+  `seq_pos_max` (pure virtual, out-of-line destructor as the key function).
+  `info().n_stream` drives the "one sequence per token" rule for non-unified
+  memories. M3 adds the remaining members; the only implementation in M2 is
+  the test fake `tests/support/fake_memory.hpp`, which M3 has to extend.
+- **`batch_allocr`** is a pimpl (`std::unique_ptr<impl>`), non-copyable and
+  movable; moving keeps ubatches valid, a moved-from allocator is empty and
+  can be `init`ed again. The arena is a `std::pmr::monotonic_buffer_resource`;
+  every ubatch array (including the `seq_id` pointer array and the seq id
+  data it points to, and `seq_idx` with `max_seq` entries) is allocated
+  there and released only by `init`/`ubatch_reserve`. Repeated
+  `split_reset` + splitting therefore grows the arena until the next `init`.
+- **`init` copies the batch** (positions, seq ids, outputs), so the engine's
+  arrays need not outlive the call. Errors: `invalid_arg` for `n_seq_max`
+  outside `[1, max_seq]`, `invalid_batch` for the batch content; after a throw
+  the allocator is empty.
+- **`out_ids()`** exposes llama's `get_out_ids` (batch indices of the outputs
+  in ubatch order).
+- **Splits** are ports of llama.cpp's algorithms including `n_keep_tail`
+  (`split_equal(n_ubatch, sequential, n_keep_tail = 0)`), with the two fixes
+  S-11 (at most `n_ubatch` sets) and S-12 (per-sequence order with partially
+  overlapping sequence sets). `n_ubatch == 0` is `invalid_arg`.
+  `split_simple` skips used tokens (llama.cpp assumes they are a prefix).
+- **`model_memory_spec`:** `classify()` throws `invalid_arg` for a layer kind
+  between `recurrent` and `vendor_begin`; layers of kind `none` are ignored.
+  `fingerprint()` is documented in `state-format.md` ("Model fingerprint").
+  `estimate_bytes()` validates first and throws `unsupported` for `custom`.
+  `transformer()` sets `arch = "transformer"` and no RoPE.
+- **`memory_params::validate`** uses `unsupported` (not `invalid_arg`) for the
+  reserved v0.1 features (`n_pos_per_token > 1`, `kv_reuse_from`, RoPE modes
+  other than NORM/NEOX), matching the decision table of the plan. Extra checks
+  beyond plan 10.1: `n_kv_pad >= 1`, valid dtypes, attention shapes, SWA
+  window present for `attn_swa` layers, RoPE parameters, option key format.
+  Helpers: `n_stream()`, `rs_cells()`, `check_known_options()`.
+- **`chunk_sizes`** lives in the core (`batch_allocr.hpp`) as in plan 4.4.
+- **Header check:** `tests/unit` builds one generated translation unit per
+  public header (`babe_kv_header_check`), so every header must be
+  self-contained.

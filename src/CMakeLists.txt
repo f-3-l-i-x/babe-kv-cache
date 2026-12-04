@@ -6,11 +6,15 @@
 include(GenerateExportHeader)
 
 set(BABE_KV_CORE_SOURCES
+  batch/batch_allocr.cpp
   core/allocator.cpp
   core/buffer.cpp
   core/dtype.cpp
   core/error.cpp
+  core/memory.cpp
+  core/model_spec.cpp
   core/ops.cpp
+  core/params.cpp
   core/q8_0.cpp
   core/tensor.cpp)
 

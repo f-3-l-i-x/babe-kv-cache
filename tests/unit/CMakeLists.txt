@@ -18,3 +18,38 @@ babe_kv_add_test(babe_kv_unit_core
     q8_0_test.cpp
     tensor_test.cpp
   LINK_LIBRARIES babe_kv)
+
+babe_kv_add_test(babe_kv_unit_batch
+  LABEL unit
+  SOURCES
+    batch_allocr_test.cpp
+    model_spec_test.cpp
+    params_test.cpp
+  LINK_LIBRARIES babe_kv)
+target_include_directories(babe_kv_unit_batch PRIVATE "${PROJECT_SOURCE_DIR}/tests/support")
+
+babe_kv_add_test(babe_kv_unit_policies
+  LABEL unit
+  SOURCES
+    policies_sizing_test.cpp
+  LINK_LIBRARIES babe_kv_policies)
+
+# Every public header must compile on its own (and twice: include guards).
+# One generated translation unit per header; a compile error fails the build.
+file(GLOB_RECURSE BABE_KV_PUBLIC_HEADERS CONFIGURE_DEPENDS
+  RELATIVE "${PROJECT_SOURCE_DIR}/include"
+  "${PROJECT_SOURCE_DIR}/include/babe_kv/*.hpp")
+file(GLOB_RECURSE BABE_KV_POLICY_HEADERS CONFIGURE_DEPENDS
+  RELATIVE "${PROJECT_SOURCE_DIR}/policies/include"
+  "${PROJECT_SOURCE_DIR}/policies/include/babe_kv/*.hpp")
+set(BABE_KV_HEADER_CHECK_SOURCES "")
+foreach(header IN LISTS BABE_KV_PUBLIC_HEADERS BABE_KV_POLICY_HEADERS)
+  string(MAKE_C_IDENTIFIER "${header}" id)
+  set(src "${CMAKE_CURRENT_BINARY_DIR}/header_check/${id}.cpp")
+  file(CONFIGURE OUTPUT "${src}"
+    CONTENT "#include <${header}>\n#include <${header}>\n")
+  list(APPEND BABE_KV_HEADER_CHECK_SOURCES "${src}")
+endforeach()
+add_library(babe_kv_header_check OBJECT ${BABE_KV_HEADER_CHECK_SOURCES})
+babe_kv_set_warnings(babe_kv_header_check)
+target_link_libraries(babe_kv_header_check PRIVATE babe_kv babe_kv_policies)

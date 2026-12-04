@@ -9,14 +9,17 @@ milestone. Each row names the source in llama.cpp and the counterpart in
 
 | llama.cpp | babe_kv | Status |
 |---|---|---|
-| `llama_memory_i`, `llama_memory_context_i`, `llama_memory_status` | `memory_i`, `memory_context_i`, `memory_status` | planned (M3) |
+| `llama_memory_i`, `llama_memory_context_i`, `llama_memory_status` | `memory_i`, `memory_context_i`, `memory_status` | M2: `memory_i` subset; rest planned (M3) |
 | `llama_kv_cells` | `kv_cells` | planned (M3) |
 | `llama_kv_cache`, `slot_info`, `llama_kv_cache_context` | `kv_cache`, `kv_cache::slot_info`, `kv_cache_context` | planned (M3/M5) |
 | `llama_kv_cache_iswa` | `kv_cache_iswa` | planned (M8) |
 | `llama_memory_recurrent` | `memory_recurrent` | planned (M9) |
 | `llama_memory_hybrid` | `memory_hybrid` | planned (M10) |
-| `llama_batch`, `llama_ubatch`, `llama_batch_allocr` | `batch_view`, `ubatch`, `batch_allocr` | planned (M2) |
-| `llama_hparams` (layer part), `llama_cparams` (memory part) | `model_memory_spec`, `memory_params` | planned (M2) |
+| `llama_batch`, `llama_ubatch`, `llama_batch_allocr` (`src/llama-batch.{h,cpp}`) | `batch_view`, `ubatch`, `batch_allocr` (`init`, `split_simple`, `split_equal` incl. `n_keep_tail`, `split_seq`, `ubatch_reserve`, `get_out_ids` → `out_ids`) | implemented (M2), see S-09 to S-12, S-15 |
+| `llama_hparams` (layer part: `n_embd_k/v_gqa`, `swa_type`, `n_swa`, `is_swa`, `is_recurrent`, `n_embd_r/s`), `llama_cparams` (memory part) | `model_memory_spec`, `memory_params` | implemented (M2), see S-13, S-14 |
+| `llama_swa_type` (`src/llama-hparams.h`) | `swa_type` (same values) | implemented (M2) |
+| `n_ctx` / `n_ctx_seq` padding (`src/llama-context.cpp:395-410`) | `policies::kv_size_from_n_ctx` | implemented (M2), see S-17 |
+| `llama_memory_i::seq_pos_min/max` (as used by `llama_batch_allocr::init`) | `memory_i` (M2 subset: `info`, `seq_pos_min`, `seq_pos_max`) | partial (M2), completed in M3 |
 | `llama_model::create_memory` | `memory_registry::create` | planned (M6) |
 | `ggml_set_rows` in `cpy_k`/`cpy_v` (`ggml/src/ggml-cpu/ops.cpp:5631-5713`) | `ops::set_rows`, `ops::set_cols` (transposed V) | implemented (M1) |
 | `ggml_type` F32/F16/Q8_0 (`ggml/include/ggml.h:219-227`), `ggml_row_size` | `dtype`, `traits`, `row_bytes` | implemented (M1) |

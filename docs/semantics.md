@@ -113,6 +113,92 @@ Test: `AllTypes/ShiftRowsTest.ShiftsOnlyRowsWithDelta`.
 | Rationale | Decision D5: an evident llama.cpp bug is fixed, not reproduced. A shift must always rotate from the old to the new position. Consequence for the crosscheck: K data after `seq_div` + K-shift differs from llama.cpp and is excluded from the byte comparison. |
 | Test | to be added in M3 (`kv_cells` unit tests: shift after `pos_div` equals `new - old`; `seq_div` with `d <= 0` throws) |
 
+### S-09 Batch validation is stricter than `llama_batch_allocr::init` (M2)
+
+| Field | Content |
+|---|---|
+| Topic | `batch_allocr::init` |
+| llama.cpp | `llama_batch_allocr::init` (`src/llama-batch.cpp:49-590`) and `llama_batch_compat::init` (`:1623ff`): `n_tokens == 0` is a `GGML_ASSERT`; positions per sequence are a `std::set`, so **duplicate positions pass** (only gaps and decreasing positions are rejected); negative positions are not checked; a token's seq ids are an `std::unordered_set` (repeats collapse, order not kept); `n_seq_id < 1` or `seq_id == nullptr` with `n_seq_id > 1` read out of bounds; a token with several sequences in a non-unified cache passes `init` and fails later (`split_equal(…, sequential = true)` → `FAILED_PREPARE`, or a `GGML_ASSERT` in `find_slot` with `embd_all`) (llama-verification.md part 2, E1). |
+| babe_kv | Rejected with `error(invalid_batch)`: an empty batch; `n_seq_id[i] < 1`; `seq_id == nullptr` with `n_seq_id[i] != 1`; `seq_id[i] == nullptr`; a negative position; an automatic position beyond `INT32_MAX`; a **repeated position** of a sequence; a token with more than one sequence when the memory reports `info().n_stream > 1`. `n_seq_max` outside `[1, max_seq]` is `error(invalid_arg)`. Repeated seq ids of one token are dropped (as llama's set does), but the given order is kept, so `seq_id[i][0]` is the first id the engine passed. All llama.cpp rules are kept: seq id range, `Y = X + 1` only if `X = mem.seq_pos_max(s) >= 0`, no gaps, no decreasing positions, coupled sequences must not have diverged in the memory. |
+| Rationale | Invariant I6 (no duplicate `(seq, pos)` in a cache) needs duplicate-free batches; undefined behaviour and late asserts become early, documented errors. The stream rule is the plan's (4.4); since `seq_to_stream[s] = s` for non-unified caches, "same stream" means "one sequence". |
+| Test | `BatchAllocrValidation.*` (one test per rule), `BatchAllocr.RepeatedSeqIdsOfATokenAreDropped`, `BatchAllocr.AutoPositionOverflowIsRejected`, `BatchAllocr.AutoPositionsWithoutMemoryStartAtZeroPerFirstSequence` |
+
+### S-10 "Incompatible sequence sets" check of llama.cpp is not ported (M2)
+
+| Field | Content |
+|---|---|
+| Topic | `batch_allocr::init`, rule "disallow partial sequence sub-sets" |
+| llama.cpp | `src/llama-batch.cpp:553-585` intersects, per sequence, the sequence sets of all its tokens (`cur_seq_set[seq_id] &= seq_set[i]`) and rejects the batch if the intersection becomes empty. Every token of `seq_id` contains `seq_id` itself, so the intersection always contains it and the check **can never fire**; the example in the source comment (`{0,1}`, `{0,1}`, `{1,2}`) is accepted. |
+| babe_kv | Not ported. Such batches are accepted, exactly as llama.cpp accepts them; the splits handle them (see S-12). |
+| Rationale | Fidelity to the observable behaviour (D4); dead code is not reproduced. The decreasing-position part of the same llama.cpp loop is ported. |
+| Test | `BatchAllocrValidation.DifferingSequenceSetsAreAcceptedLikeLlama` |
+
+### S-11 `split_equal` takes at most `n_ubatch` sequence sets (M2)
+
+| Field | Content |
+|---|---|
+| Topic | `batch_allocr::split_equal` |
+| llama.cpp | The selection loop breaks only when `cur_seq_set.size() > n_ubatch` (`src/llama-batch.cpp:757-761`), so `n_ubatch + 1` sets can be chosen and the first expansion round then yields a ubatch of `n_ubatch + 1` tokens (llama-verification.md part 2, E3). Reachable with more disjoint sequence sets in a batch than `n_ubatch`. |
+| babe_kv | The loop stops at `n_ubatch` sets; every ubatch has at most `n_ubatch` tokens. |
+| Rationale | Evident off-by-one (D5); `init_batch` callers rely on `n_tokens <= n_ubatch` (SWA cache size, `init_full`). |
+| Test | `BatchAllocrSplit.EqualHasAtMostNUbatchSets`, `BatchAllocrSplit.RandomBatchesAllSplits` |
+
+### S-12 `split_equal` / `split_seq` keep the position order of every sequence (M2)
+
+| Field | Content |
+|---|---|
+| Topic | `batch_allocr::split_equal` (non-sequential) and `split_seq` with tokens that belong to several sequences |
+| llama.cpp | `split_equal` (`src/llama-batch.cpp:724-893`) picks disjoint sequence sets and then takes the tokens of each set in order, ignoring tokens of *partially overlapping* sets in between. Example `t0 {0} p0, t1 {0,1} p1, t2 {0} p2`: ubatch 1 = `[t0, t2]`, ubatch 2 = `[t1]`, so sequence 0 receives position 2 before position 1 (the KV of position 2 is computed without position 1). Likewise a later set may be picked although an earlier skipped token shares a sequence with it, and `split_seq` (`:895-935`) appends a subset token behind a skipped token that shares a sequence with it. Reachable where llama.cpp uses these splits with coupled sequences: unified iSWA attempt 2 (`split_equal(…, false)`), unified hybrid, `embd_all`. |
+| babe_kv | A set is not chosen if it partially overlaps the set of an earlier skipped (unused) token, and a chosen set is expanded only up to the first unused token whose set partially overlaps it. `split_seq` does not take a token that shares a sequence with a token it skipped. Without tokens in several sequences (every set has one sequence) nothing changes: the result equals llama.cpp's. |
+| Rationale | Evident bug (D5): the plan requires "splits preserve per-sequence order" (13.2); a cache would otherwise store positions out of order and attend without the missing position. |
+| Test | `BatchAllocrSplit.EqualKeepsSequenceOrderWithPartiallyOverlappingSets`, `BatchAllocrSplit.SeqKeepsSequenceOrderWithPartiallyOverlappingSets`, `BatchAllocrSplit.RandomBatchesAllSplits` |
+
+### S-13 Pure-SWA models are classified as `attention` (M2; behaviour in M3/M8)
+
+| Field | Content |
+|---|---|
+| Topic | `model_memory_spec::classify()` rule 5 when every attention layer is `attn_swa` |
+| llama.cpp | `create_memory` (`src/llama-model.cpp:3558-3606`) builds `llama_kv_cache_iswa` for every model with `swa_type != NONE`; with only SWA layers the base child has no layers but still tracks cells. The SWA child has `min(kv_size, n_swa·k + n_ubatch)` (padded) cells, so `get_can_shift`, `seq_pos_min` and `failed_prepare` thresholds differ from a full-size cache (llama-verification.md part 2, A7). |
+| babe_kv | `classify()` returns `attention`: a single `kv_cache` with `kv_size` cells and the SWA mask. It behaves like llama.cpp's iSWA with `swa_full = true`. `estimate_bytes` accordingly counts `kv_size` cells for every layer. |
+| Rationale | Plan decision (4.3 rule 5, review "pure SWA models run through a single kv_cache"); no empty base child. The differences (`can_shift`, earlier pruning of `seq_pos_min`, size) are deliberate and will be tested with the cache in M3/M8. |
+| Test | `ModelSpecClassify.PureSwaIsAttention`, `ModelSpecEstimate.PureSwaUsesKvSizeForEveryLayer` |
+
+### S-14 q8_0 requires the head dimension to be a multiple of 32 (M2)
+
+| Field | Content |
+|---|---|
+| Topic | `memory_params::validate` with `type_k` or `type_v == q8_0` |
+| llama.cpp | With flash attention and a quantized K/V cache, `n_embd_head_{k,v} % blck_size == 0` is required for all layers (`src/llama-context.cpp:4585-4592`); quantized V always needs flash attention (llama-verification.md part 1, 3.7). |
+| babe_kv | `head_dim_k % 32 == 0` (q8_0 K) and `head_dim_v % 32 == 0` (q8_0 V) for every attention layer, otherwise `error(invalid_arg)`. **Corrected plan expectation:** plan 10.1 asked for `n_embd_{k,v}_gqa % 32 == 0`, which is weaker (e.g. 2 heads × 16 = 32 passes) and would let q8_0 blocks straddle heads in the `get_k` view `{head_dim, n_head_kv, n_kv}`. |
+| Rationale | Verified fact (D4) and the per-head view of the plan. |
+| Test | `ParamsValidate.Q8_0NeedsHeadDimMultipleOf32` |
+
+### S-15 `ubatch_reserve` fills every field (M2)
+
+| Field | Content |
+|---|---|
+| Topic | `batch_allocr::ubatch_reserve(n_seq_tokens, n_seqs)` |
+| llama.cpp | `src/llama-batch.cpp:592-643`: clears the allocator, sets `n_tokens = n_seq_tokens·n_seqs`, `equal_seqs`, `seq_id_unq = [0, n_seqs)`, `seq_idx[s] = s`; `pos` and `output` are zero, `n_seq_id`/`seq_id` are left 0/`nullptr` for the caller to fill (llama-verification.md part 2, E4). |
+| babe_kv | Same shape and the same clearing of the allocator, but every field is defined: token `i` belongs to sequence `i / n_seq_tokens` (`n_seq_id = 1`), has position `i % n_seq_tokens`, `output = 0` and `batch_idx = i`. Invalid counts (`0`, `n_seqs > max_seq`, product overflow) throw `error(invalid_arg)`. |
+| Rationale | ubatch spans are read-only for consumers; a reservation ubatch must be valid as it is (set-major, rectangular). |
+| Test | `BatchAllocrReserve.Shape`, `BatchAllocrReserve.InvalidArguments` |
+
 ## Corrected plan expectations
 
-No entries yet (M1).
+### S-16 Batch validation rules of plan 4.4 (M2)
+
+| Field | Content |
+|---|---|
+| Topic | Plan 4.4, "Validation in `init`" |
+| llama.cpp | Verified rules (llama-verification.md part 2, E1). |
+| babe_kv | Corrected list: (1) seq ids in `[0, n_seq_max)`; (2) the first position of a sequence must be `mem.seq_pos_max(s) + 1` **only if the memory holds the sequence** (`X >= 0`), an empty sequence may start anywhere; (3) positions per sequence are gap-free and strictly increasing in batch order (duplicates rejected, S-09); (4) **coupled sequences** (a token carries `{s0, s1, …}`) must have identical `seq_pos_min`/`seq_pos_max` in the memory; (5) non-unified: one sequence per token (babe, S-09); (6) `n_pos_per_token > 1` is rejected by `memory_params::validate` (`error(unsupported)`), the batch has one position per token. The plan's text ("the first position is always `seq_pos_max + 1`") would forbid starting a sequence at a position > 0, which llama.cpp allows. |
+| Test | `BatchAllocrValidation.EmptySequenceMayStartAnywhere`, `BatchAllocrValidation.CoupledSequencesMustNotHaveDiverged` |
+
+### S-17 `kv_size_from_n_ctx` pads like llama.cpp (M2)
+
+| Field | Content |
+|---|---|
+| Topic | `policies::kv_size_from_n_ctx(n_ctx, n_seq_max, unified, pad = 256)` |
+| llama.cpp | `src/llama-context.cpp:395-410`: `n_ctx = GGML_PAD(n_ctx, 256)`; unified `n_ctx_seq = n_ctx`, otherwise `n_ctx_seq = GGML_PAD(n_ctx / n_seq_max, 256)` (llama-verification.md part 1, 3.8; part 3, 15). |
+| babe_kv | Plan 10.2 had `unified ? n_ctx : n_ctx / n_seq_max`. The helper now takes a `pad` parameter with llama.cpp's 256 as the default (`policies::llama_n_ctx_pad`); `pad = 1` gives the plan formula. Board values (`n_ctx` 4096/8192, 1 or 2 sequences) are identical for both; e.g. `(4096, 3, false)` gives 1536 with the default and 1365 with `pad = 1`. A result of 0 cells is `error(invalid_arg)` (llama.cpp throws as well). |
+| Test | `KvSizeFromNCtx.*` |
