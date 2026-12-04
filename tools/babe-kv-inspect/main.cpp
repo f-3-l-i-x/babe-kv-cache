@@ -188,7 +188,7 @@ int main(int argc, char** argv) {
     for (const std::string& path : states) {
       std::cout << "\n";
       const model_memory_spec spec = sb.spec();
-      const memory_params params = sb.params();
+      const memory_params& params = sb.params();
       states_ok = print_state(path, sb.given() ? &spec : nullptr, sb.given() ? &params : nullptr) &&
                   states_ok;
     }

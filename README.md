@@ -20,11 +20,11 @@ through a stable C ABI v1.
 
 ## Status
 
-Milestones **M0 to M6** are done: scaffold and CI, core types and numerics,
-batch allocator, the standard KV cache (metadata and tensor data), the
-testkit with the property tests, a toy transformer that checks decoding
-through the cache against a cache-free reference, and the plugin
-architecture of M6:
+Milestones **M0 to M6** and the state I/O of **M7** are done: scaffold and
+CI, core types and numerics, batch allocator, the standard KV cache
+(metadata and tensor data), the testkit with the property tests, a toy
+transformer that checks decoding through the cache against a cache-free
+reference, the plugin architecture of M6 and the state I/O of M7:
 
 - the memory registry, the plugin C ABI v1 with the SDK and
   `babe_kv_add_plugin()`, the `dlopen` loader and the loopback plugin (the
@@ -33,10 +33,17 @@ architecture of M6:
   only, and negative / ABI-compatibility test plugins (`plugins/bad`);
 - the host C facade `babe_kv_host.h` (also as `libbabe_kv_host.so`) with
   Python tests through `ctypes`;
-- the conformance suite C-01..C-14 (C-10 follows with the state format in
-  M7) and the tools `babe-kv-inspect` and `babe-kv-conformance`.
+- the conformance suite C-01..C-14 and the tools `babe-kv-inspect` and
+  `babe-kv-conformance`;
+- state I/O of the KV cache (M7): `state_write` / `state_read` with
+  llama.cpp's payload layout, whole memory or one sequence (also into
+  another sequence), atomic reads, and the host envelope `save_state` /
+  `load_state` (model fingerprint, params digest, CRC-32) used by the C
+  facade; the format is described in
+  [`docs/state-format.md`](docs/state-format.md) and frozen by the golden
+  file `tests/data/state_v1.bin`.
 
-The order of the remaining milestones (M7 to M11, v0.1 scope) is described
+The order of the remaining milestones (rest of M7 to M11, v0.1 scope) is described
 in [`docs/plan.md`](docs/plan.md), section 15.
 
 ## Build

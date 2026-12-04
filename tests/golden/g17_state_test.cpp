@@ -145,10 +145,12 @@ TEST(G17State, TheGoldenFileLoads) {
     for (uint32_t cell = 0; cell < 4; ++cell) {
       for (uint32_t d = 0; d < 4; ++d) {
         uint16_t h = 0;
-        std::memcpy(&h, static_cast<const std::byte*>(k.data) + cell * k.nb[1] + d * 2, 2);
+        std::memcpy(
+            &h, static_cast<const std::byte*>(k.data) + size_t{cell} * k.nb[1] + size_t{d} * 2, 2);
         EXPECT_EQ(fp16_to_fp32(h), k_val(il, cell, d));
         float x = 0;
-        std::memcpy(&x, static_cast<const std::byte*>(v.data) + cell * v.nb[1] + d * 4, 4);
+        std::memcpy(
+            &x, static_cast<const std::byte*>(v.data) + size_t{cell} * v.nb[1] + size_t{d} * 4, 4);
         EXPECT_EQ(x, v_val(il, cell, d));
       }
     }

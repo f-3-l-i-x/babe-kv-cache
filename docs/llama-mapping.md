@@ -11,7 +11,7 @@ milestone. Each row names the source in llama.cpp and the counterpart in
 |---|---|---|
 | `llama_memory_i`, `llama_memory_context_i`, `llama_memory_status` (+ `_combine`, `_is_fail`) | `memory_i`, `memory_context_i`, `attn_context_i`, `recr_context_i`, `memory_status` (`combine`, `is_fail`), `detail::composable_i` | implemented (M3) |
 | `llama_kv_cells` (`src/llama-kv-cells.h`) | `kv_cells`, `seq_set` | implemented (M3), see S-08, S-24, S-25 |
-| `llama_kv_cache`, `slot_info`, `llama_kv_cache_context` (`src/llama-kv-cache.{h,cpp}`) | `kv_cache`, `kv_cache::slot_info`, `kv_cache_context` | metadata implemented (M3: `find_slot`, `apply_ubatch`, `prepare`, `seq_*`, mask, `init_*`, `update`), data path implemented (M5: `cpy_k`/`cpy_v`/`get_k`/`get_v`, immediate stream copies), state M7; see S-18 to S-27, S-33 |
+| `llama_kv_cache`, `slot_info`, `llama_kv_cache_context` (`src/llama-kv-cache.{h,cpp}`) | `kv_cache`, `kv_cache::slot_info`, `kv_cache_context` | metadata implemented (M3: `find_slot`, `apply_ubatch`, `prepare`, `seq_*`, mask, `init_*`, `update`), data path implemented (M5: `cpy_k`/`cpy_v`/`get_k`/`get_v`, immediate stream copies), state I/O implemented (M7: `state_write`/`state_read`, payload `babe.kv.1` = llama.cpp's layout, atomic read); see S-18 to S-27, S-33, S-44, S-45 |
 | `llama_hparams::is_masked_swa` (`src/llama-hparams.h:569-603`) | `kv_cache::is_masked_swa` | implemented (M3) |
 | `llama_kv_cache_iswa` | `kv_cache_iswa` | planned (M8) |
 | `llama_memory_recurrent` | `memory_recurrent` | planned (M9) |
@@ -29,7 +29,8 @@ milestone. Each row names the source in llama.cpp and the counterpart in
 | `LLAMA_MAX_SEQ` (`src/llama-cparams.h:8`) | `max_seq` | implemented (M1) |
 | `ggml_rope_ext` NORM/NEOX (`ggml/src/ggml-cpu/ops.cpp:6318-6600`) | `ref::rope_f32`, `ref::rope_shift_rows` | implemented (M1, reference), see S-04 |
 | K-shift graph with `ggml_rope_ext` (`llama_kv_cache::update`, `set_input_k_shift`) | `shift_fn`, `kv_cache::update` (M3), reference rotation in `babe_kv_ref` | `update` implemented (M3), `rope_shift_rows` as `shift_fn` in M7 |
-| `llama_io_write_i`/`llama_io_read_i`, `LLAMA_STATE_SEQ_FLAGS_*PARTIAL_ONLY` | `io_write_i`/`io_read_i` (`buffer_writer`, `buffer_reader`, `counting_writer`), `state_partial_only` | interfaces implemented (M3), state format M7 |
+| `llama_io_write_i`/`llama_io_read_i`, `LLAMA_STATE_SEQ_FLAGS_*PARTIAL_ONLY` | `io_write_i`/`io_read_i` (`buffer_writer`, `buffer_reader`, `file_writer`, `file_reader`, `counting_writer`), `state_partial_only` | implemented (M3, files and `commit_point` M7) |
+| `llama_state_seq_get_data` / `llama_state_seq_set_data` (`src/llama-context.cpp`, magic + seq id around the cache payload) | `save_state` / `load_state` (`state.hpp`): babe's own envelope with fingerprint, params digest and CRC-32 | implemented (M7), `state-format.md`, S-45 |
 
 ## Verified facts
 

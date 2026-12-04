@@ -18,6 +18,7 @@ struct fault_case {
   const char* name;
   bool unified;
   bool swa;
+  bool state;  // generate state roundtrips and checkpoints
 };
 
 // Readable parameter in test listings (gtest would print the raw bytes).
@@ -34,6 +35,10 @@ TEST_P(PropHarness, DetectsOracleFaultAndShrinks) {
   spec.n_cases = 300;          // fixed: independent of BABE_KV_PROP_ITERS
   spec.seed = 0x5EED'0004ULL;  // fixed: independent of BABE_KV_SEED
   spec.gen.n_ops = 60;
+  if (fc.state) {
+    spec.gen.w_state = 8;
+    spec.gen.w_ckpt = 8;
+  }
   spec.run.fault = fc.fault;
   spec.make_config = [fc](rng& r) {
     kv_case_config c;
@@ -62,18 +67,22 @@ TEST_P(PropHarness, DetectsOracleFaultAndShrinks) {
 
 INSTANTIATE_TEST_SUITE_P(
     Faults, PropHarness,
-    ::testing::Values(fault_case{shadow_fault::no_head_jump_back, "NoHeadJumpBack", true, false},
-                      fault_case{shadow_fault::keep_all_streams, "KeepAllStreams", false, false},
-                      fault_case{shadow_fault::no_swa_purge, "NoSwaPurge", true, true},
-                      fault_case{shadow_fault::seq_cp_no_rm, "SeqCpNoRm", true, false},
-                      fault_case{shadow_fault::no_stream_data_copy, "NoStreamDataCopy", false,
-                                 false},
-                      fault_case{shadow_fault::rm_zeroes_data, "RmZeroesData", true, false},
-                      // the oracle's own split (not batch_allocr's) must be
-                      // compared: split_simple (one stream) and split_equal /
-                      // split_seq (several streams)
-                      fault_case{shadow_fault::split_short, "SplitShortUnified", true, false},
-                      fault_case{shadow_fault::split_short, "SplitShortMultiStream", false, false}),
+    ::testing::Values(
+        fault_case{shadow_fault::no_head_jump_back, "NoHeadJumpBack", true, false, false},
+        fault_case{shadow_fault::keep_all_streams, "KeepAllStreams", false, false, false},
+        fault_case{shadow_fault::no_swa_purge, "NoSwaPurge", true, true, false},
+        fault_case{shadow_fault::seq_cp_no_rm, "SeqCpNoRm", true, false, false},
+        fault_case{shadow_fault::no_stream_data_copy, "NoStreamDataCopy", false, false, false},
+        fault_case{shadow_fault::rm_zeroes_data, "RmZeroesData", true, false, false},
+        // the oracle's own split (not batch_allocr's) must be
+        // compared: split_simple (one stream) and split_equal /
+        // split_seq (several streams)
+        fault_case{shadow_fault::split_short, "SplitShortUnified", true, false, false},
+        fault_case{shadow_fault::split_short, "SplitShortMultiStream", false, false, false},
+        // state I/O (M7): the window filter of sequence states and
+        // the clearing of the target before a sequence is read
+        fault_case{shadow_fault::state_no_window, "StateNoWindow", true, true, true},
+        fault_case{shadow_fault::load_keeps_target, "LoadKeepsTarget", false, false, true}),
     [](const ::testing::TestParamInfo<fault_case>& p) { return p.param.name; });
 
 }  // namespace

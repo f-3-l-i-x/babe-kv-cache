@@ -71,6 +71,8 @@ enum class shadow_fault : uint8_t {
   no_stream_data_copy,  // seq_cp across streams copies the metadata but not the K/V data
   rm_zeroes_data,       // seq_rm zeroes the K/V data of the cells it empties
   split_short,          // the reference split uses n_ubatch - 1 (n_ubatch > 1)
+  state_no_window,      // a sequence state also keeps SWA-masked cells
+  load_keeps_target,    // reading a sequence state does not clear the target first
 };
 
 /// Element d (of n_embd_{k,v}_gqa) of the K (is_v = false) or V row that the

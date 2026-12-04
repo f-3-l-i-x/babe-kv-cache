@@ -56,7 +56,7 @@ TEST(KvState, PayloadLayoutFollowsLlamaCpp) {
   const std::vector<std::byte> p = write_payload(kv);
   // n_stream, cell_count, 3 x (pos, n_seq_id, seq), v_trans, n_layer,
   // n_rot_k, n_rot_v, k_type, k_row (u64), rows, v_type, v_row (u64), rows
-  const size_t row = 64 * 4;
+  const size_t row = size_t{64} * 4;
   ASSERT_EQ(p.size(), 4 + 4 + 3 * 12 + 16 + (4 + 8 + 3 * row) + (4 + 8 + 3 * row));
   EXPECT_EQ(u32_at(p, 0), 1u);
   EXPECT_EQ(u32_at(p, 4), 3u);
@@ -89,9 +89,9 @@ TEST(KvState, TransposedVWritesTheLayerWidthNotThePaddedMaximum) {  // S-35
   EXPECT_EQ(u32_at(p, v0), 1u);       // f16
   EXPECT_EQ(u32_at(p, v0 + 4), 2u);   // element size
   EXPECT_EQ(u32_at(p, v0 + 8), 64u);  // n_embd_v_gqa(0)
-  const size_t v1 = v0 + 12 + 64 * 2 * 2;
+  const size_t v1 = v0 + 12 + size_t{64} * 2 * 2;
   EXPECT_EQ(u32_at(p, v1 + 8), 32u);  // n_embd_v_gqa(1)
-  EXPECT_EQ(p.size(), v1 + 12 + 32 * 2 * 2);
+  EXPECT_EQ(p.size(), v1 + 12 + size_t{32} * 2 * 2);
 }
 
 // --- roundtrips -------------------------------------------------------------------

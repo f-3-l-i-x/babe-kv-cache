@@ -273,7 +273,11 @@ typedef struct babe_kv_splitter {
 #define BABE_KV_SPLITTER_V1_0_SIZE BABE_KV_SIZE_THROUGH(babe_kv_splitter, n_used)
 
 /* Byte stream of state_write / state_read. write appends n bytes, read reads
- * exactly n bytes; both return BABE_KV_OK or a negative status. */
+ * exactly n bytes; both return BABE_KV_OK or a negative status. A read of 0
+ * bytes with dst == NULL is the commit point of state_read: the plugin has
+ * read and checked its whole payload and is about to change the memory; a
+ * negative status (e.g. a damaged envelope) means it must not (docs/abi.md
+ * "State I/O"). */
 typedef struct babe_kv_io {
   uint32_t struct_size;
   uint32_t reserved;

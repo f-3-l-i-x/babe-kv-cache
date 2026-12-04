@@ -79,7 +79,9 @@ typedef struct babe_kv_memory_vtbl {
   babe_kv_status (*init_update)(babe_kv_memory* m, const babe_kv_shift_cb* shift, uint32_t optimize,
                                 babe_kv_mctx** out, babe_kv_error* err);
   uint32_t (*get_can_shift)(const babe_kv_memory* m);
-  /* BABE_KV_CAP_STATE_IO (both); seq -1 = all, flags BABE_KV_STATE_* */
+  /* BABE_KV_CAP_STATE_IO (both); seq -1 = all, flags BABE_KV_STATE_*.
+   * state_read is atomic: read everything, announce the commit point
+   * (io->read(io->user, NULL, 0)), then change the memory. */
   babe_kv_status (*state_write)(const babe_kv_memory* m, const babe_kv_io* io, babe_kv_seq_id seq,
                                 uint32_t flags, babe_kv_error* err);
   babe_kv_status (*state_read)(babe_kv_memory* m, const babe_kv_io* io, babe_kv_seq_id seq,

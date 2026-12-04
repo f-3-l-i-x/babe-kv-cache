@@ -570,7 +570,9 @@ errc shadow_kv::save_state(seq_id_t seq, bool partial, shadow_state& out) const 
   for (uint32_t i = 0; i < size(); ++i) {
     const shadow_cell& c = cells_[st][i];
     // the window of the last position (no +1, unlike the reuse rule)
-    if (!c.empty() && c.has(seq) && !swa_masked(cfg_.swa, cfg_.n_swa, c.pos, last)) {
+    const bool masked =
+        fault_ != shadow_fault::state_no_window && swa_masked(cfg_.swa, cfg_.n_swa, c.pos, last);
+    if (!c.empty() && c.has(seq) && !masked) {
       cells.push_back({c.pos, {seq}, data_[st][i]});
     }
   }
@@ -605,7 +607,9 @@ errc shadow_kv::load_state(const shadow_state& st, seq_id_t dst) {
     return errc::ok;
   }
   shadow_kv trial = *this;
-  trial.seq_rm(dst, -1, -1);
+  if (fault_ != shadow_fault::load_keeps_target) {
+    trial.seq_rm(dst, -1, -1);
+  }
   const std::vector<shadow_state::cell> cells =
       st.streams.empty() ? std::vector<shadow_state::cell>{} : st.streams.front();
   if (!cells.empty()) {

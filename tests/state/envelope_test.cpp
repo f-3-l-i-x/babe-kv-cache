@@ -164,7 +164,7 @@ TEST(StateEnvelope, MismatchesAreFoundBeforeThePayload) {  // P-STATE
   };
   // another model (fingerprint)
   model_memory_spec spec2 = spec;
-  spec2.rope->freq_base = 500000.0F;
+  spec2.rope = rope_spec{32, 0, 500000.0F, 1.0F};
   kv_cache m2(spec2, params);
   EXPECT_EQ(load_into(m2, spec2, params, whole, -1, state_all), errc::state_mismatch);
   // another K type
