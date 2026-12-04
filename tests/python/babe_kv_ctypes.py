@@ -37,6 +37,7 @@ WHICH_V = 1
 KIND_ATTENTION = 0
 KIND_ATTENTION_SWA = 1
 CAP_ATTN_FULL = 1
+CAP_RECURRENT = 4
 
 
 class Error(ctypes.Structure):

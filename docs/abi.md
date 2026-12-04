@@ -258,8 +258,17 @@ BABE_KV_DEFINE_PLUGINS(babe::kv::sdk::descriptor<paged_def>())
 
 `plugins/loopback` exports babe's own memories through the SDK as
 `babe.loopback.*` with the built-ins' `state_format_id`; M6 provides
-`babe.loopback.kv`, M8 `babe.loopback.kv_iswa` (format `babe.kv_iswa.1`);
-`recurrent` and `hybrid` join with M9-M10.
+`babe.loopback.kv`, M8 `babe.loopback.kv_iswa` (format `babe.kv_iswa.1`),
+M9 `babe.loopback.recurrent` (format `babe.recurrent.1`, caps
+`RECURRENT | SEQ_CP | SHIFT | STATE_IO | SEQ_ADD | COMPOSABLE`); `hybrid`
+joins with M10. The recurrent memory needed no ABI change: the context
+hooks `has_recr_layer`, `recr_cell` (cell and copy source of a sequence of
+the ubatch, -1 = zeroed) and `get_rs` (`BABE_KV_WHICH_R` / `_S`, the whole
+`[n_embd, size]` f32 tensor) are part of v1.0 since M6, and a memory without
+attention layers leaves the attention hooks NULL.
+`LoopbackRecurrent.DirectInProcessAndDlopenAgree` and
+`LoopbackRecurrent.StatesMoveBetweenAllPaths` compare a scripted recurrent
+session and its states on the three paths.
 `Loopback.DirectInProcessAndDlopenAgree` runs generated operation sequences
 on the built-in, the in-process ABI and the `dlopen` path and compares every
 observable result (status, ubatches, cells, masks, K/V bytes via

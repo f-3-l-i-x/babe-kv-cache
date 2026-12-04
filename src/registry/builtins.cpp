@@ -2,6 +2,7 @@
 #include <babe_kv/kv_cache.hpp>
 #include <babe_kv/kv_cache_iswa.hpp>
 #include <babe_kv/memory.hpp>
+#include <babe_kv/memory_recurrent.hpp>
 #include <babe_kv/model_spec.hpp>
 #include <babe_kv/params.hpp>
 #include <babe_kv/registry.hpp>
@@ -36,6 +37,21 @@ bool kv_iswa_supports(const model_memory_spec& spec, const memory_params& /*para
   if (kind != memory_kind::attention_swa) {
     if (why != nullptr) {
       *why = "kv_iswa holds models of memory class attention_swa only (this model is " +
+             std::string(to_string(kind)) + ")";
+    }
+    return false;
+  }
+  return true;
+}
+
+// recurrent: one memory_recurrent for models whose layers are all recurrent
+// (memory class recurrent, plan section 8).
+bool recurrent_supports(const model_memory_spec& spec, const memory_params& /*params*/,
+                        std::string* why) {
+  const memory_kind kind = spec.classify();
+  if (kind != memory_kind::recurrent) {
+    if (why != nullptr) {
+      *why = "recurrent holds models of memory class recurrent only (this model is " +
              std::string(to_string(kind)) + ")";
     }
     return false;
@@ -79,6 +95,20 @@ void register_builtins(memory_registry& reg) {
     return std::make_unique<kv_cache_iswa>(spec, params);
   };
   reg.add(std::move(iswa));
+
+  memory_factory recr;
+  recr.name = "recurrent";
+  recr.version = "0.1.0";
+  recr.description = "recurrent state memory (llama_memory_recurrent)";
+  recr.caps = cap_recurrent | cap_seq_cp | cap_shift | cap_state_io | cap_seq_add | cap_composable;
+  recr.origin = "builtin";
+  recr.state_format_id = "babe.recurrent.1";
+  recr.supports = &recurrent_supports;
+  recr.create = [](const model_memory_spec& spec,
+                   const memory_params& params) -> std::unique_ptr<memory_i> {
+    return std::make_unique<memory_recurrent>(spec, params);
+  };
+  reg.add(std::move(recr));
 }
 
 }  // namespace babe::kv

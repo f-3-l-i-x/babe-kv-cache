@@ -186,7 +186,41 @@ reproduce them byte for byte (`G17StateIswa.*`).
 
 ### `recurrent`
 
-Follows with M9 (plan 8).
+`state_format_id` `"babe.recurrent.1"` (built-in `recurrent` and
+`babe.loopback.recurrent`); the envelope names memory kind `recurrent`. The
+layout of `llama_memory_recurrent::state_write` at 32da68d (llama-verification.md
+part 2, B11):
+
+```
+u32 cell_count
+per cell, in ascending cell index:
+  i32 pos, u32 n_seq_id, i32 seq_id x n_seq_id     (n_seq_id = 0 in a sequence state)
+u32 s_trans (0), u32 n_layer (every layer of the model, also those without memory)
+per recurrent layer (ascending global index):
+  i32 r_type (0 = f32), u64 r_row_size = 4 * n_embd_r(il), the r rows of the cells
+per recurrent layer:
+  i32 s_type (0 = f32), u64 s_row_size = 4 * n_embd_s(il), the s rows of the cells
+```
+
+Which cells: the whole memory (`seq = -1`) writes every occupied cell with
+all its sequence ids (ascending); a cell shared by several sequences (after
+`seq_cp`) is written once. A sequence writes the cell of its state (0 or 1
+cells) without ids. The data header is written also for `cell_count == 0`.
+`state_partial_only` is the full state: the recurrent state is the part a
+checkpoint needs (the plan's "partial == full").
+
+Reading a **whole state** clears the memory and the tensors (llama.cpp's
+`clear(true)`), places the cells at `0..cell_count-1` with their ids, rebuilds
+the tails and sets the head to 0. Every cell needs 1..`n_seq_max` distinct
+ids in `[0, n_seq_max)`, and no sequence may appear in two cells. Reading a
+**sequence state** into `seq` accepts at most one cell: the target's state is
+dropped (also for an empty state), and the cell is placed like a ubatch of one
+token of `seq` (the next empty cell from the head). Errors (S-67):
+`state_format` (malformed: positions outside `[0, max_pos]`, ids, two cells in
+a sequence state), `state_mismatch` (`s_trans`, layer count, r/s type or row
+size), `no_slot` (`cell_count > size`). Every failure leaves the memory
+unchanged (staged read, S-44); a composite can stage it
+(`composable_i::stage_state_read`).
 
 ### `hybrid`
 
@@ -203,7 +237,8 @@ fewer bytes than were written; the CRC detects damage that still parses.
 `flags = 1` saves only the part that a checkpoint needs: the SWA cache of an
 iSWA memory, the recurrent part of a hybrid memory (llama.cpp
 `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY`). A plain `kv` cache without a window
-has no such part: its partial payload is empty. A partial state can only be
+has no such part: its partial payload is empty. For `recurrent` the partial
+payload is the full payload. A partial state can only be
 read with the same flag (`state_mismatch` otherwise).
 
 ## Compatibility and `state_format_id`

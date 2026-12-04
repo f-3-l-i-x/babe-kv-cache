@@ -49,7 +49,7 @@ def test_registry_lists_builtins_and_plugins(lib, loopback_path):
     n = ctypes.c_uint32()
     bk.check(lib, lib.babe_kv_registry_load_plugin(reg, loopback_path, ctypes.byref(n),
                                                    ctypes.byref(err)), err)
-    assert n.value == 2  # babe.loopback.kv and babe.loopback.kv_iswa
+    assert n.value == 3  # babe.loopback.kv, babe.loopback.kv_iswa, babe.loopback.recurrent
     names = []
     for i in range(lib.babe_kv_registry_count(reg)):
         fi = bk.FactoryInfo()
@@ -57,12 +57,15 @@ def test_registry_lists_builtins_and_plugins(lib, loopback_path):
         bk.check(lib, lib.babe_kv_registry_info(reg, i, ctypes.byref(fi), ctypes.byref(err)),
                  err)
         names.append((fi.name.decode(), fi.origin.decode()))
-        assert fi.caps & bk.CAP_ATTN_FULL
+        recurrent = fi.name.decode().endswith("recurrent")
+        assert fi.caps & (bk.CAP_RECURRENT if recurrent else bk.CAP_ATTN_FULL)
     lib.babe_kv_registry_destroy(reg)
     assert names[0] == ("kv", "builtin")
     assert names[1] == ("kv_iswa", "builtin")
-    assert names[2][0] == "babe.loopback.kv" and names[2][1].endswith(".so")
-    assert names[3][0] == "babe.loopback.kv_iswa" and names[3][1].endswith(".so")
+    assert names[2] == ("recurrent", "builtin")
+    assert names[3][0] == "babe.loopback.kv" and names[3][1].endswith(".so")
+    assert names[4][0] == "babe.loopback.kv_iswa" and names[4][1].endswith(".so")
+    assert names[5][0] == "babe.loopback.recurrent" and names[5][1].endswith(".so")
 
 
 def test_board_size_estimate(lib):

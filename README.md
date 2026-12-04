@@ -63,7 +63,16 @@ of M8:
   golden state files, with the engine policies (checkpoints of the window,
   context shift with `swa_full`, rollback) and the conformance suite.
 
-The order of the remaining milestones (M9 to M11, v0.1 scope) is described
+M9 part A adds the recurrent memory `recurrent` (`memory_recurrent`, as
+`llama_memory_recurrent`): one state per sequence in f32 r/s rows,
+llama.cpp's slot search with the reorder into a contiguous block,
+copy-on-write after `seq_cp` and zeroing of new states done by `apply()`,
+the verified `seq_rm` rule (with `seq_rm(-1, ...)` all-or-nothing, decision
+D3), atomic state I/O with llama.cpp's payload layout, selected for models
+whose layers are all recurrent, also through the loopback plugin and the C
+facade.
+
+The order of the remaining milestones (M9 part B to M11, v0.1 scope) is described
 in [`docs/plan.md`](docs/plan.md), section 15.
 
 ## Build

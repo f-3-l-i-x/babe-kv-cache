@@ -6,6 +6,7 @@
 #include <babe_kv/io.hpp>
 #include <babe_kv/kv_cache.hpp>
 #include <babe_kv/memory.hpp>
+#include <babe_kv/memory_recurrent.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -660,6 +661,8 @@ void composite_context::set_epoch(batch_allocr::epoch_token epoch) noexcept {
   for (const memory_context_ptr& c : children_) {
     if (auto* kc = dynamic_cast<kv_cache_context*>(c.get()); kc != nullptr) {
       kc->set_epoch(epoch);
+    } else if (auto* rc = dynamic_cast<memory_recurrent_context*>(c.get()); rc != nullptr) {
+      rc->set_epoch(epoch);
     } else if (auto* cc = dynamic_cast<composite_context*>(c.get()); cc != nullptr) {
       cc->set_epoch(epoch);
     }

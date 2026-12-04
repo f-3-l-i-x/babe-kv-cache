@@ -35,6 +35,7 @@ babe_kv_add_test(babe_kv_unit_kv
     kv_cells_test.cpp
     kv_data_test.cpp
     kv_iswa_test.cpp
+    recurrent_test.cpp
   LINK_LIBRARIES babe_kv)
 target_include_directories(babe_kv_unit_kv PRIVATE "${PROJECT_SOURCE_DIR}/tests/support")
 

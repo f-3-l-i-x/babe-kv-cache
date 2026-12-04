@@ -167,8 +167,8 @@ TEST(HostFacade, RegistryInfoAndSelection) {
   uint32_t n = 0;
   ASSERT_EQ(babe_kv_registry_load_plugin(reg.r, BABE_KV_LOOPBACK_PLUGIN, &n, &err), BABE_KV_OK)
       << err.message;
-  EXPECT_EQ(n, 2u);  // babe.loopback.kv and babe.loopback.kv_iswa
-  ASSERT_EQ(babe_kv_registry_count(reg.r), 4u);
+  EXPECT_EQ(n, 3u);  // babe.loopback.kv, babe.loopback.kv_iswa and babe.loopback.recurrent
+  ASSERT_EQ(babe_kv_registry_count(reg.r), 6u);
   babe_kv_factory_info fi{};
   fi.struct_size = sizeof(fi);
   ASSERT_EQ(babe_kv_registry_info(reg.r, 0, &fi, &err), BABE_KV_OK);
@@ -179,13 +179,21 @@ TEST(HostFacade, RegistryInfoAndSelection) {
   EXPECT_STREQ(fi.origin, "builtin");
   EXPECT_STREQ(fi.state_format_id, "babe.kv_iswa.1");
   ASSERT_EQ(babe_kv_registry_info(reg.r, 2, &fi, &err), BABE_KV_OK);
+  EXPECT_STREQ(fi.name, "recurrent");
+  EXPECT_STREQ(fi.origin, "builtin");
+  EXPECT_STREQ(fi.state_format_id, "babe.recurrent.1");
+  EXPECT_NE((fi.caps & BABE_KV_CAP_RECURRENT), 0u);
+  ASSERT_EQ(babe_kv_registry_info(reg.r, 3, &fi, &err), BABE_KV_OK);
   EXPECT_STREQ(fi.name, "babe.loopback.kv");
   EXPECT_STREQ(fi.state_format_id, "babe.kv.1");
   EXPECT_NE((fi.caps & BABE_KV_CAP_ATTN_FULL), 0u);
-  ASSERT_EQ(babe_kv_registry_info(reg.r, 3, &fi, &err), BABE_KV_OK);
+  ASSERT_EQ(babe_kv_registry_info(reg.r, 4, &fi, &err), BABE_KV_OK);
   EXPECT_STREQ(fi.name, "babe.loopback.kv_iswa");
   EXPECT_STREQ(fi.state_format_id, "babe.kv_iswa.1");
-  EXPECT_EQ(babe_kv_registry_info(reg.r, 4, &fi, &err), BABE_KV_E_INVALID);
+  ASSERT_EQ(babe_kv_registry_info(reg.r, 5, &fi, &err), BABE_KV_OK);
+  EXPECT_STREQ(fi.name, "babe.loopback.recurrent");
+  EXPECT_STREQ(fi.state_format_id, "babe.recurrent.1");
+  EXPECT_EQ(babe_kv_registry_info(reg.r, 6, &fi, &err), BABE_KV_E_INVALID);
   // out-parameter rule: a caller with a smaller struct gets only that much
   babe_kv_factory_info small{};
   small.struct_size = offsetof(babe_kv_factory_info, version);
@@ -215,6 +223,77 @@ TEST(HostFacade, RegistryInfoAndSelection) {
   // loading errors carry the loader's message
   EXPECT_EQ(babe_kv_registry_load_plugin(reg.r, "/no/such/plugin.so", nullptr, &err), BABE_KV_E_IO);
   EXPECT_NE(std::string(err.message).find("No such file"), std::string::npos) << err.message;
+}
+
+// M9: a model with only recurrent layers selects the built-in "recurrent";
+// decode exposes the state cells and rows (copy-on-write after seq_cp),
+// seq_rm follows the recurrent rule, and the loopback plugin agrees.
+TEST(HostFacade, RecurrentSelectionAndDecode) {
+  const registry_guard reg;
+  babe_kv_error err = make_err();
+  c_spec s(2, 0, 0, 16, 2);
+  for (babe_kv_layer_spec& l : s.layers) {
+    l.kind = BABE_KV_LAYER_RECURRENT;
+    l.n_embd_r = 3;
+    l.n_embd_s = 4;
+  }
+  s.spec.flags = BABE_KV_MODEL_CAUSAL;
+  uint32_t kind = 99;
+  ASSERT_EQ(babe_kv_spec_classify(&s.spec, &kind, &err), BABE_KV_OK) << err.message;
+  EXPECT_EQ(kind, static_cast<uint32_t>(BABE_KV_KIND_RECURRENT));
+  for (const char* impl : {static_cast<const char*>(nullptr), "babe.loopback.recurrent"}) {
+    if (impl != nullptr) {
+      ASSERT_EQ(babe_kv_registry_load_plugin(reg.r, BABE_KV_LOOPBACK_PLUGIN, nullptr, &err),
+                BABE_KV_OK)
+          << err.message;
+    }
+    babe_kv_handle* h = nullptr;
+    ASSERT_EQ(babe_kv_create(reg.r, &s.spec, &s.params, impl, &h, &err), BABE_KV_OK) << err.message;
+    babe_kv_memory_info info{};
+    info.struct_size = sizeof(info);
+    ASSERT_EQ(babe_kv_info(h, &info, &err), BABE_KV_OK);
+    EXPECT_STREQ(info.name, impl == nullptr ? "recurrent" : impl);
+    EXPECT_EQ(info.kind, static_cast<uint32_t>(BABE_KV_KIND_RECURRENT));
+    EXPECT_EQ(info.can_shift, 1u);
+    ASSERT_EQ(decode(h, range(0, 6), 0), BABE_KV_OK);
+    babe_kv_pos lo = 0;
+    babe_kv_pos hi = 0;
+    ASSERT_EQ(babe_kv_seq_pos_range(h, 0, &lo, &hi, &err), BABE_KV_OK);
+    EXPECT_EQ(lo, 5);
+    EXPECT_EQ(hi, 5);
+    EXPECT_EQ(babe_kv_seq_rm(h, 0, 3, -1, &err), BABE_KV_E_REFUSED);  // partial: refused
+    ASSERT_EQ(babe_kv_seq_cp(h, 0, 1, -1, -1, &err), BABE_KV_OK);
+    // one token of sequence 1: its shared state is copied on write
+    const babe_kv_pos p = 6;
+    const int32_t n1 = 1;
+    const babe_kv_seq_id one = 1;
+    const babe_kv_seq_id* ids[] = {&one};
+    babe_kv_decode* d = nullptr;
+    ASSERT_EQ(babe_kv_decode_begin(h, 1, &p, &n1, ids, nullptr, 16, &d, &err), BABE_KV_OK)
+        << err.message;
+    ASSERT_EQ(babe_kv_decode_apply(d, &err), BABE_KV_OK);
+    EXPECT_EQ(babe_kv_decode_has_recr_layer(d, 1), 1u);
+    EXPECT_EQ(babe_kv_decode_has_attn_layer(d, 1), 0u);
+    int32_t cell = -1;
+    int32_t copy = -2;
+    ASSERT_EQ(babe_kv_decode_recr_cell(d, 0, &cell, &copy), BABE_KV_OK);
+    EXPECT_EQ(cell, 1);
+    EXPECT_EQ(copy, 0);
+    EXPECT_EQ(babe_kv_decode_recr_cell(d, 1, &cell, &copy), BABE_KV_E_INVALID);
+    babe_kv_tensor_view v{};
+    v.struct_size = sizeof(v);
+    ASSERT_EQ(babe_kv_decode_get_rs(d, 0, BABE_KV_WHICH_S, &v), BABE_KV_OK);
+    EXPECT_EQ(v.dtype, static_cast<uint32_t>(BABE_KV_DTYPE_F32));
+    EXPECT_EQ(v.ne[0], 4);
+    EXPECT_EQ(v.ne[1], 2);
+    babe_kv_decode_end(d);
+    ASSERT_EQ(babe_kv_seq_pos_range(h, 1, &lo, &hi, &err), BABE_KV_OK);
+    EXPECT_EQ(hi, 6);
+    EXPECT_EQ(babe_kv_seq_rm(h, -1, -1, -1, &err), BABE_KV_OK);  // S-07
+    ASSERT_EQ(babe_kv_seq_pos_range(h, 0, &lo, &hi, &err), BABE_KV_OK);
+    EXPECT_EQ(hi, -1);
+    babe_kv_destroy(h);
+  }
 }
 
 TEST(HostFacade, BoardDecodeG07AndMaskG08) {

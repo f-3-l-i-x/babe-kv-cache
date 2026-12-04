@@ -564,3 +564,54 @@ corrected expectations: `semantics.md` S-58 to S-63.
   (policies and `engine_sim` on `kv_iswa`), `tests/python/test_iswa.py`
   (selection, G-16, sections parsed in Python, partial restore, loopback
   bytes), and C-13 with bounded `seq_add` and `seq_div` (S-62).
+
+### Implementation notes M9 (part A)
+
+`memory_recurrent` (plan section 8). Deviations and corrected expectations:
+`semantics.md` S-07, S-64 to S-69; the payload: `state-format.md`
+"`recurrent`".
+
+- **`memory_recurrent`** (`include/babe_kv/memory_recurrent.hpp`,
+  `src/kv/memory_recurrent.cpp`): `params.rs_cells()` cells (`rs_size`, or
+  `max(1, n_seq_max)`), one f32 r tensor `[n_embd_r, size]` and s tensor
+  `[n_embd_s, size]` per recurrent layer (a layer filter selects them, as for
+  `kv_cache`; the hybrid memory of M10 passes its recurrent layers). The cell
+  vector doubles as the sequence table (`cells_[s].tail`), as in llama.cpp.
+  `find_slot` is a step-by-step port (head heuristic, release of the extra
+  sequences of a token, own tail, next empty cell for new and shared states,
+  reorder into `[min, min + n_seqs)`, positions and sequences, staged
+  sources); `apply_ubatch` adds the data moves the graph makes in llama.cpp
+  (the sources of moved and copied states go through a scratch buffer, new
+  states are zeroed), so the engine updates the rows of `cell(i)` in place.
+  `prepare` saves and restores the whole metadata (it is small).
+- **`memory_recurrent_context`** (`memory_context_i`, `recr_context_i`):
+  batch contexts apply their ubatches in order and expose `cell` / `s_copy`
+  per unique sequence and the whole tensors through `get_r` / `get_s` while
+  the memory is unchanged (generation counter, L1) and the allocator still
+  holds the ubatches (epoch token, L2); `composite_context::set_epoch`
+  forwards the epoch to recurrent child contexts as well. `init_full` is a
+  reservation context, `init_update` a `no_update` context.
+- **Sequence operations** follow B5-B9 with D3 for negative ids; a mutation
+  increments the generation. Errors are thrown before any change, so
+  `check_seq_op` / `validate_seq_op` (the composite pre-check) are the dry
+  runs of `seq_cp` / `seq_keep` / `seq_add` / `seq_div`, and `can_seq_rm` is
+  the dry run of `seq_rm`.
+- **State:** `state_read` = `stage_state_read` (read and check everything,
+  place the cell on a copy of the metadata), commit point,
+  `commit_state_read` (cannot fail). The stage reports the staged positions
+  (`state_stage::seq_pos_max`) for the atomic checkpoint restore of a hybrid
+  composite.
+- **Registry and plugins:** built-in factory `recurrent` (memory class
+  `recurrent`), loopback export `babe.loopback.recurrent`; the C ABI v1 and
+  the C facade already had the recurrent views.
+- **Tests:** `tests/unit/recurrent_test.cpp` (sizes, zeroing, CoW, reorder,
+  multi-sequence tokens, splits, positions, the `seq_rm` matrix, the other
+  sequence operations, L1 / L2, `init_full`, invariants),
+  `tests/state/recurrent_state_test.cpp` (layout, roundtrips, failed reads,
+  commit point, stage / commit, envelope),
+  `tests/plugin/loopback_recurrent_test.cpp` (built-in, in-process ABI and
+  `dlopen` agree; states move between them), `HostFacade.RecurrentSelectionAndDecode`
+  and the registry and Python listings. The shared helper
+  `tests/support/recurrent_test_util.hpp` has a toy engine that folds every
+  ubatch into the state rows and an independent model of the expected rows
+  of every sequence.

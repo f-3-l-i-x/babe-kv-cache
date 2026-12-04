@@ -93,7 +93,7 @@ Test: `AllTypes/ShiftRowsTest.ShiftsOnlyRowsWithDelta`.
 | Rationale | A wrapped-around `bytes` (e.g. 0 for `{2^31, 2^31, 4, 1}` f32) passed the buffer check; subsequent ops read and wrote far outside the buffer. Cache tensors are created from M2/M5 on from user-supplied `n_embd`/`kv_size`/`n_stream`. |
 | Test | `Dtype.RowBytesRejectsSizesAbovePtrdiffMax`, `Dtype.CheckedMul`, `TensorView.OverflowingShapesGiveNullData`, `Tensor.RejectsShapesWhoseSizeOverflows`, `Ops.ViewsWithOverflowingCountsAreRejected` |
 
-### S-07 Recurrent `seq_rm` with `seq_id < 0` (decision D3, to be implemented in M9)
+### S-07 Recurrent `seq_rm` with `seq_id < 0` (decision D3, implemented in M9)
 
 | Field | Content |
 |---|---|
@@ -101,7 +101,7 @@ Test: `AllTypes/ShiftRowsTest.ShiftsOnlyRowsWithDelta`.
 | llama.cpp | `llama_memory_recurrent::seq_rm` (`src/llama-memory-recurrent.cpp:202-303`) normalizes `p0 < 0 → 0`, `p1 < 0 → INT32_MAX`, then checks `(uint32_t) seq_id >= n_seq_max` and returns `false`. Since commit b0539c43e (#26756) the cast makes every negative `seq_id` huge, so `seq_rm(-1, …)` **always** returns `false` and changes nothing; the `seq_id < 0` branch ("range must include everything or nothing") is dead code. Hybrid (`src/llama-memory-hybrid.cpp:146-153`) returns `false` as well, because the recurrent child refuses first (llama-verification.md part 2, B5 and C3). This is a regression: the dead branch shows the intended semantics. |
 | babe_kv | After the same normalization of `p0`/`p1`, the `n_seq_max`/`size` range check applies only to `seq_id >= 0`. For `seq_id < 0`: an empty range (`p0 == p1`) → `true`, no change; the full range `[0, inf)` → all cells cleared, **all** tails reset to `-1`, `used = 0`, `head = 0`, `true`; any other range → `false`, state unchanged (V2). Hybrid follows the recurrent result: on `false` nothing changes in either child; on `true` the attention child performs `seq_rm(-1, p0, p1)` as usual. |
 | Rationale | Decision D3: fix the llama.cpp regression and restore the all-or-nothing intent of the unreachable branch instead of reproducing a guard that rejects every negative `seq_id`. Callers such as a whole-memory wipe via `seq_rm(-1, -1, -1)` keep working on recurrent and hybrid memories. |
-| Test | to be added in M9 (recurrent `seq_rm` matrix, P-REC: `seq<0` empty / full / partial range; hybrid `seq_rm(-1, …)` in P-HYB) |
+| Test | `RecurrentSeqRm.Matrix` (`seq < 0`: empty / full / partial range, also `-2`), `RecurrentSeqRm.MinusOneDropsEveryStateAndTail`, `HostFacade.RecurrentSelectionAndDecode`; P-REC and hybrid `seq_rm(-1, …)` in P-HYB follow in M9 part B and M10 |
 
 ### S-08 `pos_div`: sign of the accumulated K-shift (decision D5, to be implemented in M3)
 
@@ -403,6 +403,56 @@ Test: `AllTypes/ShiftRowsTest.ShiftsOnlyRowsWithDelta`.
 | Rationale | (1) is what "a checkpoint restore leaves both children consistent" (docs/state-format.md) needs, D5; (2) contract L2 and P-ATOM across children; (3) V5 is about a shift that would move cells, not about the flag; (4) S-47. |
 | Test | `IswaState.PartialReadNeedsTheBaseChildUpToTheRestoredPosition`, `KvIswa.ViewsAreRefusedAfterTheAllocatorWasReinitialised`, `KvIswa.RemovingTheShiftedCellsUnblocksAMemoryThatCannotShift`, `KvIswa.RetryOfTheSameUpdateContextResumes`; new coverage of the composite rules: `Composite.SeqRmRefusedByTheFirstChildChangesNoChild`, `Composite.ValidationNamesTheFirstChild`, `Composite.PositionsAggregateOverTheChildren`, `Composite.PartialReadTruncatesBehindTheSmallestRestoredPosition`, `Composite.PartialReadRefusedWhenTheOtherChildCannotBeTruncated`, `Composite.InitFullCombinesEveryChildStatus`, `Composite.StateWriteChecksTheSizeOfEverySection`, `Composite.ChildApplyFailureBreaksTheContext`, `IswaState.CommitRefusesAStaleStage` (also for `kv_cache`), the last-section case of `IswaState.SectionErrorsAreStateFormat`, and shared SWA cell reuse in `PSwa2.RandomSessionsEqualForwardFull` (common histories through `seq_cp` and shared tokens in unified caches, counted) |
 
+### S-64 Recurrent memory: placement and data moves in `apply()` (M9)
+
+| Field | Content |
+|---|---|
+| Topic | `memory_recurrent::find_slot` / `apply_ubatch`, `memory_recurrent_context` (`cell`, `s_copy`, `get_r`, `get_s`), `init_batch`, `init_full`, `init_update` |
+| llama.cpp | `find_slot` (`src/llama-memory-recurrent.cpp:557-779`, llama-verification.md part 2, B4) releases the own state of the extra sequences of a token, reuses an own tail, takes the next empty cell (ring search from the head, after the head heuristic `head > used + 2*n_seqs -> 0`) for a sequence without a tail or with a shared one (copy-on-write: `pos` and `src` copied), reorders the cells of the ubatch into the block `[min, min + n_seqs)` in ubatch order (metadata swapped, tails fixed up), sets the last position and all sequences of the set, then stages `src0` for every cell of `[min, max]` (`src < 0 -> rs_z`, the first cell of the block that no `src` points to) and sets `src = i` for every cell of the block, empty ones included. The graph zeroes row `rs_z` and gathers the rows of the block from `src0` (`s_copy`). `GGML_ASSERT(equal_seqs)`; a non-consecutive position is only logged. `init_full` is a context over the whole memory, `init_update` is `no_update` and its `apply()` returns true. |
+| babe_kv | The metadata steps are the same, including the head heuristic, the release of extra sequences and the reorder (the cell indices therefore match llama.cpp in a dump or a whole state). The data moves of the slot are made by `apply()` itself: the source rows of every moved state are copied into a scratch buffer first (the reorder may permute rows), then written to their cells, and new states are zeroed with `memset`; `s_copy(i)` reports the source row of `cell(i)`: the cell itself (kept), another cell (moved by the reorder or copied on write) or **-1 for a zeroed state** instead of llama.cpp's `rs_z`. Only occupied cells of the block take part: an empty cell inside `[min, max]` keeps `src = -1` and its (unobservable) bytes, where llama.cpp zeroes it and sets `src = i`; so outside `find_slot` an occupied cell always has `src == i` and an empty one `src == -1` (checked by `check_invariants`). The cell of a new state is reserved as soon as it is taken, so the search for the next empty cell cannot return it twice. A ubatch without `equal_seqs` makes `init_batch` / `init_ubatches` return `failed_prepare` (plan 4.4) instead of asserting; `prepare` restores cells, head and used exactly (V1); `apply()` is atomic (the scratch buffer is allocated before any row moves; on failure the metadata is restored). `cell(i)` is the cell of the i-th unique sequence of the ubatch (`seq_id_unq[i]`; the sequences of a multi-sequence token share it). `init_full` is a reservation context (`n_seq_max` sequences of `max(1, n_ubatch / n_seq_max)` tokens in the cells `0..n_seq_max-1`, views of the whole tensors) whose `apply()` returns false, and the `no_update` context of `init_update` returns false from `apply()`, both like `kv_cache` contexts. |
+| Rationale | Plan section 8 ("the library performs the physical copy-on-write copy and the zeroing in `apply()`"; the engine needs no `s_copy` gather) and the task of M9 (reorder as verified in B4); -1 is the plan's convention for "zeroed". |
+| Test | `Recurrent.NewStateIsZeroedInApply`, `Recurrent.CopyOnWriteLeavesTheOriginalUntouched`, `Recurrent.FindSlotReordersIntoAContiguousBlock`, `Recurrent.HeadHeuristicAndCopyOnWriteIntoAFreeCell`, `Recurrent.MultiSequenceTokensShareACell`, `Recurrent.UbatchesWithoutEqualSplitAreFailedPrepare`, `RecurrentContext.InitFullIsAReservation`, `RecurrentInvariants.CorruptionIsDetected` |
+
+### S-65 Recurrent memory: ubatches are validated against the stored states (M9)
+
+| Field | Content |
+|---|---|
+| Topic | `memory_recurrent::init_batch` / `init_ubatches` with malformed ubatches or positions that do not follow the stored state |
+| llama.cpp | `find_slot` trusts the ubatch (`GGML_ASSERT(equal_seqs)`, ids checked against `size` only) and only logs "non-consecutive token position" when a sequence's new last position is not `pos + n_seq_tokens`; the state then mixes the recurrence of two histories. |
+| babe_kv | Like `kv_cache` (S-25, S-29), every ubatch is checked before any change and violations throw `error(invalid_batch)`: positions in `[0, max_pos]`, ids in `[0, n_seq_max)` without repeats in a token, `n_tokens == n_seq_tokens * n_seqs`, every token of a sequence set with the same sequences, no sequence in two sets, `seq_id_unq` listing exactly the sequences of the ubatch, and the positions of every sequence strictly increasing beyond its stored position and across the ubatches. Gaps are allowed (llama.cpp warns only). |
+| Rationale | A recurrent state only moves forward; a batch that repeats or precedes stored positions would silently fold old tokens into the state again (D5). The check also covers allocators initialised without the memory and composites. |
+| Test | `Recurrent.PositionsMustFollowTheState`, `RecurrentContext.StaleContextsAreRefused` |
+
+### S-66 Recurrent memory: sequence operations (M9)
+
+| Field | Content |
+|---|---|
+| Topic | `memory_recurrent::seq_rm`, `can_seq_rm`, `seq_cp`, `seq_keep`, `seq_add`, `seq_div`, `seq_pos_min/max` |
+| llama.cpp | B5-B9 (`src/llama-memory-recurrent.cpp:202-460`): `seq_rm` returns false for `(uint32_t) seq >= n_seq_max` (every negative id, S-07) and for a suffix cut `0 < p0 <= P < p1` through the tail at `P` (also for a shared cell; without recurrent layers only `pos = p0 - 1`), drops the tail for `p0 <= P < p1`, and returns true without a change otherwise. `seq_cp` ignores the range, releases `dst`'s state and shares `src`'s cell; ids outside `size` are a silent no-op. `seq_keep` drops every other state and unshares the cell. `seq_add` / `seq_div` move the tail position if it lies in `[p0, p1)`, for every sharer of the cell, without a check (a negative position stays in an occupied cell and breaks the `used` count; an overflow is undefined behaviour); out-of-range ids are a no-op. `seq_pos_min/max` scan the cells (-1 for unknown ids). |
+| babe_kv | `seq_rm` / `can_seq_rm` follow the verified rule (the plan's older formula of section 8 is replaced, S-69) with D3 for negative ids (S-07; every negative id, not only -1, means "all sequences"); `seq >= n_seq_max` (also `>= size`) returns false without a change, as in the plan. A successful `seq_rm` counts as a mutation (contexts and views end, L1) even without an effect. The other operations throw `error(invalid_arg)` for ids outside `[0, n_seq_max)` (S-22) before any change. `seq_cp` ignores the range like llama.cpp. `seq_add` / `seq_div` on a shared tail in the range are `error(unsupported)` (plan decision, as S-21 for `kv`), a result above `max_pos` is `error(invalid_arg)` (S-28), and a result below 0 drops the state like `kv_cells::pos_add` drops a cell (the composite of M10 then stays consistent with its attention child). Nothing is ever pending: `get_can_shift()` is true, `init_update` is `no_update`, `pending_shift_is_noop()` is true. |
+| Rationale | D4 for the verified rules, D3 for negative ids, D5 / plan decisions for the unchecked edge cases; errors instead of silent no-ops (S-22). |
+| Test | `RecurrentSeqRm.*`, `RecurrentSeqOps.*`, `LoopbackRecurrent.DirectInProcessAndDlopenAgree` |
+
+### S-67 Recurrent memory: state payload `babe.recurrent.1` and atomic reads (M9)
+
+| Field | Content |
+|---|---|
+| Topic | `memory_recurrent::state_write` / `state_read` / `stage_state_read` / `commit_state_read` (docs/state-format.md "`recurrent`") |
+| llama.cpp | B11 (`src/llama-memory-recurrent.cpp:846-1206`): `u32 cell_count`, per cell `i32 pos`, `u32 n_seq_id` (0 for a sequence state) and the ids, then `u32 s_trans` (0), `u32 n_layer` (all layers of the model), the r rows of every layer with r, then the s rows of every layer with s, each with `i32 type` and `u64 row size`; the flags are ignored (`PARTIAL_ONLY` is the full state). A sequence read clears the target first (also for `cell_count == 0`), places the cell with `find_slot` of `ubatch_reserve(cell_count, 1)` and asserts the cell layout; a whole read runs `clear(true)` and restores the cells at `0..cell_count-1`. On a failure `state_clear` empties the target and the read throws; the payload is applied while it is read. |
+| babe_kv | The same layout, field by field. `state_read` stages the whole payload (reads and checks every field, simulates the placement on a copy of the metadata) before anything changes, passes the commit point and only then commits (S-44); any error leaves the memory unchanged, and a composite (the hybrid memory of M10) can stage it like a `kv_cache`. Additional checks: a sequence state holds at most one cell (`state_format`; llama.cpp asserts), a cell of a whole state needs 1..`n_seq_max` distinct ids in `[0, n_seq_max)` and no sequence may have two states (`state_format`), positions are in `[0, max_pos]`; `cell_count > size` is `no_slot`, `s_trans != 0`, another layer count or another r/s type or row size `state_mismatch`. The host envelope names memory kind `recurrent`. |
+| Rationale | Fidelity of the payload (the crosscheck can read llama.cpp's layout), atomic reads as for every babe memory (S-44, S-55). |
+| Test | `RecurrentState.*` |
+
+### S-68 M9 part A: scope of the recurrent memory and its tests (M9)
+
+| Field | Content |
+|---|---|
+| Topic | What M9 part A delivers against plan 13 and 15 (row M9) |
+| llama.cpp | - |
+| babe_kv | Part A: `memory_recurrent` and its context, the built-in registry entry `recurrent` (memory class `recurrent`, required cap `CAP_RECURRENT`), selection through the C facade, the loopback export `babe.loopback.recurrent` (the C ABI v1 needed no change: the recurrent hooks `has_recr_layer`, `recr_cell` and `get_rs` existed since M6), the composite hook for recurrent child contexts (allocator epoch, L2), unit tests (placement, zeroing, CoW, reorder, the `seq_rm` matrix, sequence operations, L1 / L2, invariants), state tests and the loopback equivalence on the built-in, in-process ABI and `dlopen` paths. `toy_recurrent`, P-REC, G-17 (recurrent), the testkit model of the recurrent memory and the conformance targets follow in part B. |
+| Rationale | Plan 15 (M9) split into an implementation and a verification part, like M6 to M8. |
+| Test | `Recurrent*`, `RecurrentState.*`, `LoopbackRecurrent.*`, `HostFacade.RecurrentSelectionAndDecode`, `RegistrySelect.RecurrentModelSelectsRecurrent` |
+
 ## Corrected plan expectations
 
 ### S-16 Batch validation rules of plan 4.4 (M2)
@@ -661,3 +711,13 @@ Test: `AllTypes/ShiftRowsTest.ShiftsOnlyRowsWithDelta`.
 | babe_kv | C-13 issues `seq_add(s, p0, p1, d)` with a random end (`-1` or a bounded range, chosen so that no shifted position lands on a kept one) and `seq_div(s, p0, p1, d)` with random ranges and divisors 2..4 (positions may merge, S-24); both are rejected as `unsupported` on shared cells (S-21) and otherwise followed by `init_update` (`no_update` when the range holds no cell of the sequence). The cell model applies the same moves, so wrong `p0` / `p1` / `d` handling in an implementation (also through the C ABI) shows up as wrong positions, used cells or probe results. Memories that cannot shift (`kv_iswa` without equal child sizes) skip both. |
 | Rationale | Plan 13.5 C-13 ("model-based operations") should cover every sequence operation an implementation exports. |
 | Test | `Matrix/Conformance.Check/*_C13` |
+
+### S-69 Verified corrections of plan section 8 (M9)
+
+| Field | Content |
+|---|---|
+| Topic | Plan section 8 (`recurrent`): `seq_rm` rule, split of `init_batch`, `seq_keep`, cell fields, size |
+| llama.cpp | llama-verification.md part 2, B1, B3, B5, B7, B10. |
+| babe_kv | (1) `seq_rm` for `seq >= 0` with a tail at `P`: `0 < p0 <= P < p1` is the refused partial case (plan: `(0 < p0 && p0 < P) \|\| (0 < p1 && p1 <= P)`, the formula before llama.cpp #17009 / #19849); so `seq_rm(s, P, -1)` is false, and prefix or middle ranges (`p1 <= P`) return true without a change. The plan example `seq_rm(0, 9, -1)` after 60 tokens stays false. (2) `init_batch` uses `split_equal(n_ubatch, sequential = true)` (plan: `false`) and `split_seq` with `embd_all`; a token of several sequences therefore needs `embd_all` (otherwise `failed_prepare`). (3) `seq_keep` is spelled out as in B7 (every other state dropped, the kept cell unshared, the head moves back to the first cell without the sequence). (4) The cell has no rollback fields (`rs_*`, `src0`; `n_rs_seq = 0` in llama.cpp's default) and `s_copy` uses -1 for zeroed (S-64). (5) The size `rs_size ? rs_size : max(1, n_seq_max)` with `rs_size >= n_seq_max` is a compatible extension; llama.cpp always uses `max(1, n_seq_max)`. |
+| Rationale | D4: the verified facts override the (tbv) assumptions of the plan. |
+| Test | `RecurrentSeqRm.Matrix`, `Recurrent.MultiSequenceTokensShareACell`, `Recurrent.SequentialSplitTakesConsecutiveSequences`, `RecurrentSeqOps.SeqKeep`, `Recurrent.SizeTensorsAndInfo` |

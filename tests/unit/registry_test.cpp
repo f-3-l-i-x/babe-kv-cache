@@ -6,6 +6,7 @@
 #include <babe_kv/kv_cache.hpp>
 #include <babe_kv/log.hpp>
 #include <babe_kv/memory.hpp>
+#include <babe_kv/memory_recurrent.hpp>
 #include <babe_kv/model_spec.hpp>
 #include <babe_kv/params.hpp>
 #include <babe_kv/registry.hpp>
@@ -129,9 +130,17 @@ TEST(Registry, WithBuiltinsHasKv) {
   EXPECT_EQ(iswa->state_format_id, "babe.kv_iswa.1");
   EXPECT_EQ(iswa->lib, nullptr);
   EXPECT_EQ(iswa->caps, all_kv_caps);
-  ASSERT_EQ(reg->list().size(), 2u);
+  const factory_ptr recr = reg->find("recurrent");
+  ASSERT_NE(recr, nullptr);
+  EXPECT_EQ(recr->origin, "builtin");
+  EXPECT_EQ(recr->state_format_id, "babe.recurrent.1");
+  EXPECT_EQ(recr->lib, nullptr);
+  EXPECT_EQ(recr->caps,
+            cap_recurrent | cap_seq_cp | cap_shift | cap_state_io | cap_seq_add | cap_composable);
+  ASSERT_EQ(reg->list().size(), 3u);
   EXPECT_EQ(reg->list()[0]->name, "kv");
   EXPECT_EQ(reg->list()[1]->name, "kv_iswa");
+  EXPECT_EQ(reg->list()[2]->name, "recurrent");
 }
 
 TEST(Registry, DefaultForAndBuiltinNames) {
@@ -190,8 +199,8 @@ TEST(Registry, AddRejectsInvalidFactories) {
   memory_factory c = fk.make("acme.c", all_kv_caps);
   c.layer_kind_bindings = {0x10001};
   EXPECT_NE(what_of([&] { reg->add(c); }).find("conflicts"), std::string::npos);
-  // nothing of the rejected ones was registered (2 built-ins + 2 added)
-  EXPECT_EQ(reg->list().size(), 4u);
+  // nothing of the rejected ones was registered (3 built-ins + 2 added)
+  EXPECT_EQ(reg->list().size(), 5u);
 }
 
 TEST(Registry, CapsToString) {
@@ -267,8 +276,9 @@ TEST(RegistrySelect, PureSwaModelUsesKv) {
 
 TEST(RegistrySelect, MissingBuiltinsAreUnsupported) {
   const auto reg = memory_registry::with_builtins();
-  for (const auto& kinds : std::vector<std::vector<layer_kind>>{
-           {layer_kind::recurrent}, {layer_kind::attn_full, layer_kind::recurrent}}) {
+  // hybrid follows with M10
+  for (const auto& kinds :
+       std::vector<std::vector<layer_kind>>{{layer_kind::attn_full, layer_kind::recurrent}}) {
     const model_memory_spec spec = spec_with(kinds);
     const selection sel = reg->select(spec, f32_params());
     EXPECT_EQ(sel.chosen, nullptr);
@@ -279,6 +289,26 @@ TEST(RegistrySelect, MissingBuiltinsAreUnsupported) {
     EXPECT_EQ(code_of([&] { static_cast<void>(reg->create(spec, f32_params())); }),
               errc::unsupported);
   }
+}
+
+TEST(RegistrySelect, RecurrentModelSelectsRecurrent) {
+  const auto reg = memory_registry::with_builtins();
+  const model_memory_spec spec = spec_with({layer_kind::recurrent, layer_kind::recurrent});
+  const selection sel = reg->select(spec, f32_params());
+  ASSERT_NE(sel.chosen, nullptr);
+  EXPECT_EQ(sel.chosen->name, "recurrent");
+  EXPECT_EQ(sel.rule, "builtin default");
+  const auto mem = reg->create(spec, f32_params());
+  EXPECT_EQ(mem->info().name, "recurrent");
+  EXPECT_EQ(mem->info().kind, memory_kind::recurrent);
+  EXPECT_NE(dynamic_cast<memory_recurrent*>(mem.get()), nullptr);
+  // recurrent does not hold attention models (and the other way round)
+  std::string why;
+  EXPECT_FALSE(sel.chosen->supports(model_memory_spec::transformer(1, 2, 4), f32_params(), &why));
+  EXPECT_NE(why.find("memory class recurrent"), std::string::npos);
+  memory_params p = f32_params();
+  p.impl = "kv";
+  EXPECT_THROW(static_cast<void>(reg->create(spec, p)), error);
 }
 
 TEST(RegistrySelect, MixedFullAndSlidingWindowSelectsKvIswa) {
@@ -484,7 +514,7 @@ TEST(RegistryThreads, ConcurrentAddFindSelect) {
   for (std::thread& th : threads) {
     th.join();
   }
-  EXPECT_EQ(reg->list().size(), 82u);  // 2 built-ins + 80 added
+  EXPECT_EQ(reg->list().size(), 83u);  // 3 built-ins + 80 added
 }
 
 }  // namespace

@@ -7,5 +7,6 @@ babe_kv_add_test(babe_kv_state
     envelope_test.cpp
     iswa_state_test.cpp
     kv_state_test.cpp
+    recurrent_state_test.cpp
   LINK_LIBRARIES babe_kv)
 target_include_directories(babe_kv_state PRIVATE "${PROJECT_SOURCE_DIR}/tests/support")

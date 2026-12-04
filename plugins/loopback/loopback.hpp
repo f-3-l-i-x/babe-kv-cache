@@ -4,14 +4,15 @@
 //
 // Used twice: plugins/loopback/loopback.cpp builds the .so (dlopen path) and
 // the tests register the same descriptors in-process (ABI path without
-// dlopen, plan 13.5). M6 exports "kv", M8 "kv_iswa"; recurrent and hybrid
-// join with M9-M10.
+// dlopen, plan 13.5). M6 exports "kv", M8 "kv_iswa", M9 "recurrent"; hybrid
+// joins with M10.
 #pragma once
 
 #include <babe_kv/c/babe_kv_plugin.h>
 #include <babe_kv/kv_cache.hpp>
 #include <babe_kv/kv_cache_iswa.hpp>
 #include <babe_kv/memory.hpp>
+#include <babe_kv/memory_recurrent.hpp>
 #include <babe_kv/model_spec.hpp>
 #include <babe_kv/params.hpp>
 #include <babe_kv/plugin_sdk.hpp>
@@ -85,6 +86,39 @@ inline constexpr sdk::plugin_def kv_iswa_def{
     .state_format_id = "babe.kv_iswa.1",
     .supports = &kv_iswa_supports,
     .create = &kv_iswa_create,
+};
+
+inline bool recurrent_supports(const model_memory_spec& spec, const memory_params& /*params*/,
+                               std::string* why) {
+  const memory_kind kind = spec.classify();
+  if (kind != memory_kind::recurrent) {
+    if (why != nullptr) {
+      *why = "babe.loopback.recurrent holds models of memory class recurrent only (this model is " +
+             std::string(to_string(kind)) + ")";
+    }
+    return false;
+  }
+  return true;
+}
+
+inline std::unique_ptr<memory_i> recurrent_create(const model_memory_spec& spec,
+                                                  const memory_params& params) {
+  return std::make_unique<memory_recurrent>(spec, params);
+}
+
+/// Same capabilities as the built-in "recurrent" factory (register_builtins).
+inline constexpr uint64_t recurrent_caps = BABE_KV_CAP_RECURRENT | BABE_KV_CAP_SEQ_CP |
+                                           BABE_KV_CAP_SHIFT | BABE_KV_CAP_STATE_IO |
+                                           BABE_KV_CAP_SEQ_ADD | BABE_KV_CAP_COMPOSABLE;
+
+inline constexpr sdk::plugin_def recurrent_def{
+    .name = "babe.loopback.recurrent",
+    .version = "0.1.0",
+    .description = "built-in memory_recurrent through the C ABI v1 (loopback)",
+    .caps = recurrent_caps,
+    .state_format_id = "babe.recurrent.1",
+    .supports = &recurrent_supports,
+    .create = &recurrent_create,
 };
 
 }  // namespace babe::kv::loopback
