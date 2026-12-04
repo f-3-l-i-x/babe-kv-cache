@@ -30,11 +30,12 @@ function(babe_kv_set_warnings target)
 
   if(BABE_KV_WERROR)
     target_compile_options(${target} PRIVATE -Werror)
-    # GCC 12 reports false -Warray-bounds / -Wstringop-overflow positives for
-    # std::vector assignments from initializer lists at -O2/-O3 (GCC bugs
-    # 105651, 107138; fixed in GCC 13). Keep them visible, but not fatal.
+    # GCC 12 and 14 report false -Warray-bounds / -Wstringop-overflow
+    # positives inside libstdc++'s memcpy for small std::vector copies and
+    # initializer-list assignments at -O3 (e.g. GCC bugs 105651, 107138).
+    # Keep them visible, but not fatal.
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
-       AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 13)
+       AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 12)
       target_compile_options(${target} PRIVATE
         -Wno-error=array-bounds -Wno-error=stringop-overflow)
     endif()

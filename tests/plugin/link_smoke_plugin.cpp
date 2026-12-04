@@ -2,7 +2,11 @@
 // It is not a real v1 plugin: the entry point only has the exported name and
 // returns no plugins. The body uses enough C++ (std::vector, integer
 // arithmetic) that sanitizer builds instrument it, so linking the module
-// exercises the sanitizer runtime symbols.
+// exercises the sanitizer runtime symbols. The entry point uses the exact
+// prototype from the ABI header: clang's -fsanitize=function checks the
+// function type when the loader calls it.
+#include <babe_kv/c/babe_kv_plugin.h>
+
 #include <cstdint>
 #include <numeric>
 #include <vector>
@@ -22,8 +26,8 @@ std::uint32_t smoke_count(std::uint32_t seed) {
 
 }  // namespace
 
-extern "C" __attribute__((visibility("default"))) const void* const* babe_kv_plugin_entry_v1(
-    const void* /*host*/, std::uint32_t* n) {
+extern "C" BABE_KV_PLUGIN_EXPORT const babe_kv_plugin* const* babe_kv_plugin_entry_v1(
+    const babe_kv_host_api* /*host*/, std::uint32_t* n) {
   if (n != nullptr) {
     *n = smoke_count(1) == 108U ? 0U : 1U;  // 3 * (1 + ... + 8) = 108
   }
