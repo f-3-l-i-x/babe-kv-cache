@@ -54,3 +54,5 @@ function(babe_kv_add_test name)
 endfunction()
 
 add_subdirectory(unit)
+add_subdirectory(numeric)
+add_subdirectory(golden)

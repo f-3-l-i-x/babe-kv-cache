@@ -33,8 +33,7 @@ namespace babe::kv::ops {
 /// Gather rows of any dtype as f32: dst[i*ne0 + j] = src(j, rows[i]).
 /// dst must hold rows.size() * src.ne[0] floats.
 [[nodiscard]] BABE_KV_EXPORT bool get_rows_f32(const tensor_view& src,
-                                               std::span<const uint32_t> rows,
-                                               float* dst) noexcept;
+                                               std::span<const uint32_t> rows, float* dst) noexcept;
 
 /// Byte copy between two views of the same dtype and shape (e.g. one stream
 /// into another). Both must have dense rows; the views must not overlap.

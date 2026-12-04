@@ -36,7 +36,7 @@ BABE_KV_EXPORT std::string_view to_string(errc code) noexcept;
 
 class BABE_KV_EXPORT error : public std::runtime_error {
  public:
-  error(errc code, std::string msg);
+  error(errc code, const std::string& msg);
   [[nodiscard]] errc code() const noexcept { return code_; }
 
  private:

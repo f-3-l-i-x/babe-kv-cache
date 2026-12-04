@@ -8,13 +8,13 @@
 
 #include <babe_kv/fp16.hpp>
 
-#include "ggml_oracle.hpp"
-
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <random>
+
+#include "ggml_oracle.hpp"
 
 namespace bk = babe::kv;
 
@@ -31,9 +31,13 @@ float native_fp16_to_fp32(uint16_t h) {
   return static_cast<float>(std::bit_cast<_Float16>(static_cast<uint16_t>(vh)));
 }
 
-bool is_nan16(uint16_t h) { return (h & 0x7C00u) == 0x7C00u && (h & 0x03FFu) != 0; }
+bool is_nan16(uint16_t h) {
+  return (h & 0x7C00u) == 0x7C00u && (h & 0x03FFu) != 0;
+}
 
-uint32_t bits(float f) { return std::bit_cast<uint32_t>(f); }
+uint32_t bits(float f) {
+  return std::bit_cast<uint32_t>(f);
+}
 
 // Check f32 -> f16 for one input against both oracles. Cheap on success (the
 // sweeps run millions of inputs); reports through gtest only on a mismatch.
@@ -42,9 +46,10 @@ bool check_f32(float f) {
   const uint16_t ggml = oracle::ggml_fp32_to_fp16(f);
   const uint16_t native = native_fp32_to_fp16(f);
   const bool nan = std::isnan(f);
-  const bool ok = got == ggml && (nan ? is_nan16(native) && got == static_cast<uint16_t>(
-                                                                  ((bits(f) >> 16) & 0x8000u) | 0x7E00u)
-                                      : got == native);
+  const bool ok =
+      got == ggml &&
+      (nan ? is_nan16(native) && got == static_cast<uint16_t>(((bits(f) >> 16) & 0x8000u) | 0x7E00u)
+           : got == native);
   if (!ok) {
     ADD_FAILURE() << std::hex << "f32 bits 0x" << bits(f) << ": babe 0x" << got << ", ggml 0x"
                   << ggml << ", _Float16 0x" << native;
@@ -96,14 +101,15 @@ TEST(Fp16, AllTiesAndNeighboursBetweenHalfValues) {
     const double hi = i + 1 == 0x7C00u ? 65536.0 : bk::fp16_to_fp32(static_cast<uint16_t>(i + 1));
     const auto mid = static_cast<float>((lo + hi) / 2);  // exact: f16 has 11 bits
     ASSERT_EQ(static_cast<double>(mid), (lo + hi) / 2);
-    for (const float f : {mid, std::nextafter(mid, 0.0f), std::nextafter(mid, 1e30f),
-                          static_cast<float>(lo)}) {
+    for (const float f :
+         {mid, std::nextafter(mid, 0.0f), std::nextafter(mid, 1e30f), static_cast<float>(lo)}) {
       ASSERT_TRUE(check_f32(f));
       ASSERT_TRUE(check_f32(-f));
     }
     if (i + 1 < 0x7C00u) {
       // ties go to the even neighbour
-      const uint16_t expected = (i & 1u) == 0 ? static_cast<uint16_t>(i) : static_cast<uint16_t>(i + 1);
+      const uint16_t expected =
+          (i & 1u) == 0 ? static_cast<uint16_t>(i) : static_cast<uint16_t>(i + 1);
       ASSERT_EQ(bk::fp32_to_fp16(mid), expected) << std::hex << i;
     }
   }
@@ -150,8 +156,8 @@ TEST(Fp16, SelectedEdgeCases) {
   EXPECT_EQ(bk::fp32_to_fp16(std::nextafter(0x1p-25f, 1.0f)), 0x0001u);
   EXPECT_EQ(bk::fp32_to_fp16(3 * 0x1p-25f), 0x0002u);
   EXPECT_EQ(bk::fp32_to_fp16(-0x1p-24f), 0x8001u);
-  EXPECT_EQ(bk::fp32_to_fp16(1023 * 0x1p-24f), 0x03FFu);  // largest subnormal
-  EXPECT_EQ(bk::fp32_to_fp16(0x1p-14f), 0x0400u);         // smallest normal
+  EXPECT_EQ(bk::fp32_to_fp16(1023 * 0x1p-24f), 0x03FFu);     // largest subnormal
+  EXPECT_EQ(bk::fp32_to_fp16(0x1p-14f), 0x0400u);            // smallest normal
   EXPECT_EQ(bk::fp32_to_fp16(1023.5f * 0x1p-24f), 0x0400u);  // rounds up into normal
   EXPECT_EQ(bk::fp32_to_fp16(std::numeric_limits<float>::denorm_min()), 0x0000u);
   // NaN: canonical quiet NaN, sign kept, payload dropped (ggml software path)

@@ -2,7 +2,6 @@
 
 #include <string>
 #include <string_view>
-#include <utility>
 
 namespace babe::kv {
 
@@ -38,6 +37,6 @@ std::string_view to_string(errc code) noexcept {
   return "unknown";
 }
 
-error::error(errc code, std::string msg) : std::runtime_error(std::move(msg)), code_(code) {}
+error::error(errc code, const std::string& msg) : std::runtime_error(msg), code_(code) {}
 
 }  // namespace babe::kv

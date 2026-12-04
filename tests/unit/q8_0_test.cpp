@@ -29,7 +29,7 @@ block quantize(const std::array<float, 32>& x) {
 std::array<int, 32> qs_of(const block& b) {
   std::array<int, 32> r{};
   for (size_t j = 0; j < 32; ++j) {
-    r[j] = b.qs[j];
+    r[j] = b.qs[j];  // NOLINT(bugprone-signed-char-misuse): quants are signed by design
   }
   return r;
 }
@@ -66,8 +66,8 @@ TEST(Q8_0, KnownVectorRamp) {
   }
   const block b = quantize(x);
   EXPECT_EQ(b.d, 0x33d0u);
-  const std::array<int, 32> expected{0,  4,  8,  12, 16, 20, 25,  29,  33,  37,  41,
-                                     45, 49, 53, 57, 61, 66, 70,  74,  78,  82,  86,
+  const std::array<int, 32> expected{0,  4,  8,  12,  16,  20,  25,  29,  33,  37, 41,
+                                     45, 49, 53, 57,  61,  66,  70,  74,  78,  82, 86,
                                      90, 94, 98, 102, 107, 111, 115, 119, 123, 127};
   EXPECT_EQ(qs_of(b), expected);
 }

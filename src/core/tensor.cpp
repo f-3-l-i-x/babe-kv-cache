@@ -53,8 +53,7 @@ std::byte* tensor_view::flat_row(int64_t r) const noexcept {
   return row(i1, i23 % ne[2], i23 / ne[2]);
 }
 
-tensor::tensor(std::string name, dtype type, std::array<int64_t, 4> ne, buffer& buf,
-               size_t offset)
+tensor::tensor(std::string name, dtype type, std::array<int64_t, 4> ne, buffer& buf, size_t offset)
     : name_(std::move(name)), offset_(offset), bytes_(0) {
   const dtype_traits& tr = traits(type);
   for (const int64_t n : ne) {

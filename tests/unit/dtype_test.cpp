@@ -59,8 +59,8 @@ TEST(Dtype, RowBytes) {
   EXPECT_EQ(bk::row_bytes(bk::dtype::q8_0, 1024), 1088u);
   EXPECT_EQ(bk::row_bytes(bk::dtype::q8_0, 32), 34u);
   // board: 8 KV heads x 128 = 1024 per layer and token
-  EXPECT_EQ(bk::row_bytes(bk::dtype::f16, 8 * 128) * 2 * 32, 131072u);
-  EXPECT_EQ(bk::row_bytes(bk::dtype::q8_0, 8 * 128) * 2 * 32, 69632u);
+  EXPECT_EQ(bk::row_bytes(bk::dtype::f16, int64_t{8} * 128) * 2 * 32, 131072u);
+  EXPECT_EQ(bk::row_bytes(bk::dtype::q8_0, int64_t{8} * 128) * 2 * 32, 69632u);
 }
 
 TEST(Dtype, RowBytesRejectsPartialBlocksAndNegative) {

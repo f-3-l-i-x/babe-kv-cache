@@ -62,10 +62,11 @@ TEST(TensorView, NonContiguousViews) {
 }
 
 TEST(TensorView, RowAddressing) {
-  std::byte base[1];
+  std::array<std::byte, 96> storage{};  // 4 x 3 x 2 x 2 f16 elements
+  std::byte* base = storage.data();
   const auto v = bk::tensor_view::contiguous(base, bk::dtype::f16, {4, 3, 2, 2});
   EXPECT_EQ(v.row(0), base);
-  EXPECT_EQ(v.row(2, 1, 1), base + 2 * 8 + 1 * 24 + 1 * 48);
+  EXPECT_EQ(v.row(2, 1, 1), base + size_t{2} * 8 + 24 + 48);
   for (int64_t r = 0; r < v.nrows(); ++r) {
     EXPECT_EQ(v.flat_row(r), v.row(r % 3, (r / 3) % 2, r / 6));
   }
@@ -85,7 +86,7 @@ TEST(Tensor, PlacedInBufferWithStreams) {
   const bk::tensor_view s0 = k.stream(0);
   const bk::tensor_view s1 = k.stream(1);
   EXPECT_EQ(s0.data, buf.data());
-  EXPECT_EQ(s1.data, buf.data() + 64 * 2 * 16);
+  EXPECT_EQ(s1.data, buf.data() + size_t{64} * 2 * 16);
   EXPECT_EQ(s1.ne, (ne_t{64, 16, 1, 1}));
   EXPECT_EQ(s1.nb, k.view().nb);
   EXPECT_TRUE(s1.is_contiguous());
@@ -97,14 +98,14 @@ TEST(Tensor, PlacedInBufferWithStreams) {
   EXPECT_EQ(v.offset(), off);
   EXPECT_EQ(v.bytes(), 68u * 16 * 2);
   EXPECT_EQ(reinterpret_cast<uintptr_t>(v.view().data) % 64, 0u);
-  EXPECT_EQ(v.stream(1).data, buf.data() + off + 68 * 16);
+  EXPECT_EQ(v.stream(1).data, buf.data() + off + size_t{68} * 16);
 }
 
 TEST(Tensor, TransposedVLayout) {
   bk::buffer buf(1 << 12, bk::default_allocator());
   // V with v_trans: [kv_size = 16, n_embd_v_gqa = 8, n_stream = 2]
   const bk::tensor vt("v_l0", bk::dtype::f32, {16, 8, 2, 1}, buf, 0);
-  EXPECT_EQ(vt.stream(1).data, buf.data() + 16 * 8 * 4);
+  EXPECT_EQ(vt.stream(1).data, buf.data() + size_t{16} * 8 * 4);
   EXPECT_EQ(vt.view().nb[1], 64u);
 }
 

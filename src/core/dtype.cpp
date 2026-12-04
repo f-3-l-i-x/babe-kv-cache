@@ -10,7 +10,9 @@ namespace babe::kv {
 
 namespace {
 
-std::string dtype_str(dtype t) { return std::to_string(static_cast<uint32_t>(t)); }
+std::string dtype_str(dtype t) {
+  return std::to_string(static_cast<uint32_t>(t));
+}
 
 }  // namespace
 

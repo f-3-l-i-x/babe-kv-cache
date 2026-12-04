@@ -14,7 +14,9 @@ buffer::buffer(size_t bytes, allocator_i& alloc, buffer_init init)
   }
 }
 
-buffer::~buffer() { reset(); }
+buffer::~buffer() {
+  reset();
+}
 
 buffer::buffer(buffer&& other) noexcept
     : data_(std::exchange(other.data_, nullptr)),

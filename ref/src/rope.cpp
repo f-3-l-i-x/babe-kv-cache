@@ -14,8 +14,9 @@ namespace {
 void check_params(int64_t head_dim, const rope_params& rp) {
   if (rp.n_rot <= 0 || rp.n_rot % 2 != 0 || rp.n_rot > head_dim ||
       (rp.mode != rope_mode_norm && rp.mode != rope_mode_neox)) {
-    throw error(errc::invalid_arg, "ref::rope: invalid parameters (n_rot even, <= head_dim; "
-                                   "mode NORM=0 or NEOX=2)");
+    throw error(errc::invalid_arg,
+                "ref::rope: invalid parameters (n_rot even, <= head_dim; "
+                "mode NORM=0 or NEOX=2)");
   }
 }
 
@@ -37,7 +38,8 @@ struct pair_idx {
   int64_t a, b, slot;
 };
 
-pair_idx pair_of(int32_t k, const rope_params& rp) noexcept {
+pair_idx pair_of(int32_t k32, const rope_params& rp) noexcept {
+  const int64_t k = k32;
   if (rp.mode == rope_mode_norm) {
     return {2 * k, 2 * k + 1, 2 * k};
   }
@@ -62,7 +64,9 @@ uint16_t load_h(const std::byte* p) noexcept {
   return h;
 }
 
-void store_h(std::byte* p, uint16_t h) noexcept { std::memcpy(p, &h, sizeof h); }
+void store_h(std::byte* p, uint16_t h) noexcept {
+  std::memcpy(p, &h, sizeof h);
+}
 
 }  // namespace
 

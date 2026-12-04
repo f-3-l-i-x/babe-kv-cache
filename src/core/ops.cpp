@@ -18,7 +18,9 @@ bool valid_shape(const tensor_view& v) noexcept {
          v.ne[3] >= 0 && v.ne[0] % tr->block_elems == 0;
 }
 
-bool is_float_type(dtype t) noexcept { return t == dtype::f32 || t == dtype::f16; }
+bool is_float_type(dtype t) noexcept {
+  return t == dtype::f32 || t == dtype::f16;
+}
 
 float load_elem(const std::byte* p, dtype t) noexcept {
   if (t == dtype::f32) {
@@ -54,7 +56,7 @@ void load_float_row(const std::byte* src, dtype st, float* dst, int64_t n) noexc
 // Convert one dense row of n elements from st (f32|f16) to dt (f32|f16|q8_0).
 void convert_row(const std::byte* src, dtype st, std::byte* dst, dtype dt, int64_t n) noexcept {
   if (st == dt) {
-    std::memcpy(dst, src, *try_row_bytes(st, n));
+    std::memcpy(dst, src, try_row_bytes(st, n).value_or(0));
     return;
   }
   const size_t ss = st == dtype::f32 ? sizeof(float) : sizeof(uint16_t);
@@ -93,8 +95,8 @@ void row_to_f32(const std::byte* src, dtype st, float* dst, int64_t n) noexcept 
 
 bool set_rows(tensor_view dst, const tensor_view& src,
               std::span<const uint32_t> dst_rows) noexcept {
-  if (!valid_shape(dst) || !valid_shape(src) || !is_float_type(src.type) ||
-      !src.has_dense_rows() || !dst.has_dense_rows() || src.ne[0] != dst.ne[0] ||
+  if (!valid_shape(dst) || !valid_shape(src) || !is_float_type(src.type) || !src.has_dense_rows() ||
+      !dst.has_dense_rows() || src.ne[0] != dst.ne[0] ||
       static_cast<uint64_t>(src.nrows()) != dst_rows.size()) {
     return false;
   }
@@ -114,8 +116,8 @@ bool set_rows(tensor_view dst, const tensor_view& src,
 bool set_cols(tensor_view dst_vtrans, const tensor_view& src,
               std::span<const uint32_t> dst_cells) noexcept {
   const tensor_view& d = dst_vtrans;
-  if (!valid_shape(d) || !valid_shape(src) || !is_float_type(src.type) ||
-      !is_float_type(d.type) || !src.has_dense_rows() || src.ne[0] != d.ne[1] ||
+  if (!valid_shape(d) || !valid_shape(src) || !is_float_type(src.type) || !is_float_type(d.type) ||
+      !src.has_dense_rows() || src.ne[0] != d.ne[1] ||
       static_cast<uint64_t>(src.nrows()) != dst_cells.size()) {
     return false;
   }
@@ -166,11 +168,12 @@ bool copy_stream(tensor_view dst, const tensor_view& src) noexcept {
     return false;
   }
   if (dst.is_contiguous() && src.is_contiguous()) {
-    const size_t n = *try_row_bytes(src.type, src.ne[0]) * static_cast<size_t>(src.nrows());
+    const size_t n =
+        try_row_bytes(src.type, src.ne[0]).value_or(0) * static_cast<size_t>(src.nrows());
     std::memmove(dst.data, src.data, n);
     return true;
   }
-  const size_t rb = *try_row_bytes(src.type, src.ne[0]);
+  const size_t rb = try_row_bytes(src.type, src.ne[0]).value_or(0);
   for (int64_t r = 0; r < src.nrows(); ++r) {
     std::memmove(dst.flat_row(r), src.flat_row(r), rb);
   }

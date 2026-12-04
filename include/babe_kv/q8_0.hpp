@@ -30,7 +30,7 @@ namespace babe::kv {
 inline constexpr int64_t qk8_0 = 32;
 
 struct block_q8_0 {
-  uint16_t d;         // scale, IEEE binary16 bits
+  uint16_t d;        // scale, IEEE binary16 bits
   int8_t qs[qk8_0];  // quants
 };
 static_assert(sizeof(block_q8_0) == 34, "block_q8_0 must match ggml's layout");

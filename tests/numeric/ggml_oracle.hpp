@@ -58,8 +58,8 @@ struct block_q8_0 {
 // C for non-finite or out-of-range values; it is spelled out here the way an
 // x86-64 compiler executes it (cvttss2si, low byte), see q8_0.hpp.
 inline int8_t x86_float_to_int8(float r) {
-  const int32_t i = (r >= -2147483648.0f && r < 2147483648.0f) ? static_cast<int32_t>(r)
-                                                                 : INT32_MIN;
+  const int32_t i =
+      (r >= -2147483648.0f && r < 2147483648.0f) ? static_cast<int32_t>(r) : INT32_MIN;
   return static_cast<int8_t>(i);
 }
 
@@ -72,7 +72,7 @@ inline void quantize_row_q8_0_ref(const float* x, block_q8_0* y, int64_t k) {
       amax = ORACLE_MAX(amax, std::fabs(v));
     }
     const float d = amax / ((1 << 7) - 1);
-    const float id = d ? 1.0f / d : 0.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;  // C: `d ? 1.0f/d : 0.0f` (same for NaN)
     y[i].d = ggml_fp32_to_fp16(d);
     for (int j = 0; j < 32; ++j) {
       const float x0 = x[i * 32 + j] * id;
@@ -88,7 +88,7 @@ inline void dequantize_row_q8_0(const block_q8_0* x, float* y, int64_t k) {
   for (int i = 0; i < nb; i++) {
     const float d = ggml_fp16_to_fp32(x[i].d);
     for (int j = 0; j < 32; ++j) {
-      y[i * 32 + j] = x[i].qs[j] * d;
+      y[i * 32 + j] = static_cast<float>(x[i].qs[j]) * d;
     }
   }
 }

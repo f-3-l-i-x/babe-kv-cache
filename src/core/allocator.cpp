@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <new>
@@ -14,14 +15,18 @@ namespace babe::kv {
 
 namespace {
 
-bool is_pow2(size_t v) noexcept { return v != 0 && (v & (v - 1)) == 0; }
+bool is_pow2(size_t v) noexcept {
+  return v != 0 && (v & (v - 1)) == 0;
+}
 
-size_t round_up(size_t v, size_t a) noexcept { return (v + a - 1) / a * a; }
+size_t round_up(size_t v, size_t a) noexcept {
+  return (v + a - 1) / a * a;
+}
 
 void check_align(size_t align) {
   if (!is_pow2(align)) {
-    throw error(errc::invalid_arg, "allocator: alignment " + std::to_string(align) +
-                                       " is not a power of two");
+    throw error(errc::invalid_arg,
+                "allocator: alignment " + std::to_string(align) + " is not a power of two");
   }
 }
 
@@ -37,14 +42,16 @@ class heap_allocator final : public allocator_i {
   void* allocate(size_t bytes, size_t align) override {
     check_align(align);
     const size_t a = align < buffer_alignment ? buffer_alignment : align;
-    const size_t n = round_up(bytes, a);
-    if (n < bytes || n + a < n) {
-      throw error(errc::oom, "allocator: size overflow");
+    // No object may exceed PTRDIFF_MAX; reject before rounding can overflow.
+    if (bytes > static_cast<size_t>(PTRDIFF_MAX) - 2 * a) {
+      throw error(errc::oom,
+                  "allocator: request of " + std::to_string(bytes) + " bytes is too large");
     }
+    const size_t n = round_up(bytes, a);
     void* p = ::operator new(n + a, std::align_val_t{a}, std::nothrow);
     if (p == nullptr) {
-      throw error(errc::oom, "allocator: out of memory allocating " + std::to_string(bytes) +
-                                 " bytes");
+      throw error(errc::oom,
+                  "allocator: out of memory allocating " + std::to_string(bytes) + " bytes");
     }
     auto* user = static_cast<std::byte*>(p) + a;
     std::memcpy(user - sizeof(size_t), &a, sizeof(size_t));
@@ -82,12 +89,13 @@ class mmap_allocator final : public allocator_i {
   void* allocate(size_t bytes, size_t align) override {
     check_align(align);
     const size_t ps = page_size();
-    const size_t len = bytes == 0 ? ps : round_up(bytes, ps);
-    if (len < bytes) {
-      throw error(errc::oom, "lazy_mmap_allocator: size overflow");
-    }
     // Over-allocate if the alignment exceeds the page size, then trim.
     const size_t extra = align > ps ? align : 0;
+    if (bytes > static_cast<size_t>(PTRDIFF_MAX) - extra - ps) {
+      throw error(errc::oom, "lazy_mmap_allocator: request of " + std::to_string(bytes) +
+                                 " bytes is too large");
+    }
+    const size_t len = bytes == 0 ? ps : round_up(bytes, ps);
     void* p = ::mmap(nullptr, len + extra, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) {  // NOLINT(performance-no-int-to-ptr)

@@ -36,9 +36,9 @@ constexpr uint16_t fp32_to_fp16(float f) noexcept {
       // the even value 0.
       return sign;
     }
-    const uint32_t e = ax >> 23;                     // 102 < e <= 112
+    const uint32_t e = ax >> 23;  // 102 < e <= 112
     const uint32_t m = (ax & 0x007FFFFFu) | 0x00800000u;
-    const uint32_t shift = 126u - e;                 // value = m * 2^(e-150) = (m >> shift) * 2^-24
+    const uint32_t shift = 126u - e;  // value = m * 2^(e-150) = (m >> shift) * 2^-24
     uint32_t q = m >> shift;
     const uint32_t rem = m & ((1u << shift) - 1u);
     const uint32_t half = 1u << (shift - 1u);

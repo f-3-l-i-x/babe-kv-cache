@@ -38,10 +38,18 @@ TEST(Error, ThrowAndCatchAsRuntimeError) {
 }
 
 TEST(Error, CodeNamesAreStableAndDistinct) {
-  const bk::errc all[] = {bk::errc::ok,          bk::errc::invalid_arg,    bk::errc::invalid_batch,
-                          bk::errc::no_slot,     bk::errc::unsupported,    bk::errc::refused,
-                          bk::errc::pending_update, bk::errc::state_format, bk::errc::state_mismatch,
-                          bk::errc::io,          bk::errc::oom,            bk::errc::abi,
+  const bk::errc all[] = {bk::errc::ok,
+                          bk::errc::invalid_arg,
+                          bk::errc::invalid_batch,
+                          bk::errc::no_slot,
+                          bk::errc::unsupported,
+                          bk::errc::refused,
+                          bk::errc::pending_update,
+                          bk::errc::state_format,
+                          bk::errc::state_mismatch,
+                          bk::errc::io,
+                          bk::errc::oom,
+                          bk::errc::abi,
                           bk::errc::internal};
   for (size_t i = 0; i < std::size(all); ++i) {
     EXPECT_EQ(static_cast<int32_t>(all[i]), static_cast<int32_t>(i));

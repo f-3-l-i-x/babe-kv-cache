@@ -25,7 +25,9 @@ bool all_zero(const std::byte* p, size_t n) {
   return std::all_of(p, p + n, [](std::byte b) { return b == std::byte{0}; });
 }
 
-uintptr_t addr(const void* p) { return reinterpret_cast<uintptr_t>(p); }
+uintptr_t addr(const void* p) {
+  return reinterpret_cast<uintptr_t>(p);
+}
 
 // Allocator that hands out non-zero memory (like the M4 poison allocator).
 class pattern_allocator final : public bk::allocator_i {
@@ -113,8 +115,8 @@ TEST_P(AllocatorTest, DiscardZeroesIncludingUnalignedEdges) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Allocators, AllocatorTest, ::testing::Values(0, 1),
-                         [](const ::testing::TestParamInfo<int>& info) {
-                           return info.param == 0 ? std::string("heap") : std::string("mmap");
+                         [](const ::testing::TestParamInfo<int>& pinfo) {
+                           return pinfo.param == 0 ? std::string("heap") : std::string("mmap");
                          });
 
 TEST(Allocator, OomIsReported) {
@@ -153,7 +155,7 @@ TEST(Allocator, LazyMmapCostsNoRssUntilTouched) {
   // Touch one page in the middle, then give it back.
   auto* b = static_cast<std::byte*>(p);
   b[gib / 2] = std::byte{1};
-  bk::lazy_mmap_allocator().discard(b + gib / 2 - 4096, 3 * 4096);
+  bk::lazy_mmap_allocator().discard(b + gib / 2 - 4096, size_t{3} * 4096);
   EXPECT_EQ(b[gib / 2], std::byte{0});
   bk::lazy_mmap_allocator().release(p, gib);
 }
@@ -188,7 +190,7 @@ TEST(Buffer, AsAllocatedKeepsAllocatorContent) {
 }
 
 TEST(Buffer, ZeroClearsDataWithMmapAllocator) {
-  bk::buffer buf(3 * 4096 + 100, bk::lazy_mmap_allocator());
+  bk::buffer buf(size_t{3} * 4096 + 100, bk::lazy_mmap_allocator());
   std::memset(buf.data(), 0xCD, buf.size());
   buf.zero();
   EXPECT_TRUE(all_zero(buf.data(), buf.size()));

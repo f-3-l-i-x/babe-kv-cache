@@ -50,7 +50,9 @@ std::vector<std::byte> snapshot(const bk::buffer& b) {
   return {b.data(), b.data() + b.size()};
 }
 
-std::string type_name(bk::dtype t) { return bk::traits(t).name; }
+std::string type_name(bk::dtype t) {
+  return bk::traits(t).name;
+}
 
 class SetRowsTest : public ::testing::TestWithParam<std::tuple<bk::dtype, bk::dtype>> {};
 
@@ -75,8 +77,7 @@ TEST_P(SetRowsTest, ConvertsAndPlacesRows) {
         f[static_cast<size_t>(j)] = value(static_cast<int64_t>(i), j);
       }
       bk::from_f32(dt, f.data(), expect.data(), n_embd);
-      EXPECT_EQ(std::memcmp(k.view().flat_row(rows[i]), expect.data(), rb), 0)
-          << "row " << rows[i];
+      EXPECT_EQ(std::memcmp(k.view().flat_row(rows[i]), expect.data(), rb), 0) << "row " << rows[i];
     }
     // untouched rows stay zero
     for (int64_t r = 0; r < 2 * kv_size; ++r) {
@@ -140,13 +141,14 @@ TEST_P(SetRowsTest, RejectsInvalidInputWithoutWriting) {
   EXPECT_FALSE(bk::ops::get_rows_f32(k.view(), row0, nullptr));
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    AllCombos, SetRowsTest,
-    ::testing::Combine(::testing::Values(bk::dtype::f32, bk::dtype::f16),
-                       ::testing::Values(bk::dtype::f32, bk::dtype::f16, bk::dtype::q8_0)),
-    [](const auto& info) {
-      return type_name(std::get<0>(info.param)) + "_to_" + type_name(std::get<1>(info.param));
-    });
+INSTANTIATE_TEST_SUITE_P(AllCombos, SetRowsTest,
+                         ::testing::Combine(::testing::Values(bk::dtype::f32, bk::dtype::f16),
+                                            ::testing::Values(bk::dtype::f32, bk::dtype::f16,
+                                                              bk::dtype::q8_0)),
+                         [](const auto& pinfo) {
+                           return type_name(std::get<0>(pinfo.param)) + "_to_" +
+                                  type_name(std::get<1>(pinfo.param));
+                         });
 
 TEST(SetRows, QuantizedSourceIsRejected) {
   bk::buffer buf(1 << 12, bk::default_allocator());
@@ -221,13 +223,13 @@ TEST_P(SetColsTest, WritesTransposedV) {
   EXPECT_EQ(snapshot(buf), before);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    FloatCombos, SetColsTest,
-    ::testing::Combine(::testing::Values(bk::dtype::f32, bk::dtype::f16),
-                       ::testing::Values(bk::dtype::f32, bk::dtype::f16)),
-    [](const auto& info) {
-      return type_name(std::get<0>(info.param)) + "_to_" + type_name(std::get<1>(info.param));
-    });
+INSTANTIATE_TEST_SUITE_P(FloatCombos, SetColsTest,
+                         ::testing::Combine(::testing::Values(bk::dtype::f32, bk::dtype::f16),
+                                            ::testing::Values(bk::dtype::f32, bk::dtype::f16)),
+                         [](const auto& pinfo) {
+                           return type_name(std::get<0>(pinfo.param)) + "_to_" +
+                                  type_name(std::get<1>(pinfo.param));
+                         });
 
 TEST(SetCols, Q8_0CannotBeTransposed) {
   bk::buffer buf(1 << 12, bk::default_allocator());
@@ -280,6 +282,6 @@ TEST_P(CopyStreamTest, CopiesOneStreamIntoAnother) {
 
 INSTANTIATE_TEST_SUITE_P(AllTypes, CopyStreamTest,
                          ::testing::Values(bk::dtype::f32, bk::dtype::f16, bk::dtype::q8_0),
-                         [](const auto& info) { return type_name(info.param); });
+                         [](const auto& pinfo) { return type_name(pinfo.param); });
 
 }  // namespace

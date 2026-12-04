@@ -6,6 +6,7 @@
 #include <babe_kv/fp16.hpp>
 #include <babe_kv/q8_0.hpp>
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -38,7 +39,7 @@ int64_t compare_with_oracle(const std::vector<float>& x) {
   bk::dequantize_row_q8_0(got.data(), y_got.data(), n);
   oracle::dequantize_row_q8_0(ref.data(), y_ref.data(), n);
   for (size_t i = 0; i < x.size(); ++i) {
-    if (std::memcmp(&y_got[i], &y_ref[i], sizeof(float)) != 0) {
+    if (std::bit_cast<uint32_t>(y_got[i]) != std::bit_cast<uint32_t>(y_ref[i])) {
       return static_cast<int64_t>(i / 32);
     }
   }
@@ -47,7 +48,7 @@ int64_t compare_with_oracle(const std::vector<float>& x) {
 
 TEST(Q8_0Ref, RandomBlocksAcrossScales) {
   std::mt19937 rng(2024);
-  std::vector<float> x(32 * 256);
+  std::vector<float> x(size_t{32} * 256);
   for (int e = -30; e <= 30; e += 3) {
     const float scale = std::ldexp(1.0f, e);
     std::normal_distribution<float> dist(0.0f, scale);
@@ -64,7 +65,7 @@ TEST(Q8_0Ref, IntegerBlocksWithExactTies) {
   // amax = 127 gives d = 1 and id = 1, so x*id hits .5 exactly.
   std::mt19937 rng(99);
   std::uniform_int_distribution<int> q(-254, 254);
-  std::vector<float> x(32 * 512);
+  std::vector<float> x(size_t{32} * 512);
   for (size_t b = 0; b < x.size() / 32; ++b) {
     for (size_t j = 0; j < 32; ++j) {
       x[b * 32 + j] = static_cast<float>(q(rng)) * 0.5f;
@@ -78,7 +79,7 @@ TEST(Q8_0Ref, RandomBitPatterns) {
   // Arbitrary finite and non-finite floats, including NaN, inf and subnormals.
   std::mt19937 rng(5);
   std::uniform_int_distribution<uint32_t> any;
-  std::vector<float> x(32 * 1024);
+  std::vector<float> x(size_t{32} * 1024);
   for (int rep = 0; rep < 4; ++rep) {
     for (float& v : x) {
       uint32_t u = any(rng);

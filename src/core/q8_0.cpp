@@ -17,8 +17,8 @@ namespace {
 // Define it as x86-64 executes the reference: cvttss2si to int32 (NaN, inf
 // and out-of-range give INT32_MIN), then keep the low byte.
 int8_t to_int8_like_x86(float r) noexcept {
-  const int32_t i = (r >= -2147483648.0f && r < 2147483648.0f) ? static_cast<int32_t>(r)
-                                                                 : INT32_MIN;
+  const int32_t i =
+      (r >= -2147483648.0f && r < 2147483648.0f) ? static_cast<int32_t>(r) : INT32_MIN;
   return static_cast<int8_t>(i);  // modular since C++20
 }
 

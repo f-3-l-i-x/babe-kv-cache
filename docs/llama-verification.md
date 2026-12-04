@@ -1,7 +1,8 @@
 # Verifikation gegen llama.cpp 32da68d
 
 Dieses Dokument sammelt die Ergebnisse der Prüfung aller **(zv)**-Punkte aus
-`docs/plan.md` gegen den llama.cpp-Quelltext (Commit `32da68d`). Die Befunde
+`docs/plan.md` (in der englischen Fassung des Plans: **(tbv)**) gegen den
+llama.cpp-Quelltext (Commit `32da68d`). Die Befunde
 sind die verbindliche Grundlage für die Umsetzung: Wo ein Befund einer
 (zv)-Annahme im Plan widerspricht, gilt der Befund. Ausgenommen sind Stellen,
 die der Plan ausdrücklich als „bewusste Abweichung“ markiert. Jede Abweichung,
