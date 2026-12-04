@@ -1,6 +1,8 @@
 // Loads the module built by babe_kv_add_plugin() (see CMakeLists.txt).
 #include <gtest/gtest.h>
 
+#include <babe_kv/c/babe_kv_plugin.h>
+
 #include <dlfcn.h>
 
 #include <bit>
@@ -8,7 +10,9 @@
 
 namespace {
 
-using entry_fn = const void* const* (*)(const void*, std::uint32_t*);
+// The exact entry type from the ABI header: clang's -fsanitize=function
+// checks it against the type of the function in the module.
+using entry_fn = babe_kv_plugin_entry_v1_fn;
 
 TEST(PluginLinkSmoke, ModuleLinksLoadsAndRuns) {
   void* h = dlopen(BABE_KV_LINK_SMOKE_PLUGIN, RTLD_NOW | RTLD_LOCAL);

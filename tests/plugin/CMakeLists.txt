@@ -12,7 +12,7 @@ babe_kv_set_warnings(babe_kv_link_smoke_plugin)
 babe_kv_add_test(babe_kv_plugin_link_smoke
   LABEL plugin
   SOURCES link_smoke_test.cpp
-  LINK_LIBRARIES ${CMAKE_DL_LIBS})
+  LINK_LIBRARIES babe_kv::c_abi ${CMAKE_DL_LIBS})
 add_dependencies(babe_kv_plugin_link_smoke babe_kv_link_smoke_plugin)
 target_compile_definitions(babe_kv_plugin_link_smoke PRIVATE
   BABE_KV_LINK_SMOKE_PLUGIN="$<TARGET_FILE:babe_kv_link_smoke_plugin>")
