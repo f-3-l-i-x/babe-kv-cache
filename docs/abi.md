@@ -1,30 +1,30 @@
-# Plugin-C-ABI v1
+# Plugin C ABI v1
 
-Dieses Dokument beschreibt die stabile C-Schnittstelle für Speicher-Plugins
-(`include/babe_kv/c/babe_kv_types.h`, `babe_kv_plugin.h`) und die
-Host-C-Fassade (`babe_kv_host.h`). Grundlage ist `plan.md`, Abschnitt 11. Bis
-zum Tag v0.1.0 gilt die ABI als Entwurf.
+This document describes the stable C interface for memory plugins
+(`include/babe_kv/c/babe_kv_types.h`, `babe_kv_plugin.h`) and the
+host C facade (`babe_kv_host.h`). It is based on `plan.md`, section 11. Until
+the tag v0.1.0 the ABI is considered a draft.
 
-## Versionierung
+## Versioning
 
-`BABE_KV_ABI_MAJOR` / `BABE_KV_ABI_MINOR`, Regeln für kompatible Erweiterungen.
+`BABE_KV_ABI_MAJOR` / `BABE_KV_ABI_MINOR`, rules for compatible extensions.
 
-## Einstiegspunkt und Export
+## Entry point and export
 
-Einziges exportiertes Symbol: `babe_kv_plugin_entry_v1`. Durchgesetzt über
-`cmake/plugin.version.map`, versteckte Sichtbarkeit und
-`-Wl,--exclude-libs,ALL` (CMake-Funktion `babe_kv_add_plugin`).
+The only exported symbol: `babe_kv_plugin_entry_v1`. Enforced via
+`cmake/plugin.version.map`, hidden visibility and
+`-Wl,--exclude-libs,ALL` (CMake function `babe_kv_add_plugin`).
 
-## Strukturen und `struct_size`
+## Structures and `struct_size`
 
-## Zeiger-Arrays
+## Pointer arrays
 
 ## Strides
 
-## Out-Parameter
+## Out parameters
 
-## Fehler und Statuscodes
+## Errors and status codes
 
-## Lebensdauer und Threads
+## Lifetime and threads
 
-## Host-C-Fassade (`babe_kv_host.h`)
+## Host C facade (`babe_kv_host.h`)

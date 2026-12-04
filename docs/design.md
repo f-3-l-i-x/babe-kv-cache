@@ -1,106 +1,106 @@
 # Design
 
-Dieses Dokument fasst das Design von `babe_kv` zusammen. Verbindlich ist der
-Plan in [`plan.md`](plan.md); hier stehen Entscheidungen, die sich während der
-Umsetzung ergeben, mit Verweis auf den jeweiligen Planabschnitt.
+This document summarizes the design of `babe_kv`. The plan in
+[`plan.md`](plan.md) is binding; this document records decisions made during
+implementation, with a reference to the relevant plan section.
 
-## Überblick
+## Overview
 
-Siehe `plan.md`, Abschnitt 2 (Architektur-Überblick).
+See `plan.md`, section 2 (architecture overview).
 
-## Kerntypen
+## Core types
 
-Siehe `plan.md`, Abschnitt 4, und die Umsetzungsnotizen M1 unten.
+See `plan.md`, section 4, and the M1 implementation notes below.
 
-## Schnittstelle `memory_i`
+## Interface `memory_i`
 
-Siehe `plan.md`, Abschnitt 5 (inklusive der Verträge V1–V5, L1, L2).
+See `plan.md`, section 5 (including contracts V1–V5, L1, L2).
 
-## Implementierungen
+## Implementations
 
-- `kv` (Abschnitt 6)
-- `kv_iswa` (Abschnitt 7)
-- `recurrent` (Abschnitt 8)
-- `hybrid` (Abschnitt 9)
+- `kv` (section 6)
+- `kv_iswa` (section 7)
+- `recurrent` (section 8)
+- `hybrid` (section 9)
 
-## Registry und Plugins
+## Registry and plugins
 
-Siehe `plan.md`, Abschnitt 11, sowie [`abi.md`](abi.md).
+See `plan.md`, section 11, and [`abi.md`](abi.md).
 
-## Build und Tooling
+## Build and tooling
 
-Siehe `plan.md`, Abschnitt 14.
+See `plan.md`, section 14.
 
-### Umsetzungsnotizen M0
+### Implementation notes M0
 
-- CMake-Minimum ist 3.25 statt 3.24, weil `FetchContent_Declare(... SYSTEM)`
-  die GoogleTest-Header aus dem strengen Warnungsset heraushält.
-- Die Presets heißen `dev-debug`/`dev-release` (mit `-Werror`); `debug` und
-  `release` aus dem Plan existieren zusätzlich ohne `-Werror`.
-- Sanitizer- und Coverage-Flags werden global gesetzt, damit auch GoogleTest
-  instrumentiert ist (für TSan nötig).
-- Installation und `babe_kvTargets.cmake` kommen mit dem ersten installierbaren
-  Target (ab M1); das Config-Template wird schon jetzt im Build-Baum erzeugt.
+- The CMake minimum is 3.25 instead of 3.24, because `FetchContent_Declare(... SYSTEM)`
+  keeps the GoogleTest headers out of the strict warning set.
+- The presets are called `dev-debug`/`dev-release` (with `-Werror`); `debug` and
+  `release` from the plan also exist, without `-Werror`.
+- Sanitizer and coverage flags are set globally so that GoogleTest is
+  instrumented too (required for TSan).
+- Installation and `babe_kvTargets.cmake` come with the first installable
+  target (from M1); the config template is already generated in the build tree.
 
-### Umsetzungsnotizen M1
+### Implementation notes M1
 
-Kerntypen in `include/babe_kv/` und `src/core/`, Referenzmathematik in
-`ref/` (`babe_kv_ref`). Verifizierte Fakten zu den (zv)-Punkten stehen in
-`llama-verification.md`; Abweichungen in `semantics.md` (S-01 bis S-06).
+Core types in `include/babe_kv/` and `src/core/`, reference math in
+`ref/` (`babe_kv_ref`). Verified facts on the (tbv) items are in
+`llama-verification.md`; deviations in `semantics.md` (S-01 to S-06).
 
-- **Export:** `GenerateExportHeader` erzeugt `babe_kv/export.h` im Build-Baum
-  (`BABE_KV_EXPORT`, leer mit `BABE_KV_STATIC_DEFINE`). `babe_kv_static_pic`
-  wird aus denselben Quellen gebaut. Installation und `babe_kvTargets.cmake`
-  sind jetzt aktiv; `babe_kv_ref` wird nur mit `BABE_KV_INSTALL_REF` installiert.
-- **Numerik ohne FMA-Kontraktion:** `babe_kv` und `babe_kv_ref` werden mit
-  `-ffp-contract=off` gebaut, damit gcc und clang dieselben Bits liefern.
-- **`fp16.hpp`** ist header-only und `constexpr` (Ganzzahlarithmetik, siehe
-  S-03); die Hot-Path-Ops inlinen die Konvertierung.
-- **`dtype.hpp`:** zusätzlich `find_traits` (Zeiger oder `nullptr`),
-  `is_valid` und `try_row_bytes` (`std::optional`) als `noexcept`-Varianten
-  für den Hot Path; `traits` und `row_bytes` werfen wie im Plan.
-- **`error`:** Der Konstruktor nimmt `const std::string&`, weil
-  `std::runtime_error` die Nachricht ohnehin kopiert. Dazu `to_string(errc)`.
-- **`allocator_i::release`** ist `noexcept`. Der Heap-Allokator legt die
-  Ausrichtung in einem Präfix ab, weil `release` sie nicht übergeben bekommt
-  und das ausgerichtete `operator delete` (von ASan geprüft) sie braucht.
-  Null-Byte-Anforderungen liefern eindeutige Zeiger. Anforderungen über
-  `PTRDIFF_MAX` sind `error(oom)`.
-- **`buffer`** hat einen dritten Parameter `buffer_init` (Standard `zero`).
-  `buffer_init::as_allocated` lässt den Inhalt des Allokators stehen; das
-  braucht der `poison_allocator` (M4, Plan 13.7), dessen NaN-Muster sonst vom
-  `memset` überschrieben würde.
-- **`tensor_view`** hat Standardwerte und Helfer (`contiguous`,
+- **Export:** `GenerateExportHeader` generates `babe_kv/export.h` in the build tree
+  (`BABE_KV_EXPORT`, empty with `BABE_KV_STATIC_DEFINE`). `babe_kv_static_pic`
+  is built from the same sources. Installation and `babe_kvTargets.cmake`
+  are now active; `babe_kv_ref` is installed only with `BABE_KV_INSTALL_REF`.
+- **Numerics without FMA contraction:** `babe_kv` and `babe_kv_ref` are built with
+  `-ffp-contract=off` so that gcc and clang produce the same bits.
+- **`fp16.hpp`** is header-only and `constexpr` (integer arithmetic, see
+  S-03); the hot-path ops inline the conversion.
+- **`dtype.hpp`:** additionally `find_traits` (pointer or `nullptr`),
+  `is_valid` and `try_row_bytes` (`std::optional`) as `noexcept` variants
+  for the hot path; `traits` and `row_bytes` throw as in the plan.
+- **`error`:** The constructor takes `const std::string&`, because
+  `std::runtime_error` copies the message anyway. Plus `to_string(errc)`.
+- **`allocator_i::release`** is `noexcept`. The heap allocator stores the
+  alignment in a prefix, because `release` does not receive it and the
+  aligned `operator delete` (checked by ASan) needs it.
+  Zero-byte requests return unique pointers. Requests above
+  `PTRDIFF_MAX` are `error(oom)`.
+- **`buffer`** has a third parameter `buffer_init` (default `zero`).
+  `buffer_init::as_allocated` keeps the allocator's contents; this is
+  needed by the `poison_allocator` (M4, plan 13.7), whose NaN pattern would
+  otherwise be overwritten by the `memset`.
+- **`tensor_view`** has default values and helpers (`contiguous`,
   `has_dense_rows`, `nelements`, `nrows`, `row`, `flat_row`).
-  `tensor::stream(s)` schneidet `ne[2]` und liefert bei ungültigem `s` eine
-  Sicht mit `data == nullptr` (der Hot Path wirft nicht). Alle Größen werden
-  geprüft multipliziert (`detail::checked_mul`, Grenze `PTRDIFF_MAX`), Element-
-  und Zeilenzahl müssen in `int64_t` passen (`detail::element_counts_fit`);
-  siehe S-06. `is_contiguous` entspricht `ggml_is_contiguous` genau (auch
-  `nb[0]` ist egal, wenn `ne[0]` genau ein Block ist).
-- **`ops`** liefern `[[nodiscard]] bool` statt `void`: Alle Formen und Indizes
-  werden zuerst geprüft; bei `false` ist `dst` unverändert. Zeilen werden über
-  `ne[1..3]` flach adressiert (Zeile `r = i1 + ne1·(i2 + ne2·i3)`), sodass
-  sowohl Sichten eines Streams als auch Indizes über alle Streams funktionieren.
-  Element-Zugriffe laufen über `memcpy`, Sichten müssen also nicht natürlich
-  ausgerichtet sein. q8_0-Ziele werden blockweise über einen lokalen Block
-  quantisiert. `set_cols` (transponiertes V) unterstützt nur f32/f16 als Ziel.
-- **`ref::attention`** nimmt K/V als `tensor_view` in der `get_k`-Form
-  `{head_dim, n_head_kv, n_kv}`. V darf über Strides transponiert sein
-  (f32/f16). `dense` liest alle Einträge (0·NaN = NaN als Nachweis für das
-  Nullen), `skipping` fasst maskierte Einträge nie an. Eine voll maskierte Zeile
-  ergibt in `dense` NaN und in `skipping` 0.
-- **Config-Paket:** `babe_kvTargets.cmake` wird ohne `OPTIONAL` eingebunden
-  (fehlt die Datei, scheitert `find_package`), `find_dependency(Threads)`
-  kommt erst mit dem ersten Target, das Threads linkt (M6).
-- **Plugin-Linkflags:** `babe_kv_add_plugin` lässt `--no-undefined` bei Clang
-  mit Sanitizern weg (S-05). `tests/plugin` baut schon jetzt ein Smoke-Modul
-  über `babe_kv_add_plugin` und lädt es per `dlopen`, damit Linkprobleme der
-  Plugin-Flags vor M6 auffallen.
-- **`ref::rope`** ist schon in M1 enthalten (Parameter als eigene Struktur
-  `ref::rope_params`); die Überladung mit `rope_spec` als `shift_fn` folgt in M7.
-- **G-12** vergleicht gegen `tests/data/g12_attention.bin`, das
-  `tests/data/gen_g12_attention.py` mit numpy (float64) erzeugt. Die Eingaben
-  sind in f32 exakt, daher reproduzierbar.
-- **Sanitizer lokal:** clang-ASan braucht `libclang-rt-18-dev`, das lokal fehlt;
-  lokal laufen gcc-ASan/UBSan und clang ohne Sanitizer, die CI deckt clang-ASan ab.
+  `tensor::stream(s)` slices `ne[2]` and returns a view with
+  `data == nullptr` for an invalid `s` (the hot path does not throw). All sizes
+  are multiplied with overflow checks (`detail::checked_mul`, limit `PTRDIFF_MAX`);
+  element and row counts must fit in `int64_t` (`detail::element_counts_fit`);
+  see S-06. `is_contiguous` matches `ggml_is_contiguous` exactly (`nb[0]`
+  does not matter either if `ne[0]` is exactly one block).
+- **`ops`** return `[[nodiscard]] bool` instead of `void`: all shapes and indices
+  are checked first; on `false`, `dst` is unchanged. Rows are addressed flatly via
+  `ne[1..3]` (row `r = i1 + ne1·(i2 + ne2·i3)`), so that both views of a single
+  stream and indices across all streams work.
+  Element accesses go through `memcpy`, so views need not be naturally
+  aligned. q8_0 destinations are quantized block by block via a local block.
+  `set_cols` (transposed V) supports only f32/f16 as the destination.
+- **`ref::attention`** takes K/V as a `tensor_view` in the `get_k` shape
+  `{head_dim, n_head_kv, n_kv}`. V may be transposed via strides
+  (f32/f16). `dense` reads all entries (0·NaN = NaN as proof of the
+  zeroing), `skipping` never touches masked entries. A fully masked row
+  yields NaN in `dense` and 0 in `skipping`.
+- **Config package:** `babe_kvTargets.cmake` is included without `OPTIONAL`
+  (if the file is missing, `find_package` fails); `find_dependency(Threads)`
+  only comes with the first target that links Threads (M6).
+- **Plugin link flags:** `babe_kv_add_plugin` omits `--no-undefined` for Clang
+  with sanitizers (S-05). `tests/plugin` already builds a smoke module
+  via `babe_kv_add_plugin` and loads it with `dlopen`, so that link problems with
+  the plugin flags show up before M6.
+- **`ref::rope`** is already included in M1 (parameters as a separate struct
+  `ref::rope_params`); the overload with `rope_spec` as a `shift_fn` follows in M7.
+- **G-12** compares against `tests/data/g12_attention.bin`, which
+  `tests/data/gen_g12_attention.py` generates with numpy (float64). The inputs
+  are exact in f32 and therefore reproducible.
+- **Local sanitizers:** clang ASan needs `libclang-rt-18-dev`, which is missing
+  locally; locally gcc ASan/UBSan and clang without sanitizers run, CI covers clang ASan.

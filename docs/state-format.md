@@ -1,13 +1,13 @@
-# State-Format
+# State format
 
-Dieses Dokument beschreibt das Binärformat von `state_write`/`state_read`
-einschließlich Envelope und Trailer (Länge, CRC). Grundlage ist `plan.md`,
-Abschnitt 10.3 und die State-Teile der Abschnitte 6–9. Das Format ist bewusst
-nicht kompatibel mit den Session-Dateien von llama.cpp.
+This document describes the binary format of `state_write`/`state_read`
+including the envelope and trailer (length, CRC). It is based on `plan.md`,
+section 10.3 and the state parts of sections 6–9. The format is deliberately
+not compatible with llama.cpp's session files.
 
 ## Envelope
 
-## Nutzdaten je Implementierung
+## Payload per implementation
 
 ### `kv`
 
@@ -19,6 +19,6 @@ nicht kompatibel mit den Session-Dateien von llama.cpp.
 
 ## Trailer
 
-## Partielle Zustände (`state_partial_only`)
+## Partial states (`state_partial_only`)
 
-## Kompatibilität und `state_format_id`
+## Compatibility and `state_format_id`

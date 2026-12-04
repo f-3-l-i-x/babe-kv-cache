@@ -1,19 +1,19 @@
-# Policies und Engine-Helfer
+# Policies and engine helpers
 
-Dieses Dokument beschreibt Ebene 2: die vom Betreiber gesetzten
-`memory_params` und die Helfer der Bibliothek `babe_kv_policies`. Grundlage ist
-`plan.md`, Abschnitt 10.
+This document describes layer 2: the `memory_params` set by the operator and
+the helpers of the `babe_kv_policies` library. It is based on `plan.md`,
+section 10.
 
 ## `memory_params`
 
-## Umrechnung `n_ctx` → `kv_size`
+## Converting `n_ctx` → `kv_size`
 
-## Prompt-Cache-Wiederverwendung (`prompt_cache_reuse`)
+## Prompt cache reuse (`prompt_cache_reuse`)
 
-## Context-Shift (`context_shift`)
+## Context shift (`context_shift`)
 
 ## Checkpoints (`checkpoint_store`)
 
-## Rollback nach Rechenfehler (`rollback_batch`)
+## Rollback after a compute error (`rollback_batch`)
 
 ## Chunking (`chunk_sizes`)
