@@ -1,35 +1,34 @@
 # babe-kv-cache
 
-Eine eigenständige C++20-Bibliothek (`babe_kv`), die das Speicher-Subsystem von
-[llama.cpp](https://github.com/ggml-org/llama.cpp) nachbildet: KV-Cache,
-Sliding-Window-Cache (iSWA), rekurrenten Speicher und Hybrid. Dazu kommt eine
-Plugin-Architektur mit eingebauter Registry und `dlopen`-Plugins über eine
-stabile C-ABI v1.
+A standalone C++20 library (`babe_kv`) that re-implements the memory subsystem
+of [llama.cpp](https://github.com/ggml-org/llama.cpp): KV cache,
+sliding-window cache (iSWA), recurrent memory and hybrid memory. On top of that
+it provides a plugin architecture with a built-in registry and `dlopen` plugins
+through a stable C ABI v1.
 
-## Ziel
+## Goals
 
-- Die Speicherverwaltung von llama.cpp (`llama_memory_i`, `llama_kv_cells`,
+- Rebuild llama.cpp's memory management (`llama_memory_i`, `llama_kv_cells`,
   `llama_kv_cache`, `_iswa`, `llama_memory_recurrent`, `llama_memory_hybrid`,
-  `llama_batch_allocr`) ohne llama.cpp und ohne GGML nachbauen.
-- Das Verhalten wird gegen llama.cpp (Commit `32da68d`) geprüft. Jede bewusste
-  Abweichung steht mit Test in [`docs/semantics.md`](docs/semantics.md).
-- **Ebene 1:** Die Modellarchitektur (`model_memory_spec`) wählt die
-  Implementierung. **Ebene 2:** Der Betreiber setzt Policies (`memory_params`).
-- Neue Modellfamilien bekommen ihren Speicher per Plugin, ohne den Kern zu ändern.
-- Nicht enthalten: Modellgraph, GGUF-Loader, Tokenizer, Sampler, GPU-Puffer.
+  `llama_batch_allocr`) without depending on llama.cpp or GGML.
+- Behaviour is checked against llama.cpp (commit `32da68d`). Every deliberate
+  deviation is documented, with a test, in [`docs/semantics.md`](docs/semantics.md).
+- **Level 1:** the model architecture (`model_memory_spec`) picks the
+  implementation. **Level 2:** the operator configures policies (`memory_params`).
+- New model families get their memory through a plugin, without changing the core.
+- Out of scope: model graph, GGUF loader, tokenizer, sampler, GPU buffers.
 
 ## Status
 
-Meilenstein **M0** (Repository-Gerüst, Build, CI) ist umgesetzt. Es gibt noch
-keinen Bibliothekscode, nur einen Smoke-Test. Die Reihenfolge der weiteren
-Meilensteine (M1 bis M11, Schnittlinie v0.1) steht in
-[`docs/plan.md`](docs/plan.md), Abschnitt 15.
+Milestone **M0** (repository scaffold, build, CI) is done. There is no library
+code yet, only a smoke test. The order of the remaining milestones (M1 to M11,
+v0.1 scope) is described in [`docs/plan.md`](docs/plan.md), section 15.
 
 ## Build
 
-Voraussetzungen: Linux, CMake ≥ 3.25, Ninja, gcc ≥ 12 oder clang ≥ 18.
-GoogleTest wird zuerst per `find_package(GTest)` gesucht und sonst per
-FetchContent (Tag `v1.15.2`) geladen.
+Requirements: Linux, CMake ≥ 3.25, Ninja, gcc ≥ 12 or clang ≥ 18.
+GoogleTest is first looked up with `find_package(GTest)` and otherwise fetched
+with FetchContent (tag `v1.15.2`).
 
 ```sh
 cmake --preset dev-debug
@@ -37,50 +36,50 @@ cmake --build --preset dev-debug
 ctest --preset dev-debug
 ```
 
-Presets (Build-Verzeichnis jeweils `build/<preset>`):
+Presets (build directory is always `build/<preset>`):
 
-| Preset | Inhalt |
+| Preset | Purpose |
 |---|---|
-| `dev-debug`, `dev-release` | Entwicklung, Warnungen als Fehler (`BABE_KV_WERROR=ON`) |
+| `dev-debug`, `dev-release` | development, warnings as errors (`BABE_KV_WERROR=ON`) |
 | `asan-ubsan` | AddressSanitizer + UndefinedBehaviorSanitizer (`-fno-sanitize-recover`) |
 | `tsan` | ThreadSanitizer |
-| `coverage` | gcov-Instrumentierung für einen gcovr-Bericht |
-| `debug`, `release` | wie oben, aber ohne `-Werror` |
+| `coverage` | gcov instrumentation for a gcovr report |
+| `debug`, `release` | as above, but without `-Werror` |
 
-Mit clang: `CC=clang CXX=clang++ cmake --preset dev-debug -B build/clang-dev-debug`.
+With clang: `CC=clang CXX=clang++ cmake --preset dev-debug -B build/clang-dev-debug`.
 
-Ohne Netz: `-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=<pfad-zu-googletest>`.
+Offline: `-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=<path-to-googletest>`.
 
-Wichtige CMake-Optionen: `BABE_KV_BUILD_TESTS`, `BABE_KV_WERROR`,
-`BABE_KV_SANITIZE` (`address;undefined` oder `thread`), `BABE_KV_COVERAGE`,
+Important CMake options: `BABE_KV_BUILD_TESTS`, `BABE_KV_WERROR`,
+`BABE_KV_SANITIZE` (`address;undefined` or `thread`), `BABE_KV_COVERAGE`,
 `BABE_KV_SHARED`, `BABE_KV_INSTALL_REF`, `BABE_KV_PYTHON_TESTS`,
 `BABE_KV_CROSSCHECK`.
 
-## Architekturüberblick
+## Architecture overview
 
-- **Kern `babe_kv`:** Basistypen, dtypes (f32, f16, q8_0), Tensorablage,
-  `batch_allocr`, die Schnittstellen `memory_i`/`memory_context_i` und die vier
-  eingebauten Implementierungen `kv`, `kv_iswa`, `recurrent`, `hybrid`.
-- **Registry und Plugins:** `memory_registry` wählt die Implementierung nach
-  Architektur, Plugin-Bindung oder explizitem Override. Plugins sind `.so`-Dateien
-  mit dem einzigen Export `babe_kv_plugin_entry_v1` (C-ABI v1, Details in
+- **Core `babe_kv`:** base types, dtypes (f32, f16, q8_0), tensor storage,
+  `batch_allocr`, the interfaces `memory_i`/`memory_context_i` and the four
+  built-in implementations `kv`, `kv_iswa`, `recurrent`, `hybrid`.
+- **Registry and plugins:** `memory_registry` selects the implementation by
+  architecture, plugin binding or explicit override. Plugins are `.so` files
+  whose only export is `babe_kv_plugin_entry_v1` (C ABI v1, details in
   [`docs/abi.md`](docs/abi.md)).
-- **`babe_kv_policies`:** engine-nahe Helfer (Prompt-Cache-Wiederverwendung,
-  Context-Shift, Checkpoints, Rollback).
-- **`babe_kv_ref`:** Referenz-Attention, RoPE und Spielmodelle als Test-Orakel.
-- **C-Fassade `babe_kv_host.h`:** für Python-Tests und eine spätere Engine.
+- **`babe_kv_policies`:** engine-side helpers (prompt cache reuse, context
+  shift, checkpoints, rollback).
+- **`babe_kv_ref`:** reference attention, RoPE and toy models used as test oracles.
+- **C facade `babe_kv_host.h`:** for Python tests and a future engine.
 
-Weitere Dokumente:
+Further documents:
 
-- [`docs/plan.md`](docs/plan.md): verbindlicher Plan
-- [`docs/design.md`](docs/design.md): Designübersicht
-- [`docs/llama-mapping.md`](docs/llama-mapping.md): Abbildung llama.cpp → babe_kv
-- [`docs/abi.md`](docs/abi.md): Plugin-C-ABI v1
-- [`docs/state-format.md`](docs/state-format.md): State-Format
-- [`docs/semantics.md`](docs/semantics.md): Semantik und Abweichungen von llama.cpp
-- [`docs/policies.md`](docs/policies.md): Policies und Engine-Helfer
+- [`docs/plan.md`](docs/plan.md): binding implementation plan (German)
+- [`docs/design.md`](docs/design.md): design overview
+- [`docs/llama-mapping.md`](docs/llama-mapping.md): mapping llama.cpp → babe_kv
+- [`docs/abi.md`](docs/abi.md): plugin C ABI v1
+- [`docs/state-format.md`](docs/state-format.md): state format
+- [`docs/semantics.md`](docs/semantics.md): semantics and deviations from llama.cpp
+- [`docs/policies.md`](docs/policies.md): policies and engine helpers
 
-## Lizenz
+## License
 
-MIT, siehe [`LICENSE`](LICENSE). Die Logik ist eng an llama.cpp / ggml (MIT)
-angelehnt; die Attribution steht in [`NOTICE`](NOTICE).
+MIT, see [`LICENSE`](LICENSE). The logic closely follows llama.cpp / ggml (MIT);
+attribution is in [`NOTICE`](NOTICE).
