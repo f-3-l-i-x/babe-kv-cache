@@ -7,11 +7,13 @@
 #include <babe_kv/params.hpp>
 #include <babe_kv/state.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -35,6 +37,15 @@ constexpr std::array<uint32_t, 256> make_crc_table() noexcept {
 }
 
 constexpr std::array<uint32_t, 256> crc_table = make_crc_table();
+
+// error(invalid_arg) unless is_valid_state_format_id(id)
+void check_format_id(std::string_view id) {
+  if (!is_valid_state_format_id(id)) {
+    throw error(errc::invalid_arg,
+                "state header: format id must be 1.." + std::to_string(state_max_format_id) +
+                    " printable ASCII characters (length " + std::to_string(id.size()) + ")");
+  }
+}
 
 // ---------------------------------------------------------------------------
 // little-endian encoding
@@ -257,10 +268,8 @@ state_header decode_header(const Read& read) {
   }
   std::string id(len, '\0');
   read(id.data(), len);
-  for (const char ch : id) {
-    if (ch < 0x20 || ch > 0x7E) {
-      fail("format id is not printable ASCII");
-    }
+  if (!is_valid_state_format_id(id)) {
+    fail("format id is not printable ASCII");
   }
   h.state_format_id = std::move(id);
   std::array<std::byte, header_fixed_bytes - 14> b{};
@@ -322,6 +331,13 @@ uint32_t crc32(const void* data, size_t n, uint32_t crc) noexcept {
   return ~c;
 }
 
+bool is_valid_state_format_id(std::string_view id) noexcept {
+  if (id.empty() || id.size() > state_max_format_id) {
+    return false;
+  }
+  return std::all_of(id.begin(), id.end(), [](char ch) { return ch >= 0x20 && ch <= 0x7E; });
+}
+
 size_t state_header::encoded_size() const noexcept {
   return header_fixed_bytes + state_format_id.size();
 }
@@ -358,11 +374,7 @@ state_header make_state_header(const memory_i& mem, const model_memory_spec& spe
 }
 
 void write_state_header(io_write_i& io, const state_header& h) {
-  if (h.state_format_id.empty() || h.state_format_id.size() > state_max_format_id) {
-    throw error(errc::invalid_arg, "state header: format id length " +
-                                       std::to_string(h.state_format_id.size()) + " outside [1, " +
-                                       std::to_string(state_max_format_id) + "]");
-  }
+  check_format_id(h.state_format_id);
   std::vector<std::byte> b(h.encoded_size());
   std::byte* p = b.data();
   std::memcpy(p, state_magic.data(), state_magic.size());
@@ -452,7 +464,9 @@ void check_state_header(const state_header& saved, const state_header& own, seq_
 
 void save_state(const memory_i& mem, const model_memory_spec& spec, const memory_params& params,
                 io_write_i& io, seq_id_t seq, uint32_t flags) {
-  envelope_writer w(io, make_state_header(mem, spec, params, seq, flags));
+  const state_header h = make_state_header(mem, spec, params, seq, flags);
+  check_format_id(h.state_format_id);  // before the implementation writes anything
+  envelope_writer w(io, h);
   mem.state_write(w, seq, flags);
   w.finish();
 }

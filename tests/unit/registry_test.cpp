@@ -84,6 +84,7 @@ struct fake {
     f.version = "1";
     f.caps = caps;
     f.origin = "test";
+    f.state_format_id = "babe.kv.1";  // the fake creates kv caches
     auto calls = supports_calls;
     const bool ok = accept;
     f.supports = [calls, ok](const model_memory_spec&, const memory_params&, std::string* why) {
@@ -149,6 +150,16 @@ TEST(Registry, AddRejectsInvalidFactories) {
   EXPECT_EQ(code_of([&] { reg->add(fk.make(".paged", all_kv_caps)); }), errc::invalid_arg);
   EXPECT_EQ(code_of([&] { reg->add(fk.make("acme.", all_kv_caps)); }), errc::invalid_arg);
   EXPECT_EQ(code_of([&] { reg->add(fk.make("", all_kv_caps)); }), errc::invalid_arg);
+  // state_format_id: 1..255 printable ASCII, as the envelope requires
+  for (const std::string& id : {std::string(), std::string("kv-\xC3\xBC/1"), std::string("fmt\tv1"),
+                                std::string(256, 'x')}) {
+    memory_factory bad_id = fk.make("acme.id", all_kv_caps);
+    bad_id.state_format_id = id;
+    EXPECT_NE(what_of([&] { reg->add(bad_id); }).find("state_format_id"), std::string::npos) << id;
+  }
+  memory_factory max_id = fk.make("acme.maxid", all_kv_caps);
+  max_id.state_format_id = std::string(255, '~');
+  memory_registry::with_builtins()->add(max_id);  // the longest id is accepted
   // missing create
   memory_factory no_create = fk.make("acme.x", all_kv_caps);
   no_create.create = nullptr;

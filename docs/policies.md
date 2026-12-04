@@ -143,8 +143,11 @@ pending (V5).
   next batch, with the last position the sequence holds. It stores
   `state_write(seq, state_partial_only)` (the window or recurrent part) with
   `pos_min` / `pos_max`; a memory without a partial state (plain `kv`) stores
-  the whole sequence (`state_all`). No checkpoint closer than
-  `min_interval_tokens` to the newest earlier one; one of the same length is
+  the whole sequence (`state_all`). A new checkpoint needs more than
+  `min_interval_tokens` positions after the newest earlier one
+  (`pos_max > p + min_interval_tokens`, the server's
+  `n_tokens_start > last.n_tokens + checkpoint_min_step`); with
+  `min_interval_tokens == 0` every call stores, and one of the same length is
   replaced; the oldest is evicted when the sequence has `max_per_seq`.
 - `restore_at_or_before(mem, seq, target)`: the newest checkpoint with
   `pos_max <= target` that can continue at

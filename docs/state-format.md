@@ -25,7 +25,7 @@ header
   char[6]  magic "BABEKV"
   u32      envelope version (1)
   u32      length L of the format id (1..255), then L bytes of
-           state_format_id (printable ASCII, e.g. "babe.kv.1")
+           state_format_id (printable ASCII 0x20..0x7E, e.g. "babe.kv.1")
   u64      spec fingerprint (model_memory_spec::fingerprint, below)
   u32      memory kind (memory_info::kind: 0 attention, 1 attention_swa,
            2 recurrent, 3 hybrid, 4 custom)
@@ -43,6 +43,14 @@ trailer
 ```
 
 The header has `66 + L` bytes (75 for `babe.kv.1`), the trailer 12.
+
+The format id rule (`is_valid_state_format_id`: 1..255 bytes, each printable
+ASCII) is the same on both sides: `write_state_header` and `save_state`
+refuse another id with `invalid_arg` (`save_state` before the implementation
+writes anything), the reader refuses it with `state_format`, and
+`memory_registry::add` and the plugin descriptor check refuse such an id at
+registration (docs/abi.md), so no memory can save a state that no memory can
+load.
 
 **Writing** streams: the header is emitted when the implementation writes
 its first payload byte (or at the end for an empty payload), so a
@@ -66,6 +74,14 @@ untouched. The writer needs neither seek nor a second pass.
    compares length and CRC-32 (`state_format` on a mismatch). Only after the
    commit point does the memory change, so every error leaves it unchanged.
    A short read anywhere is `state_format` ("truncated").
+
+Because the payload is streamed and the CRC-32 is only compared at the commit
+point, damage **inside the payload** is reported by the first check that sees
+it: damage that no longer parses is the implementation's error
+(`state_format` for a malformed payload, but also `state_mismatch`, e.g. a
+flipped `v_trans` gives "V layout differs", or `no_slot`, e.g. a damaged cell
+count), and only damage that still parses reaches the commit point and is
+`state_format` from the trailer. The memory is unchanged in every case.
 
 Bytes after the trailer are not read: several states can follow each other
 in one stream. `verify_state_blob` checks a complete state (header, length,
@@ -162,14 +178,23 @@ A payload format is named by `memory_info::state_format_id` and the factory's
 `state_format_id`. Implementations with the same id read each other's states
 (built-in `kv` and the loopback plugin share `babe.kv.1`, PL-02); a plugin
 without an id gets `<name>/1`. A change of a payload layout needs a new id; a
-change of the envelope a new envelope version. The golden file
-`tests/data/state_v1.bin` (G-17, kv) freezes `babe.kv.1` and envelope
-version 1: it is produced by the independent encoder
-`tests/data/gen_state_v1.py` and must be reproduced byte for byte by
-`save_state`. Regenerate it only together with a deliberate format change:
+change of the envelope a new envelope version. The golden files (G-17, kv)
+freeze `babe.kv.1` and envelope version 1: they are produced by the
+independent encoder `tests/data/gen_state_v1.py`, and `save_state` must
+reproduce each byte for byte (`G17State.*`, `Files/G17Layout.*`), and each
+must load with the expected cells and K/V elements:
+
+| File | Covers |
+|---|---|
+| `state_v1.bin` | whole memory, one unified stream, K f16, V f32, one run of 4 cells with a shared cell (plan 10.3) |
+| `state_v1_vtrans.bin` | transposed V (f16), layer widths 8 and 4, a hole (two cell runs): the element order per dimension and run |
+| `state_v1_seq.bin` | a sequence state: only the cells of sequence 1, each with `n_seq_id = 1` and the id 1, three runs |
+| `state_v1_streams.bin` | three stream blocks, the middle one empty (`cell_count = 0` only), q8_0 rows |
+
+Regenerate them only together with a deliberate format change:
 
 ```
-python3 -I tests/data/gen_state_v1.py tests/data/state_v1.bin
+python3 -I tests/data/gen_state_v1.py tests/data
 ```
 
 ### Model fingerprint

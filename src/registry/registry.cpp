@@ -6,6 +6,7 @@
 #include <babe_kv/params.hpp>
 #include <babe_kv/plugin_loader.hpp>
 #include <babe_kv/registry.hpp>
+#include <babe_kv/state.hpp>
 
 #include <algorithm>
 #include <array>
@@ -45,6 +46,10 @@ void check_new(const memory_factory& f, const std::vector<factory_ptr>& existing
   }
   if (!f.create) {
     fail("create is not set");
+  }
+  if (!is_valid_state_format_id(f.state_format_id)) {
+    fail("state_format_id must be 1.." + std::to_string(state_max_format_id) +
+         " printable ASCII characters");
   }
   if (memory_registry::is_builtin_name(f.name)) {
     if (f.origin != "builtin") {

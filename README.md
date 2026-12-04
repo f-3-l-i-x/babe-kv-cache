@@ -42,7 +42,7 @@ engine policies of M7:
   `load_state` (model fingerprint, params digest, CRC-32) used by the C
   facade; the format is described in
   [`docs/state-format.md`](docs/state-format.md) and frozen by the golden
-  file `tests/data/state_v1.bin`;
+  files `tests/data/state_v1*.bin`;
 - the K-shift (M7): `init_update(shift_fn)` rotates K of every layer by the
   accumulated shifts (`seq_add` / `seq_div`), with the built-in RoPE rotation
   `babe::kv::rope_shift_fn(spec)` for f32, f16 and q8_0 K (also through the

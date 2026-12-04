@@ -265,6 +265,19 @@ TEST(CabiDescriptor, RequiredPointersAndCapConsistency) {  // PL-05
   expect([](desc_copy& x) { x.d.memory_vtbl = nullptr; }, "memory_vtbl is NULL");
   expect([](desc_copy& x) { x.d.mctx_vtbl = nullptr; }, "mctx_vtbl is NULL");
   expect([](desc_copy& x) { x.d.name = nullptr; }, "name is NULL");
+  // a state_format_id the envelope could not write or read is rejected at
+  // load time, not on the first save (also the default "<name>/1")
+  expect([](desc_copy& x) { x.d.state_format_id = ""; }, "state_format_id must be 1..255");
+  expect([](desc_copy& x) { x.d.state_format_id = "kv-\xC3\xBC/1"; }, "printable ASCII");
+  expect([](desc_copy& x) { x.d.state_format_id = "fmt\tv1"; }, "printable ASCII");
+  static const std::string long_id(256, 'x');
+  expect([](desc_copy& x) { x.d.state_format_id = long_id.c_str(); }, "state_format_id");
+  expect(
+      [](desc_copy& x) {
+        x.d.state_format_id = nullptr;
+        x.d.name = "acme.k\xC3\xBC";
+      },
+      "state_format_id (<name>/1) must be");
   expect([](desc_copy& x) { x.m.init_batch = nullptr; }, "memory_vtbl.init_batch");
   expect([](desc_copy& x) { x.m.seq_pos_range = nullptr; }, "memory_vtbl.seq_pos_range");
   expect([](desc_copy& x) { x.c.ubatch_index = nullptr; }, "mctx_vtbl.ubatch_index");

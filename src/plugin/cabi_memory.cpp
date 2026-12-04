@@ -10,6 +10,7 @@
 #include <babe_kv/params.hpp>
 #include <babe_kv/plugin_loader.hpp>
 #include <babe_kv/registry.hpp>
+#include <babe_kv/state.hpp>
 
 #include <algorithm>
 #include <array>
@@ -649,6 +650,13 @@ std::shared_ptr<const plugin_binding> bind_descriptor(const babe_kv_plugin* desc
   b->description = d.description != nullptr ? d.description : "";
   b->state_format_id =
       d.state_format_id != nullptr ? std::string(d.state_format_id) : b->name + "/1";
+  // the envelope writes and reads only such ids; reject the plugin now
+  // rather than fail on every save or load later
+  if (!is_valid_state_format_id(b->state_format_id)) {
+    abi_fail(name, std::string("state_format_id") +
+                       (d.state_format_id == nullptr ? " (<name>/1)" : "") + " must be 1.." +
+                       std::to_string(state_max_format_id) + " printable ASCII characters");
+  }
   b->caps = d.caps & BABE_KV_CAP_ALL_V1_0;  // unknown bits are ignored (rule 4)
   if (d.supports == nullptr) {
     abi_fail(name, "supports is NULL");

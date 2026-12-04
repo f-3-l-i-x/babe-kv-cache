@@ -1,5 +1,5 @@
-// Minimal memory_i for batch_allocr tests: position ranges per sequence and a
-// stream count. Every operation batch_allocr does not use throws
+// Minimal memory_i for batch_allocr and envelope tests: position ranges per
+// sequence, a stream count and a state_format_id. Every other operation throws
 // error(unsupported).
 #pragma once
 
@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <map>
 #include <ostream>
+#include <string>
 #include <utility>
 
 namespace babe::kv::test {
@@ -17,6 +18,8 @@ namespace babe::kv::test {
 class fake_memory final : public memory_i {
  public:
   explicit fake_memory(uint32_t n_stream = 1) { info_.n_stream = n_stream; }
+
+  void set_state_format_id(std::string id) { info_.state_format_id = std::move(id); }
 
   /// Sequence s holds the positions [p_min, p_max].
   void set_range(seq_id_t s, pos_t p_min, pos_t p_max) { ranges_[s] = {p_min, p_max}; }

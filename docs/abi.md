@@ -217,6 +217,12 @@ prefix `"<vendor>.<name>"`, unique) and binding conflicts (PL-09).
   with its error.
 - The descriptor check reads nothing beyond `abi_minor` before `abi_major` is
   known to be 1: another major has another layout (S-43).
+- `state_format_id` (or the default `<name>/1` when it is NULL) must be 1..255
+  printable ASCII characters (0x20..0x7E), the rule of the state envelope
+  (docs/state-format.md); an empty, longer or non-ASCII id (also one that
+  comes from a non-ASCII plugin name) fails the descriptor check, so the
+  plugin is refused at load time instead of failing on every save or load.
+  `memory_registry::add` applies the same rule to in-process factories (S-51).
 - Errors: `dlopen` failure (missing file, not an ELF, unresolved symbol) →
   `error(io)` with the `dlerror()` text (PL-06/07); missing entry symbol →
   `error(abi)` "not a v1 plugin"; entry returning NULL or 0 descriptors and

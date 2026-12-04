@@ -274,6 +274,28 @@ TEST_F(PromptCacheReuse, CheckpointRestoresWhenTheLiveStateCannotBeKept) {
   kv_.check_invariants();
 }
 
+TEST_F(PromptCacheReuse, CheckpointHoldingTheFirstUnsharedTokenIsDropped) {
+  // the server erases checkpoints with n_tokens > n_prefix: one whose last
+  // token sits at n_prefix holds a token the new prompt does not share, and a
+  // later restore of it would silently reuse that token (S-48 (2))
+  pol::checkpoint_store store(8, 0);
+  ASSERT_TRUE(kv_.seq_rm(0, 31, -1));
+  ASSERT_TRUE(store.maybe_checkpoint(kv_, 0, 30));  // tokens 0..30
+  ASSERT_TRUE(kv_.seq_rm(0, 30, -1));
+  ASSERT_TRUE(store.maybe_checkpoint(kv_, 0, 29));  // tokens 0..29
+  ASSERT_EQ(decode_run(kv_, balloc_, 0, 30, 10).status, memory_status::success);
+  const std::vector<int32_t> cached(cached_.begin(), cached_.begin() + 40);
+  const std::vector<int32_t> prompt =
+      concat(std::vector<int32_t>(cached_.begin(), cached_.begin() + 30), ids(9000, 5));
+  const pol::reuse_result r =
+      pol::prompt_cache_reuse(kv_, 0, cached, prompt, &store, pol::reuse_options{});
+  EXPECT_EQ(r.n_prefix, 30u);
+  EXPECT_EQ(r.n_past, 30);  // the live state is kept; n_past + 1 would keep 30
+  EXPECT_FALSE(r.from_checkpoint);
+  ASSERT_EQ(store.checkpoints(0).size(), 1u);  // 30 (= n_prefix) dropped, 29 kept
+  EXPECT_EQ(store.checkpoints(0)[0].pos_max, 29);
+}
+
 TEST_F(PromptCacheReuse, KeptStateDropsCheckpointsBehindTheSharedPrefix) {
   pol::checkpoint_store store(8, 0);
   ASSERT_TRUE(store.maybe_checkpoint(kv_, 0, 59));
@@ -413,12 +435,18 @@ TEST(CheckpointStore, SpacingEvictionAndReplacement) {
   ASSERT_EQ(decode_run(kv, balloc, 0, 10, 4).status, memory_status::success);
   EXPECT_FALSE(store.maybe_checkpoint(kv, 0, 13));  // 13 < 9 + 8
   ASSERT_EQ(decode_run(kv, balloc, 0, 14, 4).status, memory_status::success);
-  EXPECT_TRUE(store.maybe_checkpoint(kv, 0, 17));
-  ASSERT_EQ(decode_run(kv, balloc, 0, 18, 8).status, memory_status::success);
-  EXPECT_TRUE(store.maybe_checkpoint(kv, 0, 25));  // the oldest (9) is evicted
+  // exactly the minimum spacing is not enough: the server needs
+  // n_tokens_start > last.n_tokens + checkpoint_min_step (18 > 10 + 8 is false)
+  EXPECT_FALSE(store.maybe_checkpoint(kv, 0, 17));
+  ASSERT_EQ(decode_run(kv, balloc, 0, 18, 1).status, memory_status::success);
+  EXPECT_TRUE(store.maybe_checkpoint(kv, 0, 18));
+  ASSERT_EQ(decode_run(kv, balloc, 0, 19, 8).status, memory_status::success);
+  EXPECT_FALSE(store.maybe_checkpoint(kv, 0, 26));  // 26 == 18 + 8
+  ASSERT_EQ(decode_run(kv, balloc, 0, 27, 1).status, memory_status::success);
+  EXPECT_TRUE(store.maybe_checkpoint(kv, 0, 27));  // the oldest (9) is evicted
   ASSERT_EQ(store.checkpoints(0).size(), 2u);
-  EXPECT_EQ(store.checkpoints(0)[0].pos_max, 17);
-  EXPECT_EQ(store.checkpoints(0)[1].pos_max, 25);
+  EXPECT_EQ(store.checkpoints(0)[0].pos_max, 18);
+  EXPECT_EQ(store.checkpoints(0)[1].pos_max, 27);
   EXPECT_EQ(store.size(), 2u);
   EXPECT_GT(store.bytes(), 0u);
   // a plain cache has no partial state: the whole sequence is stored
@@ -426,19 +454,19 @@ TEST(CheckpointStore, SpacingEvictionAndReplacement) {
   EXPECT_EQ(store.checkpoints(0)[0].pos_min, 0);
   // without spacing, a checkpoint of the same length replaces the old one
   pol::checkpoint_store dense(4, 0);
-  EXPECT_TRUE(dense.maybe_checkpoint(kv, 0, 25));
-  EXPECT_TRUE(dense.maybe_checkpoint(kv, 0, 25));
+  EXPECT_TRUE(dense.maybe_checkpoint(kv, 0, 27));
+  EXPECT_TRUE(dense.maybe_checkpoint(kv, 0, 27));
   EXPECT_EQ(dense.checkpoints(0).size(), 1u);
-  dense.invalidate_after(0, 26);
+  dense.invalidate_after(0, 28);
   EXPECT_EQ(dense.size(), 1u);
-  dense.invalidate_after(0, 25);
+  dense.invalidate_after(0, 27);
   EXPECT_EQ(dense.size(), 0u);
   store.clear(0);
   EXPECT_EQ(store.size(), 0u);
   EXPECT_TRUE(store.checkpoints(3).empty());
   // a pending shift: state_write refuses (V5)
   kv.seq_add(0, 0, -1, 1);
-  EXPECT_EQ(code_of([&] { (void)store.maybe_checkpoint(kv, 0, 26); }), errc::pending_update);
+  EXPECT_EQ(code_of([&] { (void)store.maybe_checkpoint(kv, 0, 28); }), errc::pending_update);
 }
 
 TEST(CheckpointStore, SlidingWindowCacheStoresThePartialState) {
@@ -482,6 +510,49 @@ TEST(CheckpointStore, RestoreTakesTheNewestUsableCheckpoint) {
   EXPECT_FALSE(store.restore_at_or_before(kv, 1, 5).has_value());
   EXPECT_EQ(code_of([&] { (void)store.restore_at_or_before(kv, -1, 5); }), errc::invalid_arg);
   kv.check_invariants();
+}
+
+TEST(CheckpointStore, SlidingWindowRestoreSkipsACheckpointAfterTheTarget) {
+  // a partial checkpoint of a window cache holds only the window of its own
+  // pos_max, while can_continue_at runs on the recorded seq_pos_min: only the
+  // pos_max <= target rule keeps a checkpoint at target + 1 from being used
+  // to continue at target without the cell at target + 1 - n_swa
+  model_memory_spec spec = small_spec();
+  spec.swa = swa_type::standard;
+  spec.n_swa = 4;
+  for (auto& l : spec.layers) {
+    l.kind = layer_kind::attn_swa;
+  }
+  const pos_t target = 10;
+  for (const bool with_neighbour : {false, true}) {
+    SCOPED_TRACE(with_neighbour ? "checkpoints at target and target + 1" : "only target + 1");
+    kv_cache kv(spec, small_params(32));
+    batch_allocr balloc;
+    pol::checkpoint_store store(4, 0);
+    ASSERT_EQ(decode_run(kv, balloc, 0, 0, target + 1).status, memory_status::success);
+    if (with_neighbour) {
+      ASSERT_TRUE(store.maybe_checkpoint(kv, 0, target));  // window target-3..target
+    }
+    ASSERT_EQ(decode_run(kv, balloc, 0, target + 1, 1).status, memory_status::success);
+    ASSERT_TRUE(store.maybe_checkpoint(kv, 0, target + 1));  // window target-2..target+1
+    ASSERT_EQ(store.checkpoints(0).back().flags, state_partial_only);
+    // the recorded pos_min lets the checkpoint at target + 1 pass can_continue_at
+    ASSERT_LE(store.checkpoints(0).back().pos_min, pol::first_visible(kv.info(), target));
+    ASSERT_TRUE(kv.seq_rm(0, -1, -1));
+    const uint64_t d = kv.state_digest();
+    const std::optional<pos_t> n = store.restore_at_or_before(kv, 0, target);
+    if (!with_neighbour) {
+      EXPECT_FALSE(n.has_value());
+      EXPECT_EQ(kv.state_digest(), d);
+      continue;
+    }
+    ASSERT_TRUE(n.has_value());
+    EXPECT_EQ(n.value_or(-1), target);
+    // token `target` sees target-3..target: the cells target-3..target-1 are there
+    EXPECT_EQ(kv.seq_pos_min(0), target - 3);
+    EXPECT_EQ(kv.seq_pos_max(0), target - 1);
+    kv.check_invariants();
+  }
 }
 
 TEST(CheckpointStore, CheckpointThatDoesNotLoadIsSkipped) {
@@ -607,12 +678,14 @@ TEST(Rollback, UbatchRemovesEverySequenceFromItsSmallestPosition) {
   batch_allocr balloc;
   ASSERT_EQ(decode_run(kv, balloc, 0, 0, 10).status, memory_status::success);
   ASSERT_EQ(decode_run(kv, balloc, 1, 0, 10).status, memory_status::success);
-  // a failed ubatch: seq 0 at 7, 8; a token of both sequences at 9 (llama.cpp
-  // would roll back only its first sequence)
+  // a failed ubatch: seq 0 at 7, 8; a token of both sequences at 9 whose
+  // second id is 1, the only token of seq 1 in the ubatch. llama.cpp rolls
+  // back only the first id of a token, so it would leave seq 1 at 9 although
+  // that cell's data was never computed (S-48 (5), D5)
   const std::vector<pos_t> pos{7, 8, 9};
   const std::vector<int32_t> n_seq{1, 1, 2};
   const seq_id_t s0[] = {0};
-  const seq_id_t s01[] = {1, 0};
+  const seq_id_t s01[] = {0, 1};
   const std::vector<const seq_id_t*> seq_ptr{s0, s0, s01};
   ubatch ub;
   ub.n_tokens = 3;

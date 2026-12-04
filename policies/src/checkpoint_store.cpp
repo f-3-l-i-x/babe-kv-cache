@@ -43,7 +43,11 @@ bool checkpoint_store::maybe_checkpoint(const memory_i& mem, seq_id_t seq, pos_t
       newest = std::max(newest, c.pos_max);
     }
   }
-  if (newest >= 0 && static_cast<int64_t>(pos_max) < static_cast<int64_t>(newest) + min_interval_) {
+  // the server stores only if n_tokens_start > last.n_tokens +
+  // checkpoint_min_step (n_tokens = pos_max + 1), i.e. strictly more than
+  // the minimum spacing; 0 means no minimum (a same-length one is replaced)
+  if (newest >= 0 && min_interval_ > 0 &&
+      static_cast<int64_t>(pos_max) <= static_cast<int64_t>(newest) + min_interval_) {
     return false;
   }
   checkpoint c;

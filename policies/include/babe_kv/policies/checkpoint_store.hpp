@@ -34,7 +34,8 @@ struct checkpoint {
 class checkpoint_store {
  public:
   /// At most max_per_seq checkpoints per sequence (0 disables the store);
-  /// a new checkpoint needs pos_max >= last pos_max + min_interval_tokens.
+  /// a new checkpoint needs pos_max > last pos_max + min_interval_tokens
+  /// (the server's n_tokens_start > last.n_tokens + checkpoint_min_step).
   /// The server defaults are 32 and 8192 (n_ctx_checkpoints,
   /// checkpoint_min_step); the plan's defaults are smaller.
   explicit checkpoint_store(uint32_t max_per_seq = 8, uint32_t min_interval_tokens = 512) noexcept
@@ -44,8 +45,8 @@ class checkpoint_store {
   /// next batch (the server creates it before llama_decode, so it holds what
   /// is already in the memory). pos_max is the last position of seq in the
   /// memory (error(invalid_arg) otherwise). Stored unless the store is
-  /// disabled, seq is empty, or pos_max < p + min_interval_tokens, where p is
-  /// the largest pos_max <= pos_max among the checkpoints of seq (with
+  /// disabled, seq is empty, or pos_max <= p + min_interval_tokens, where p
+  /// is the largest pos_max <= pos_max among the checkpoints of seq (with
   /// min_interval_tokens == 0 always). A checkpoint with the same pos_max is
   /// replaced; when seq has max_per_seq checkpoints, the oldest is dropped.
   /// Returns true if a checkpoint was stored. Errors of state_write

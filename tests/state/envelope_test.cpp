@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "fake_memory.hpp"
 #include "state_test_util.hpp"
 
 namespace babe::kv::test {
@@ -97,6 +98,33 @@ TEST(StateEnvelope, HeaderRoundtrip) {
   }
   h.state_format_id.assign(256, 'x');
   EXPECT_EQ(code_of([&] { write_state_header(w, h); }), errc::invalid_arg);
+}
+
+TEST(StateEnvelope, FormatIdsFollowOneRuleOnBothSides) {
+  EXPECT_TRUE(is_valid_state_format_id("babe.kv.1"));
+  EXPECT_TRUE(is_valid_state_format_id(" ~"));
+  EXPECT_TRUE(is_valid_state_format_id(std::string(255, 'x')));
+  EXPECT_FALSE(is_valid_state_format_id(""));
+  EXPECT_FALSE(is_valid_state_format_id(std::string(256, 'x')));
+  EXPECT_FALSE(is_valid_state_format_id("kv-\xC3\xBC/1"));  // UTF-8
+  EXPECT_FALSE(is_valid_state_format_id("fmt\tv1"));
+  EXPECT_FALSE(is_valid_state_format_id(std::string("a\0b", 3)));
+  EXPECT_FALSE(is_valid_state_format_id("\x7F"));
+  // the writer refuses what the reader would refuse
+  for (const char* id : {"kv-\xC3\xBC/1", "fmt\tv1", ""}) {
+    state_header h;
+    h.state_format_id = id;
+    buffer_writer w;
+    EXPECT_EQ(code_of([&] { write_state_header(w, h); }), errc::invalid_arg) << id;
+    EXPECT_EQ(w.n_bytes(), 0u);
+    // and save_state refuses before the implementation runs (fake_memory's
+    // state_write would throw unsupported)
+    fake_memory m;
+    m.set_state_format_id(id);
+    EXPECT_EQ(code_of([&] { save_state(m, state_spec(), state_params(8), w); }), errc::invalid_arg)
+        << id;
+    EXPECT_EQ(w.n_bytes(), 0u);
+  }
 }
 
 TEST(StateEnvelope, SaveAndLoad) {
@@ -198,6 +226,34 @@ TEST(StateEnvelope, MismatchesAreFoundBeforeThePayload) {  // P-STATE
   // the partial state of a cache without a window is empty and loads as a no-op
   EXPECT_EQ(load_into(m, spec, params, partial, 1, state_partial_only), errc::ok);
   EXPECT_EQ(m.seq_pos_max(1), 1);
+}
+
+TEST(StateEnvelope, PayloadDamageIsReportedByTheFirstCheckThatSeesIt) {  // S-44, S-45
+  // load_state's contract: the CRC is checked at the commit point, after the
+  // implementation parsed the payload; damage that does not parse is the
+  // implementation's error, damage that parses is state_format
+  const model_memory_spec spec = state_spec(false, 1);
+  const memory_params params = state_params(8, 1, true);
+  kv_cache a(spec, params);
+  decode_run_data(a, 0, 0, 2);
+  const std::vector<std::byte> blob = save(a, spec, params, -1);
+  const size_t payload = verify_state_blob(blob).header_bytes;
+  const size_t v_trans_at = payload + 4 + 4 + size_t{2} * 12;  // n_stream, cell_count, 2 cells
+  const auto load_flipped = [&](size_t at, uint8_t bit) {
+    std::vector<std::byte> bad = blob;
+    bad[at] ^= std::byte{bit};
+    kv_cache b(spec, params);
+    decode_run_data(b, 0, 0, 3);
+    const uint64_t d0 = b.state_digest();
+    buffer_reader r(bad);
+    const errc e = code_of([&] { load_state(b, spec, params, r); });
+    EXPECT_EQ(b.state_digest(), d0);
+    return e;
+  };
+  EXPECT_EQ(load_flipped(v_trans_at, 1), errc::state_mismatch);        // "V layout differs"
+  EXPECT_EQ(load_flipped(payload + 7, 0x80), errc::no_slot);           // cell_count 2^31 + 2
+  EXPECT_EQ(load_flipped(payload + 8 + 4, 0x02), errc::state_format);  // n_seq_id 3: malformed
+  EXPECT_EQ(load_flipped(v_trans_at + 28, 0x01), errc::state_format);  // a K byte: the CRC
 }
 
 TEST(StateEnvelope, TruncationAndDamageLeaveTheMemoryUnchanged) {  // P-STATE, S-44

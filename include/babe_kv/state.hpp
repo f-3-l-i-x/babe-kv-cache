@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace babe::kv {
 
@@ -41,6 +42,11 @@ inline constexpr uint32_t state_envelope_version = 1;
 inline constexpr size_t state_trailer_bytes = 12;
 /// Longest state_format_id the envelope accepts.
 inline constexpr size_t state_max_format_id = 255;
+
+/// true if `id` can name a state format: 1..state_max_format_id bytes, each
+/// printable ASCII (0x20..0x7E). The envelope writes and reads only such ids;
+/// memory_registry::add and the plugin descriptor check apply the same rule.
+[[nodiscard]] BABE_KV_EXPORT bool is_valid_state_format_id(std::string_view id) noexcept;
 
 /// Decoded envelope header (docs/state-format.md, "Envelope").
 struct state_header {
@@ -76,8 +82,8 @@ struct state_header {
                                                             const memory_params& params,
                                                             seq_id_t seq, uint32_t flags);
 
-/// Encodes a header (little-endian). error(invalid_arg) for a format id
-/// longer than state_max_format_id.
+/// Encodes a header (little-endian). error(invalid_arg) for a format id that
+/// is not is_valid_state_format_id.
 BABE_KV_EXPORT void write_state_header(io_write_i& io, const state_header& h);
 
 /// Reads and decodes a header. error(state_format) for a wrong magic or a
@@ -97,18 +103,27 @@ BABE_KV_EXPORT void check_state_header(const state_header& saved, const state_he
 
 /// Writes header, payload (mem.state_write(seq, flags)) and trailer. Errors
 /// of state_write propagate (pending_update before anything is written).
+/// error(invalid_arg) before state_write runs if mem.info().state_format_id
+/// is not is_valid_state_format_id.
 BABE_KV_EXPORT void save_state(const memory_i& mem, const model_memory_spec& spec,
                                const memory_params& params, io_write_i& io, seq_id_t seq = -1,
                                uint32_t flags = state_all);
 
 /// Reads a state written by save_state into `mem` as (seq, flags); seq may
 /// differ from the saved sequence (both >= 0). Atomic: on any error the
-/// memory is unchanged (state_mismatch for an incompatible header,
-/// state_format for a truncated or damaged state or a wrong trailer, the
-/// implementation's error otherwise). Exception: an implementation that
-/// never calls io_read_i::commit_point (a third-party plugin) has its trailer
-/// checked afterwards; if that fails, the target (seq, or the whole memory
-/// for -1) is cleared before error(state_format) is thrown.
+/// memory is unchanged. Errors: state_mismatch for an incompatible header;
+/// state_format for a wrong magic, a malformed header, truncation anywhere or
+/// a wrong trailer; otherwise the implementation's error. The payload is
+/// streamed and its CRC-32 is only checked at the implementation's commit
+/// point, after the implementation has parsed the whole payload, so damage
+/// inside the payload is reported by the first check that sees it: the
+/// implementation's state_format, state_mismatch (e.g. kv: "V layout
+/// differs") or no_slot (e.g. a damaged cell count), and only damage that
+/// still parses as state_format from the trailer. Exception: an
+/// implementation that never calls io_read_i::commit_point (a third-party
+/// plugin) has its trailer checked afterwards; if that fails, the target
+/// (seq, or the whole memory for -1) is cleared before error(state_format) is
+/// thrown.
 BABE_KV_EXPORT void load_state(memory_i& mem, const model_memory_spec& spec,
                                const memory_params& params, io_read_i& io, seq_id_t seq = -1,
                                uint32_t flags = state_all);
