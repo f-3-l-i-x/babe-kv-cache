@@ -167,18 +167,25 @@ TEST(HostFacade, RegistryInfoAndSelection) {
   uint32_t n = 0;
   ASSERT_EQ(babe_kv_registry_load_plugin(reg.r, BABE_KV_LOOPBACK_PLUGIN, &n, &err), BABE_KV_OK)
       << err.message;
-  EXPECT_EQ(n, 1u);
-  ASSERT_EQ(babe_kv_registry_count(reg.r), 2u);
+  EXPECT_EQ(n, 2u);  // babe.loopback.kv and babe.loopback.kv_iswa
+  ASSERT_EQ(babe_kv_registry_count(reg.r), 4u);
   babe_kv_factory_info fi{};
   fi.struct_size = sizeof(fi);
   ASSERT_EQ(babe_kv_registry_info(reg.r, 0, &fi, &err), BABE_KV_OK);
   EXPECT_STREQ(fi.name, "kv");
   EXPECT_STREQ(fi.origin, "builtin");
   ASSERT_EQ(babe_kv_registry_info(reg.r, 1, &fi, &err), BABE_KV_OK);
+  EXPECT_STREQ(fi.name, "kv_iswa");
+  EXPECT_STREQ(fi.origin, "builtin");
+  EXPECT_STREQ(fi.state_format_id, "babe.kv_iswa.1");
+  ASSERT_EQ(babe_kv_registry_info(reg.r, 2, &fi, &err), BABE_KV_OK);
   EXPECT_STREQ(fi.name, "babe.loopback.kv");
   EXPECT_STREQ(fi.state_format_id, "babe.kv.1");
   EXPECT_NE((fi.caps & BABE_KV_CAP_ATTN_FULL), 0u);
-  EXPECT_EQ(babe_kv_registry_info(reg.r, 2, &fi, &err), BABE_KV_E_INVALID);
+  ASSERT_EQ(babe_kv_registry_info(reg.r, 3, &fi, &err), BABE_KV_OK);
+  EXPECT_STREQ(fi.name, "babe.loopback.kv_iswa");
+  EXPECT_STREQ(fi.state_format_id, "babe.kv_iswa.1");
+  EXPECT_EQ(babe_kv_registry_info(reg.r, 4, &fi, &err), BABE_KV_E_INVALID);
   // out-parameter rule: a caller with a smaller struct gets only that much
   babe_kv_factory_info small{};
   small.struct_size = offsetof(babe_kv_factory_info, version);
@@ -361,6 +368,78 @@ struct shift_counter {
 // babe_kv_update_rope: the built-in RoPE K-shift, for the built-in kv and the
 // loopback plugin (through the C ABI's shift callback). The rows read back
 // equal babe::kv::rope_shift_rows of the written rows.
+// kv_iswa through the facade (M8): selected by the architecture (mixed full
+// and sliding-window layers) and created from the loopback plugin; the
+// window applies to the SWA layer only.
+TEST(HostFacade, IswaThroughTheRegistryAndTheLoopback) {
+  for (const bool plugin : {false, true}) {
+    SCOPED_TRACE(plugin ? "loopback" : "registry");
+    const registry_guard reg;
+    babe_kv_error err = make_err();
+    c_spec s(2, 2, 4, 32, 1);
+    s.layers[1].kind = BABE_KV_LAYER_ATTN_SWA;
+    s.spec.swa_type = BABE_KV_SWA_STANDARD;
+    s.spec.n_swa = 4;
+    s.params.n_ubatch = 8;  // SWA child: min(32, 4 + 8) = 12 cells
+    uint32_t kind = 0;
+    ASSERT_EQ(babe_kv_spec_classify(&s.spec, &kind, &err), BABE_KV_OK);
+    EXPECT_EQ(kind, static_cast<uint32_t>(BABE_KV_KIND_ATTENTION_SWA));
+    babe_kv_handle* h = nullptr;
+    if (plugin) {
+      ASSERT_EQ(babe_kv_create_from_plugin(BABE_KV_LOOPBACK_PLUGIN, "babe.loopback.kv_iswa",
+                                           &s.spec, &s.params, &h, &err),
+                BABE_KV_OK)
+          << err.message;
+    } else {
+      std::vector<char> name(64);
+      ASSERT_EQ(babe_kv_registry_select(reg.r, &s.spec, &s.params, nullptr, name.data(),
+                                        static_cast<uint32_t>(name.size()), nullptr, 0, &err),
+                BABE_KV_OK);
+      EXPECT_STREQ(name.data(), "kv_iswa");
+      ASSERT_EQ(babe_kv_create(reg.r, &s.spec, &s.params, nullptr, &h, &err), BABE_KV_OK)
+          << err.message;
+    }
+    babe_kv_memory_info info{};
+    info.struct_size = sizeof(info);
+    ASSERT_EQ(babe_kv_info(h, &info, &err), BABE_KV_OK);
+    EXPECT_STREQ(info.name, plugin ? "babe.loopback.kv_iswa" : "kv_iswa");
+    EXPECT_STREQ(info.state_format_id, "babe.kv_iswa.1");
+    EXPECT_EQ(info.kind, static_cast<uint32_t>(BABE_KV_KIND_ATTENTION_SWA));
+    EXPECT_EQ(info.swa_type, static_cast<uint32_t>(BABE_KV_SWA_STANDARD));
+    EXPECT_EQ(info.n_swa, 4u);
+    EXPECT_EQ(info.can_shift, 0u);  // the children differ in size
+    ASSERT_EQ(decode(h, range(0, 20), 8, 8), BABE_KV_OK);
+    babe_kv_pos lo = 0;
+    babe_kv_pos hi = 0;
+    ASSERT_EQ(babe_kv_seq_pos_range(h, 0, &lo, &hi, &err), BABE_KV_OK);
+    EXPECT_EQ(hi, 19);
+    EXPECT_GE(lo, 20 - 12);  // the SWA child's positions
+    EXPECT_LE(lo, 20 - 4);
+    // the next token sees 21 cells in the full layer and its window of 4 in
+    // the SWA layer
+    babe_kv_decode* d = nullptr;
+    const babe_kv_pos p20 = 20;
+    ASSERT_EQ(babe_kv_decode_begin(h, 1, &p20, nullptr, nullptr, nullptr, 8, &d, &err), BABE_KV_OK)
+        << err.message;
+    ASSERT_EQ(babe_kv_decode_apply(d, &err), BABE_KV_OK);
+    EXPECT_EQ(babe_kv_decode_get_n_kv(d, 0), 21u);
+    EXPECT_EQ(babe_kv_decode_get_n_kv(d, 1), 12u);
+    for (const int32_t il : {0, 1}) {
+      const uint32_t n_kv = babe_kv_decode_get_n_kv(d, il);
+      std::vector<float> mask(n_kv);
+      ASSERT_EQ(babe_kv_decode_set_input_kq_mask(d, il, 0, mask.data(), n_kv, BABE_KV_MASK_CAUSAL),
+                BABE_KV_OK);
+      int visible = 0;
+      for (const float m : mask) {
+        visible += m == 0.0F ? 1 : 0;
+      }
+      EXPECT_EQ(visible, il == 0 ? 21 : 4) << "layer " << il;
+    }
+    babe_kv_decode_end(d);
+    babe_kv_destroy(h);
+  }
+}
+
 TEST(HostFacade, UpdateRopeRotatesTheStoredK) {
   for (const bool plugin : {false, true}) {
     const registry_guard reg;
@@ -368,8 +447,8 @@ TEST(HostFacade, UpdateRopeRotatesTheStoredK) {
     c_spec s(2, 2, 4, 32, 1);
     babe_kv_handle* h = nullptr;
     if (plugin) {
-      ASSERT_EQ(babe_kv_create_from_plugin(BABE_KV_LOOPBACK_PLUGIN, nullptr, &s.spec, &s.params, &h,
-                                           &err),
+      ASSERT_EQ(babe_kv_create_from_plugin(BABE_KV_LOOPBACK_PLUGIN, "babe.loopback.kv", &s.spec,
+                                           &s.params, &h, &err),
                 BABE_KV_OK)
           << err.message;
     } else {

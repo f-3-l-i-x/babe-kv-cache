@@ -339,7 +339,7 @@ TEST(CabiDescriptor, RegistryNameRules) {  // PL-09 for plugin descriptors
         what_of([&] { reg->add(make_plugin_factory(&x.d, nullptr, "in-process")); });
     EXPECT_NE(msg.find("conflicts with 'babe_test.probe'"), std::string::npos) << msg;
   }
-  EXPECT_EQ(reg->list().size(), 2u);
+  EXPECT_EQ(reg->list().size(), memory_registry::with_builtins()->list().size() + 1);
 }
 
 struct future_plugin {  // a v1.1 descriptor: one appended field

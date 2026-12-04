@@ -123,8 +123,15 @@ TEST(Registry, WithBuiltinsHasKv) {
   EXPECT_EQ(kv->lib, nullptr);
   EXPECT_EQ(kv->caps, all_kv_caps);
   EXPECT_EQ(reg->find("nope"), nullptr);
-  ASSERT_EQ(reg->list().size(), 1u);
+  const factory_ptr iswa = reg->find("kv_iswa");
+  ASSERT_NE(iswa, nullptr);
+  EXPECT_EQ(iswa->origin, "builtin");
+  EXPECT_EQ(iswa->state_format_id, "babe.kv_iswa.1");
+  EXPECT_EQ(iswa->lib, nullptr);
+  EXPECT_EQ(iswa->caps, all_kv_caps);
+  ASSERT_EQ(reg->list().size(), 2u);
   EXPECT_EQ(reg->list()[0]->name, "kv");
+  EXPECT_EQ(reg->list()[1]->name, "kv_iswa");
 }
 
 TEST(Registry, DefaultForAndBuiltinNames) {
@@ -183,8 +190,8 @@ TEST(Registry, AddRejectsInvalidFactories) {
   memory_factory c = fk.make("acme.c", all_kv_caps);
   c.layer_kind_bindings = {0x10001};
   EXPECT_NE(what_of([&] { reg->add(c); }).find("conflicts"), std::string::npos);
-  // nothing of the rejected ones was registered
-  EXPECT_EQ(reg->list().size(), 3u);
+  // nothing of the rejected ones was registered (2 built-ins + 2 added)
+  EXPECT_EQ(reg->list().size(), 4u);
 }
 
 TEST(Registry, CapsToString) {
@@ -260,15 +267,9 @@ TEST(RegistrySelect, PureSwaModelUsesKv) {
 
 TEST(RegistrySelect, MissingBuiltinsAreUnsupported) {
   const auto reg = memory_registry::with_builtins();
-  for (const auto& kinds :
-       std::vector<std::vector<layer_kind>>{{layer_kind::attn_full, layer_kind::attn_swa},
-                                            {layer_kind::recurrent},
-                                            {layer_kind::attn_full, layer_kind::recurrent}}) {
-    model_memory_spec spec = spec_with(kinds);
-    if (spec.classify() == memory_kind::attention_swa) {
-      spec.swa = swa_type::standard;
-      spec.n_swa = 4;
-    }
+  for (const auto& kinds : std::vector<std::vector<layer_kind>>{
+           {layer_kind::recurrent}, {layer_kind::attn_full, layer_kind::recurrent}}) {
+    const model_memory_spec spec = spec_with(kinds);
     const selection sel = reg->select(spec, f32_params());
     EXPECT_EQ(sel.chosen, nullptr);
     EXPECT_EQ(sel.code, errc::unsupported);
@@ -278,6 +279,32 @@ TEST(RegistrySelect, MissingBuiltinsAreUnsupported) {
     EXPECT_EQ(code_of([&] { static_cast<void>(reg->create(spec, f32_params())); }),
               errc::unsupported);
   }
+}
+
+TEST(RegistrySelect, MixedFullAndSlidingWindowSelectsKvIswa) {
+  const auto reg = memory_registry::with_builtins();
+  model_memory_spec spec = spec_with({layer_kind::attn_full, layer_kind::attn_swa});
+  spec.swa = swa_type::standard;
+  spec.n_swa = 4;
+  const selection sel = reg->select(spec, f32_params());
+  ASSERT_NE(sel.chosen, nullptr);
+  EXPECT_EQ(sel.chosen->name, "kv_iswa");
+  EXPECT_EQ(sel.rule, "builtin default");
+  const auto mem = reg->create(spec, f32_params());
+  EXPECT_EQ(mem->info().name, "kv_iswa");
+  EXPECT_EQ(mem->info().kind, memory_kind::attention_swa);
+  EXPECT_EQ(mem->info().swa, swa_type::standard);
+  EXPECT_EQ(mem->info().n_swa, 4u);
+  EXPECT_EQ(mem->info().state_format_id, "babe.kv_iswa.1");
+  // the impl override stays within the memory class: kv refuses the model
+  memory_params p = f32_params();
+  p.impl = "kv";
+  const selection forced = reg->select(spec, p);
+  EXPECT_EQ(forced.chosen, nullptr);
+  EXPECT_EQ(forced.code, errc::unsupported);
+  // and kv_iswa refuses a model without sliding-window layers
+  p.impl = "kv_iswa";
+  EXPECT_EQ(reg->select(model_memory_spec::transformer(2, 2, 4), p).chosen, nullptr);
 }
 
 TEST(RegistrySelect, CustomWithoutBindingIsUnsupported) {
@@ -457,7 +484,7 @@ TEST(RegistryThreads, ConcurrentAddFindSelect) {
   for (std::thread& th : threads) {
     th.join();
   }
-  EXPECT_EQ(reg->list().size(), 81u);
+  EXPECT_EQ(reg->list().size(), 82u);  // 2 built-ins + 80 added
 }
 
 }  // namespace

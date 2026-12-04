@@ -25,7 +25,8 @@ CI, core types and numerics, batch allocator, the standard KV cache
 (metadata and tensor data), the testkit with the property tests, a toy
 transformer that checks decoding through the cache against a cache-free
 reference, the plugin architecture of M6, and the state I/O, K-shift and
-engine policies of M7:
+engine policies of M7; of M8 the composite base and the sliding-window cache
+(part A):
 
 - the memory registry, the plugin C ABI v1 with the SDK and
   `babe_kv_add_plugin()`, the `dlopen` loader and the loopback plugin (the
@@ -51,7 +52,14 @@ engine policies of M7:
   chunk reuse `n_cache_reuse`), context shift, context checkpoints and the
   decode rollback, as described in [`docs/policies.md`](docs/policies.md).
 
-The order of the remaining milestones (M8 to M11, v0.1 scope) is described
+- the sliding-window cache `kv_iswa` (M8, part A): `composite_memory` (children
+  that place the same ubatches, every sequence operation checked on every
+  child first, atomic state reads across children) and `kv_cache_iswa` (a
+  base cache for the full-attention layers and a SWA cache for the
+  sliding-window layers, as `llama_kv_cache_iswa`), selected for models that
+  mix both layer kinds, also through the loopback plugin and the C facade.
+
+The order of the remaining milestones (rest of M8, M9 to M11, v0.1 scope) is described
 in [`docs/plan.md`](docs/plan.md), section 15.
 
 ## Build

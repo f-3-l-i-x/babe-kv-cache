@@ -358,7 +358,7 @@ Registry, C ABI v1, SDK, loader and the loopback plugin. Interface details:
 
 - **Registry** (`include/babe_kv/registry.hpp`, `src/registry/`):
   `memory_registry::with_builtins()` registers `kv` (`register_builtins`);
-  `kv_iswa`, `recurrent` and `hybrid` join with M8-M10 and report
+  `kv_iswa` (M8), `recurrent` and `hybrid` join with M8-M10 and report
   "not registered" until then. `select` returns the rule, the rejected
   candidates with their reasons and the error code `create` throws; the
   selection is logged at debug level.
@@ -477,3 +477,49 @@ S-47 to S-50; the helpers: `policies.md`.
   (`tests/golden/g17_prompt_test.cpp`), G-14 with server checkpoints, the
   conformance additions (C-08 K-shift part, C-15), the facade in C++ and
   Python (`tests/python/test_shift.py`).
+
+### Implementation notes M8 (part A)
+
+`composite_memory` and `kv_cache_iswa` (plan section 7). Deviations and
+corrected expectations: `semantics.md` S-52 to S-57; the payload:
+`state-format.md` "Composite payload".
+
+- **`composite_memory`** (`include/babe_kv/composite_memory.hpp`,
+  `src/kv/composite_memory.cpp`): owns built-in children (each a `memory_i`
+  and `detail::composable_i`, with a layer filter, a name, a state tag and a
+  "partial" flag) and a split policy (attempt number -> ubatches, `nullopt`
+  when there is no further attempt). `init_batch` tries the attempts until
+  every child places the same ubatches (`init_ubatches`); sequence operations
+  are checked on every child first (`can_seq_rm`, `validate_seq_op`);
+  `seq_pos_min` / `seq_pos_max` default to max / min over the children;
+  `init_update` combines the child update contexts and refuses a shift that
+  `get_can_shift()` forbids; the breakdown sums the children and keeps the
+  global layer order.
+- **`composite_context`**: batch (child contexts in lockstep), full
+  (reservation) or update context. It records the generation of every child
+  (`composable_i::generation`) and the allocator epoch of `init_batch`, and
+  refuses `apply()` once any child changed (also through a child directly) or
+  the allocator was re-initialised; this closes the L2 gap of contexts made
+  by `init_ubatches` (S-29). `attn()` forwards by global layer index.
+- **Staged state reads** (`composable_i::stage_state_read` /
+  `commit_state_read`, `detail::state_stage`): `kv_cache::state_read` is now
+  "stage (read, check, simulate the placement), commit point, commit"; the
+  commit cannot fail. A composite stages every section, then announces the
+  commit point once and commits all children, and for `state_partial_only`
+  truncates the other children behind the staged last positions
+  (`state_stage::seq_pos_max`).
+- **`kv_cache_iswa`** (`include/babe_kv/kv_cache_iswa.hpp`,
+  `src/kv/kv_cache_iswa.cpp`): a base `kv_cache` over the `attn_full` layers
+  (`kv_size` cells, no window) and a SWA `kv_cache` over the `attn_swa`
+  layers (`swa_size(spec, params)` cells, the window of the spec); the split
+  policy, positions, `get_can_shift` and state as in llama.cpp (S-54 to
+  S-56). Registered as the built-in `kv_iswa` (memory class
+  `attention_swa`) and exported by the loopback plugin as
+  `babe.loopback.kv_iswa`.
+- **Tests:** `tests/unit/kv_iswa_test.cpp` (construction and sizes, split
+  policy and fallback, masks of the three window kinds, aggregation,
+  composite pre-checks with children that differ, stale contexts, the
+  K-shift across children), `tests/state/iswa_state_test.cpp` (payload,
+  roundtrips, atomic partial and whole reads under injected failures,
+  envelope), the conformance suite for `kv_iswa` on the built-in, in-process
+  ABI and `dlopen` paths, the C facade and the Python registry listing.

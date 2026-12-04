@@ -258,7 +258,8 @@ BABE_KV_DEFINE_PLUGINS(babe::kv::sdk::descriptor<paged_def>())
 
 `plugins/loopback` exports babe's own memories through the SDK as
 `babe.loopback.*` with the built-ins' `state_format_id`; M6 provides
-`babe.loopback.kv`, `kv_iswa`, `recurrent` and `hybrid` join with M8-M10.
+`babe.loopback.kv`, M8 `babe.loopback.kv_iswa` (format `babe.kv_iswa.1`);
+`recurrent` and `hybrid` join with M9-M10.
 `Loopback.DirectInProcessAndDlopenAgree` runs generated operation sequences
 on the built-in, the in-process ABI and the `dlopen` path and compares every
 observable result (status, ubatches, cells, masks, K/V bytes via

@@ -69,7 +69,8 @@ class log_capture {
 std::string load_error(const char* path) {
   const auto reg = memory_registry::with_builtins();
   const std::string msg = what_of([&] { static_cast<void>(reg->load_plugin(path)); });
-  EXPECT_EQ(reg->list().size(), 1u) << "a failed load registered something";
+  EXPECT_EQ(reg->list().size(), memory_registry::with_builtins()->list().size())
+      << "a failed load registered something";
   return msg;
 }
 

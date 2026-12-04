@@ -67,14 +67,18 @@ TEST(PluginLoader, LoopbackRegistersUnderItsName) {  // PL-02 (registration)
   const log_capture logs;
   const auto reg = memory_registry::with_builtins();
   const std::vector<std::string> names = reg->load_plugin(loopback_path);
-  ASSERT_EQ(names, std::vector<std::string>{"babe.loopback.kv"});
-  const factory_ptr f = reg->find("babe.loopback.kv");
-  ASSERT_NE(f, nullptr);
-  EXPECT_EQ(f->origin, std::filesystem::canonical(loopback_path).string());
-  EXPECT_NE(f->lib, nullptr);
-  EXPECT_EQ(f->state_format_id, reg->find("kv")->state_format_id);  // same format id
-  EXPECT_EQ(f->caps, reg->find("kv")->caps);
-  EXPECT_TRUE(f->arch_bindings.empty());
+  ASSERT_EQ(names, (std::vector<std::string>{"babe.loopback.kv", "babe.loopback.kv_iswa"}));
+  for (const char* builtin : {"kv", "kv_iswa"}) {
+    const factory_ptr f = reg->find("babe.loopback." + std::string(builtin));
+    ASSERT_NE(f, nullptr) << builtin;
+    EXPECT_EQ(f->origin, std::filesystem::canonical(loopback_path).string());
+    EXPECT_NE(f->lib, nullptr);
+    EXPECT_EQ(f->state_format_id, reg->find(builtin)->state_format_id);  // same format id
+    EXPECT_EQ(f->caps, reg->find(builtin)->caps);
+    EXPECT_TRUE(f->arch_bindings.empty());
+  }
+  // both implementations share one library handle
+  EXPECT_EQ(reg->find("babe.loopback.kv")->lib, reg->find("babe.loopback.kv_iswa")->lib);
   // every load is logged with the canonical path (decision "plugin trust")
   EXPECT_GE(logs.count("plugin: "), 1u);
 
@@ -83,7 +87,7 @@ TEST(PluginLoader, LoopbackRegistersUnderItsName) {  // PL-02 (registration)
   p.impl = "babe.loopback.kv";
   const auto mem = reg->create(spec, p);
   EXPECT_EQ(mem->info().name, "babe.loopback.kv");
-  EXPECT_EQ(mem->info().origin, f->origin);
+  EXPECT_EQ(mem->info().origin, reg->find("babe.loopback.kv")->origin);
   EXPECT_EQ(mem->info().state_format_id, "babe.kv.1");
   EXPECT_EQ(mem->info().n_stream, 2u);
   EXPECT_EQ(mem->info().kind, memory_kind::attention);
@@ -147,7 +151,7 @@ TEST(PluginLoader, EntryReturningNullIsRejected) {  // PL-05 (entry returns NULL
   EXPECT_NE(msg.find("returned NULL"), std::string::npos) << msg;
   const auto reg = memory_registry::with_builtins();
   EXPECT_EQ(code_of([&] { static_cast<void>(reg->load_plugin(smoke_path)); }), errc::abi);
-  EXPECT_EQ(reg->list().size(), 1u);
+  EXPECT_EQ(reg->list().size(), memory_registry::with_builtins()->list().size());
 }
 
 TEST(PluginLoader, DuplicateNameInOneRegistryIsRejected) {  // PL-09 (duplicate name)
@@ -155,7 +159,8 @@ TEST(PluginLoader, DuplicateNameInOneRegistryIsRejected) {  // PL-09 (duplicate 
   static_cast<void>(reg->load_plugin(loopback_path));
   const std::string msg = what_of([&] { static_cast<void>(reg->load_plugin(loopback_path)); });
   EXPECT_NE(msg.find("already registered"), std::string::npos) << msg;
-  EXPECT_EQ(reg->list().size(), 2u);
+  // the built-ins and the loopback's implementations once (all or nothing)
+  EXPECT_EQ(reg->list().size(), memory_registry::with_builtins()->list().size() + 2);
 }
 
 TEST(PluginLoader, InstanceOutlivesTheRegistry) {  // PL-10
@@ -234,7 +239,7 @@ TEST(PluginLoader, EnvironmentVariableLoadsExplicitPaths) {
   const std::string value = ":" + std::filesystem::canonical(loopback_path).string() + ":";
   ::setenv("BABE_KV_TEST_PLUGINS", value.c_str(), 1);
   const auto reg = memory_registry::with_builtins();
-  EXPECT_EQ(reg->load_plugins_from_env("BABE_KV_TEST_PLUGINS"), 1u);
+  EXPECT_EQ(reg->load_plugins_from_env("BABE_KV_TEST_PLUGINS"), 2u);  // kv and kv_iswa
   EXPECT_NE(reg->find("babe.loopback.kv"), nullptr);
   ::unsetenv("BABE_KV_TEST_PLUGINS");
   // the default variable is only read on explicit request

@@ -147,8 +147,8 @@ class BABE_KV_EXPORT memory_registry {
   std::vector<factory_ptr> factories_;
 };
 
-/// Registers the built-in implementations ("kv" in M6; "kv_iswa",
-/// "recurrent" and "hybrid" arrive with M8-M10).
+/// Registers the built-in implementations: "kv" (M6) and "kv_iswa" (M8);
+/// "recurrent" and "hybrid" arrive with M9-M10.
 BABE_KV_EXPORT void register_builtins(memory_registry& reg);
 
 /// Names of the capability bits set in caps ("attn_full|seq_cp|..."); unknown

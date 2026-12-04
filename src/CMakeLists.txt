@@ -27,7 +27,9 @@ set(BABE_KV_CORE_SOURCES
   core/rope_shift.cpp
   core/state.cpp
   core/tensor.cpp
+  kv/composite_memory.cpp
   kv/kv_cache.cpp
+  kv/kv_cache_iswa.cpp
   kv/kv_cells.cpp
   plugin/abi.cpp
   plugin/cabi_memory.cpp

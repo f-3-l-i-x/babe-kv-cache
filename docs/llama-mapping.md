@@ -13,7 +13,7 @@ milestone. Each row names the source in llama.cpp and the counterpart in
 | `llama_kv_cells` (`src/llama-kv-cells.h`) | `kv_cells`, `seq_set` | implemented (M3), see S-08, S-24, S-25 |
 | `llama_kv_cache`, `slot_info`, `llama_kv_cache_context` (`src/llama-kv-cache.{h,cpp}`) | `kv_cache`, `kv_cache::slot_info`, `kv_cache_context` | metadata implemented (M3: `find_slot`, `apply_ubatch`, `prepare`, `seq_*`, mask, `init_*`, `update`), data path implemented (M5: `cpy_k`/`cpy_v`/`get_k`/`get_v`, immediate stream copies), state I/O implemented (M7: `state_write`/`state_read`, payload `babe.kv.1` = llama.cpp's layout, atomic read); see S-18 to S-27, S-33, S-44, S-45 |
 | `llama_hparams::is_masked_swa` (`src/llama-hparams.h:569-603`) | `kv_cache::is_masked_swa` | implemented (M3) |
-| `llama_kv_cache_iswa` | `kv_cache_iswa` | planned (M8) |
+| `llama_kv_cache_iswa`, `llama_kv_cache_iswa_context` (`src/llama-kv-cache-iswa.{h,cpp}`) | `kv_cache_iswa` (`get_base`, `get_swa`, `swa_size`) on `composite_memory`, `composite_context` | implemented (M8): split attempts, SWA positions, `get_can_shift`, tagged state sections, atomic (partial) reads; see S-30, S-52 to S-57 |
 | `llama_memory_recurrent` | `memory_recurrent` | planned (M9) |
 | `llama_memory_hybrid` | `memory_hybrid` | planned (M10) |
 | `llama_batch`, `llama_ubatch`, `llama_batch_allocr` (`src/llama-batch.{h,cpp}`) | `batch_view`, `ubatch`, `batch_allocr` (`init`, `split_simple`, `split_equal` incl. `n_keep_tail`, `split_seq`, `ubatch_reserve`, `get_out_ids` → `out_ids`) | implemented (M2), see S-09 to S-12, S-15 |

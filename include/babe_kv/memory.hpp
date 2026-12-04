@@ -267,8 +267,8 @@ class BABE_KV_EXPORT memory_i {
   [[nodiscard]] virtual size_t state_size(seq_id_t seq = -1, uint32_t flags = state_all) const;
   /// Pending shift: error(pending_update).
   virtual void state_write(io_write_i& io, seq_id_t seq = -1, uint32_t flags = state_all) const = 0;
-  /// First clears the target sequence; on error it throws and the target
-  /// sequence is empty (in all children).
+  /// First clears the target sequence; on error it throws and the memory
+  /// (every child of a composite) is unchanged (semantics.md S-44, S-55).
   virtual void state_read(io_read_i& io, seq_id_t seq = -1, uint32_t flags = state_all) = 0;
 
   // --- diagnostics (babe extension)
@@ -298,6 +298,21 @@ struct seq_op {
   int32_t arg = 0;  // add: shift, div: divisor
 };
 
+/// A state payload that composable_i::stage_state_read has read and checked
+/// completely but not applied yet. Composites stage every child before any
+/// of them changes (atomic state_read across children).
+class BABE_KV_EXPORT state_stage {
+ public:
+  state_stage() = default;
+  state_stage(const state_stage&) = delete;
+  state_stage& operator=(const state_stage&) = delete;
+  virtual ~state_stage();
+
+  /// Highest position of `seq` in the memory once the stage is committed
+  /// (-1 = the sequence will be empty).
+  [[nodiscard]] virtual pos_t seq_pos_max(seq_id_t seq) const = 0;
+};
+
 /// Internal interface of built-in memories (and of the C ABI adapter with
 /// cap_composable). Deliberately not part of memory_i, so that the engine
 /// cannot bypass the validation of batch_allocr.
@@ -315,6 +330,26 @@ class BABE_KV_EXPORT composable_i {
   /// Dry run of a seq_cp / seq_keep / seq_add / seq_div: errc::ok if the
   /// operation would succeed, otherwise the code it would throw.
   [[nodiscard]] virtual errc check_seq_op(const seq_op& op) const = 0;
+  /// Like check_seq_op, but throws the error (with its message) that the
+  /// operation would throw. The default throws error(check_seq_op(op)) with
+  /// a generic message.
+  virtual void validate_seq_op(const seq_op& op) const;
+  /// Changes on every mutation of the memory, so that a composite can refuse
+  /// a context once any child changed (contract L1/L2 across children).
+  /// 0 = not tracked (the default).
+  [[nodiscard]] virtual uint64_t generation() const noexcept { return 0; }
+  /// First half of memory_i::state_read: reads and checks the complete
+  /// payload of (seq, flags) and everything the placement needs, without
+  /// changing the memory and without calling io.commit_point(). Throws the
+  /// errors of state_read. The default throws error(unsupported).
+  virtual std::unique_ptr<state_stage> stage_state_read(io_read_i& io, seq_id_t seq,
+                                                        uint32_t flags);
+  /// Second half: applies a stage of this memory. Must follow
+  /// stage_state_read without a mutation in between; returns false (and
+  /// changes nothing) for a stage of another memory, a stage that was
+  /// already committed or a memory that changed since. The default returns
+  /// false.
+  [[nodiscard]] virtual bool commit_state_read(state_stage& stage) noexcept;
 };
 
 }  // namespace detail

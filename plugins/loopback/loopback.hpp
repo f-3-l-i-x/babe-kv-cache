@@ -4,12 +4,13 @@
 //
 // Used twice: plugins/loopback/loopback.cpp builds the .so (dlopen path) and
 // the tests register the same descriptors in-process (ABI path without
-// dlopen, plan 13.5). M6 exports "kv"; kv_iswa, recurrent and hybrid join
-// with M8-M10.
+// dlopen, plan 13.5). M6 exports "kv", M8 "kv_iswa"; recurrent and hybrid
+// join with M9-M10.
 #pragma once
 
 #include <babe_kv/c/babe_kv_plugin.h>
 #include <babe_kv/kv_cache.hpp>
+#include <babe_kv/kv_cache_iswa.hpp>
 #include <babe_kv/memory.hpp>
 #include <babe_kv/model_spec.hpp>
 #include <babe_kv/params.hpp>
@@ -53,6 +54,37 @@ inline constexpr sdk::plugin_def kv_def{
     .state_format_id = "babe.kv.1",
     .supports = &kv_supports,
     .create = &kv_create,
+};
+
+inline bool kv_iswa_supports(const model_memory_spec& spec, const memory_params& /*params*/,
+                             std::string* why) {
+  const memory_kind kind = spec.classify();
+  if (kind != memory_kind::attention_swa) {
+    if (why != nullptr) {
+      *why =
+          "babe.loopback.kv_iswa holds models of memory class attention_swa only (this model "
+          "is " +
+          std::string(to_string(kind)) + ")";
+    }
+    return false;
+  }
+  return true;
+}
+
+inline std::unique_ptr<memory_i> kv_iswa_create(const model_memory_spec& spec,
+                                                const memory_params& params) {
+  return std::make_unique<kv_cache_iswa>(spec, params);
+}
+
+/// Same capabilities as the built-in "kv_iswa" factory (register_builtins).
+inline constexpr sdk::plugin_def kv_iswa_def{
+    .name = "babe.loopback.kv_iswa",
+    .version = "0.1.0",
+    .description = "built-in kv_cache_iswa through the C ABI v1 (loopback)",
+    .caps = kv_caps,
+    .state_format_id = "babe.kv_iswa.1",
+    .supports = &kv_iswa_supports,
+    .create = &kv_iswa_create,
 };
 
 }  // namespace babe::kv::loopback

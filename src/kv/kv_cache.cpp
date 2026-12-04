@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <ostream>
 #include <span>
 #include <string>
@@ -469,6 +470,10 @@ errc kv_cache::check_seq_op(const detail::seq_op& op) const {
     return e.code();
   }
   return errc::ok;
+}
+
+void kv_cache::validate_seq_op(const detail::seq_op& op) const {
+  validate_op(op);
 }
 
 void kv_cache::validate_ubatch(const ubatch& ub) const {
@@ -1277,7 +1282,41 @@ void kv_cache::state_write(io_write_i& io, seq_id_t seq, uint32_t flags) const {
   }
 }
 
-void kv_cache::state_read(io_read_i& io, seq_id_t seq, uint32_t flags) {
+// A state payload of state_read, read, checked and placed, not applied yet.
+struct kv_cache::kv_stage final : detail::state_stage {
+  const kv_cache* owner = nullptr;
+  uint64_t gen = 0;   // generation of the owner when staged
+  bool noop = false;  // partial_only on a cache without a window
+  bool committed = false;
+  seq_id_t seq = -1;
+  std::vector<staged_block> blocks;
+  // whole state: the new cell tables of every stream
+  std::vector<kv_cells> next;
+  // sequence state: the new cells of stream strm, heads and I7 floors, and
+  // the cells that receive the staged rows (in staged order)
+  uint32_t strm = 0;
+  kv_cells cells;
+  std::vector<uint32_t> heads;
+  std::vector<pos_t> floors;
+  std::vector<uint32_t> idxs;
+
+  [[nodiscard]] pos_t seq_pos_max(seq_id_t q) const override {
+    if (q < 0 || static_cast<uint32_t>(q) >= owner->params_.n_seq_max) {
+      return -1;
+    }
+    const uint32_t s = owner->seq_to_stream_[static_cast<size_t>(q)];
+    if (noop) {
+      return owner->v_cells_[s].seq_pos_max(q);
+    }
+    if (seq == -1) {
+      return next[s].seq_pos_max(q);
+    }
+    return s == strm ? cells.seq_pos_max(q) : owner->v_cells_[s].seq_pos_max(q);
+  }
+};
+
+std::unique_ptr<detail::state_stage> kv_cache::stage_state_read(io_read_i& io, seq_id_t seq,
+                                                                uint32_t flags) {
   if (seq != -1) {
     check_seq(seq, "state_read");
   }
@@ -1287,9 +1326,13 @@ void kv_cache::state_read(io_read_i& io, seq_id_t seq, uint32_t flags) {
                 "kv_cache::state_read: a K-shift was applied to only some layers; run "
                 "init_update().apply() again first");
   }
+  auto st = std::make_unique<kv_stage>();
+  st->owner = this;
+  st->gen = gen_;
+  st->seq = seq;
   if ((flags & state_partial_only) != 0 && swa_ == swa_type::none) {
-    io.commit_point();  // empty payload, nothing changes
-    return;
+    st->noop = true;  // empty payload, nothing changes
+    return st;
   }
 
   // 1. read and check the whole payload; nothing changes yet
@@ -1302,7 +1345,8 @@ void kv_cache::state_read(io_read_i& io, seq_id_t seq, uint32_t flags) {
   if (n_stream_saved == 0 || n_stream_saved > static_cast<uint32_t>(max_seq)) {
     state_fail(errc::state_format, "stream count " + std::to_string(n_stream_saved));
   }
-  std::vector<staged_block> blocks(whole ? n_stream_ : 1);
+  std::vector<staged_block>& blocks = st->blocks;
+  blocks.resize(whole ? n_stream_ : 1);
   bool have_block = false;
   for (uint32_t s = 0; s < n_stream_saved; ++s) {
     const uint32_t n = get_u32(io);
@@ -1432,12 +1476,12 @@ void kv_cache::state_read(io_read_i& io, seq_id_t seq, uint32_t flags) {
     }
   }
 
-  // 2. place the cells (on the live metadata, undone on any error), pass the
-  //    commit point, then write the data
+  // 2. place the cells on a copy of the metadata (the live metadata is used
+  //    for find_slot / apply_ubatch and restored before returning)
   if (whole) {
-    std::vector<kv_cells> next(n_stream_);
+    st->next.resize(n_stream_);
     for (uint32_t s = 0; s < n_stream_; ++s) {
-      kv_cells& c = next[s];
+      kv_cells& c = st->next[s];
       c.resize(kv_size_);
       const staged_block& b = blocks[s];
       for (uint32_t i = 0; i < b.n_cells; ++i) {
@@ -1449,36 +1493,33 @@ void kv_cache::state_read(io_read_i& io, seq_id_t seq, uint32_t flags) {
       for (const seq_id_t q : merged_seqs(b.pos, b.seqs)) {
         c.seq_mark_merged(q);
       }
-    }
-    io.commit_point();
-    // like llama.cpp: clear(true), then the cells from index 0 of every stream
-    clear(true);
-    v_cells_ = std::move(next);
-    for (uint32_t s = 0; s < n_stream_; ++s) {
-      if (blocks[s].n_cells == 0) {
-        continue;
+      // the cells go to indices 0..n_cells-1 (allocated here, commit cannot fail)
+      if (st->idxs.size() < b.n_cells) {
+        st->idxs.resize(b.n_cells);
+        for (uint32_t i = 0; i < b.n_cells; ++i) {
+          st->idxs[i] = i;
+        }
       }
-      std::vector<uint32_t> idxs(blocks[s].n_cells);
-      for (uint32_t i = 0; i < blocks[s].n_cells; ++i) {
-        idxs[i] = i;
-      }
-      write_state_rows(s, idxs, blocks[s].k, blocks[s].v);
     }
-    ++gen_;
-    return;
+    return st;
   }
 
   const uint32_t strm = seq_to_stream_[static_cast<size_t>(seq)];
-  const kv_cells saved_cells = v_cells_[strm];
-  const std::vector<uint32_t> saved_heads = v_heads_;
-  const std::vector<pos_t> saved_floors = swa_floor_;
+  st->strm = strm;
+  kv_cells saved_cells = v_cells_[strm];
+  std::vector<uint32_t> saved_heads = v_heads_;
+  std::vector<pos_t> saved_floors = swa_floor_;
   const uint64_t saved_gen = gen_;
-  std::vector<uint32_t> idxs;
+  const auto restore = [&]() noexcept {
+    v_cells_[strm] = std::move(saved_cells);
+    v_heads_ = std::move(saved_heads);
+    swa_floor_ = std::move(saved_floors);
+    gen_ = saved_gen;
+  };
   try {
     // the target sequence is cleared first, also for an empty state (S-44)
     seq_rm_impl(seq, 0, pos_inf);
     sync_swa_floors();
-    ++gen_;
     const staged_block& b = blocks[0];
     if (b.n_cells > 0) {
       const std::vector<int32_t> n_seq_id(b.n_cells, 1);
@@ -1504,18 +1545,61 @@ void kv_cache::state_read(io_read_i& io, seq_id_t seq, uint32_t flags) {
       if (!merged_seqs(b.pos, one).empty()) {
         v_cells_[strm].seq_mark_merged(seq);
       }
-      idxs = sinfo.idxs[0];
+      st->idxs = sinfo.idxs[0];
     }
-    io.commit_point();
+    st->cells = v_cells_[strm];
+    st->heads = v_heads_;
+    st->floors = swa_floor_;
   } catch (...) {
-    v_cells_[strm] = saved_cells;
-    v_heads_ = saved_heads;
-    swa_floor_ = saved_floors;
-    gen_ = saved_gen;
+    restore();
     throw;
   }
-  if (!idxs.empty()) {
-    write_state_rows(strm, idxs, blocks[0].k, blocks[0].v);
+  restore();
+  return st;
+}
+
+bool kv_cache::commit_state_read(detail::state_stage& stage) noexcept {
+  auto* st = dynamic_cast<kv_stage*>(&stage);
+  if (st == nullptr || st->owner != this || st->committed || st->gen != gen_) {
+    return false;
+  }
+  st->committed = true;
+  if (st->noop) {
+    return true;
+  }
+  if (st->seq == -1) {
+    // like llama.cpp: clear(true), then the cells from index 0 of every stream
+    buf_->zero();
+    v_cells_ = std::move(st->next);
+    std::fill(v_heads_.begin(), v_heads_.end(), 0);
+    std::fill(swa_floor_.begin(), swa_floor_.end(), -1);
+    shift_done_.clear();
+    for (uint32_t s = 0; s < n_stream_; ++s) {
+      const uint32_t n = st->blocks[s].n_cells;
+      if (n == 0) {
+        continue;
+      }
+      write_state_rows(s, std::span<const uint32_t>(st->idxs).first(n), st->blocks[s].k,
+                       st->blocks[s].v);
+    }
+    ++gen_;
+    return true;
+  }
+  v_cells_[st->strm] = std::move(st->cells);
+  v_heads_ = std::move(st->heads);
+  swa_floor_ = std::move(st->floors);
+  if (!st->idxs.empty()) {
+    write_state_rows(st->strm, st->idxs, st->blocks[0].k, st->blocks[0].v);
+  }
+  ++gen_;
+  return true;
+}
+
+void kv_cache::state_read(io_read_i& io, seq_id_t seq, uint32_t flags) {
+  const std::unique_ptr<detail::state_stage> st = stage_state_read(io, seq, flags);
+  io.commit_point();
+  if (!commit_state_read(*st)) {
+    throw error(errc::internal, "kv_cache::state_read: the staged state could not be committed");
   }
 }
 

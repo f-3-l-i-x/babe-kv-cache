@@ -4,6 +4,8 @@
 #include <babe_kv/c/babe_kv_types.h>
 #include <babe_kv/error.hpp>
 #include <babe_kv/io.hpp>
+#include <babe_kv/kv_cache.hpp>
+#include <babe_kv/kv_cache_iswa.hpp>
 #include <babe_kv/memory.hpp>
 #include <babe_kv/model_spec.hpp>
 #include <babe_kv/params.hpp>
@@ -133,10 +135,21 @@ struct config {
   std::string name;
 };
 
-config make_config(uint32_t n_seq_max, bool unified, uint32_t kv_size) {
+/// Window of the sliding-window layers of the attention_swa configuration.
+constexpr uint32_t conformance_n_swa = 4;
+
+/// cls attention: a transformer with two attn_full layers; attention_swa:
+/// layer 0 attn_full, layer 1 attn_swa with a standard window of
+/// conformance_n_swa (the iSWA model).
+config make_config(memory_kind cls, uint32_t n_seq_max, bool unified, uint32_t kv_size) {
   config cfg;
   cfg.spec = model_memory_spec::transformer(2, 2, 8);
   cfg.spec.arch = "conformance";
+  if (cls == memory_kind::attention_swa) {
+    cfg.spec.layers[1].kind = layer_kind::attn_swa;
+    cfg.spec.swa = swa_type::standard;
+    cfg.spec.n_swa = conformance_n_swa;
+  }
   cfg.spec.rope = rope_spec{8, 0, 10000.0F, 1.0F};
   cfg.params.kv_size = kv_size;
   cfg.params.n_seq_max = n_seq_max;
@@ -165,6 +178,27 @@ std::unique_ptr<memory_i> create(const target& t, const config& cfg, std::string
   return f.create(cfg.spec, cfg.params);
 }
 
+/// The memory class a target is tested with: attention if it takes the
+/// transformer, otherwise attention_swa if it takes the iSWA model (else
+/// attention, whose refusal the checks then report as their skip reason).
+memory_kind target_class(const target& t) {
+  std::string why;
+  if (create(t, make_config(memory_kind::attention, 1, false, 32), &why)) {
+    return memory_kind::attention;
+  }
+  if (create(t, make_config(memory_kind::attention_swa, 1, false, 32), &why)) {
+    return memory_kind::attention_swa;
+  }
+  return memory_kind::attention;
+}
+
+/// Cells a decoded token occupies: one in every child that holds attention
+/// layers (two for an iSWA memory, as long as its SWA child evicts nothing,
+/// which the checks that use this ensure).
+uint32_t cells_per_token(const memory_i& m) {
+  return m.info().kind == memory_kind::attention_swa ? 2U : 1U;
+}
+
 std::unique_ptr<memory_i> create_or_fail(ctx& c, const target& t, const config& cfg) {
   std::string why;
   auto m = create(t, cfg, &why);
@@ -179,11 +213,12 @@ template <class F>
 void for_each_layout(ctx& c, const target& t, uint32_t n_seq_max, uint32_t kv_size, const F& fn) {
   std::vector<std::string> why;
   int ran = 0;
+  const memory_kind cls = target_class(t);
   for (const bool unified : {true, false}) {
     if (unified && n_seq_max == 1) {
       continue;  // n_seq_max == 1: one non-unified stream; otherwise both layouts
     }
-    const config cfg = make_config(n_seq_max, unified, kv_size);
+    const config cfg = make_config(cls, n_seq_max, unified, kv_size);
     std::string reason;
     auto mem = create(t, cfg, &reason);
     if (!mem) {
@@ -517,8 +552,15 @@ void c02(ctx& c, const target& t) {
       if (info.swa == swa_type::none) {
         c.expect(m.seq_pos_min(0) == 0, "pos_min after 14 tokens: " + pos_str(m, 0));
       } else {
-        c.expect(m.seq_pos_min(0) >= 0 && m.seq_pos_min(0) <= n - 1,
-                 "SWA pos_min after 14 tokens: " + pos_str(m, 0));
+        // the window of the next token is kept (pos_min <= n - n_swa); an
+        // iSWA memory holds at most its SWA cache size of positions
+        const pos_t lo = info.kind == memory_kind::attention_swa
+                             ? n - static_cast<pos_t>(kv_cache_iswa::swa_size(cfg.spec, cfg.params))
+                             : 0;
+        const pos_t hi = n - static_cast<pos_t>(info.n_swa);
+        c.expect(m.seq_pos_min(0) >= std::max<pos_t>(lo, 0) && m.seq_pos_min(0) <= hi,
+                 "SWA pos_min after 14 tokens: " + pos_str(m, 0) + " (expected " +
+                     std::to_string(std::max<pos_t>(lo, 0)) + ".." + std::to_string(hi) + ")");
       }
     }
     check_inv(c, m, "decode");
@@ -772,7 +814,8 @@ void c07(ctx& c, const target& t) {
       c.expect(m.seq_pos_max(1) == -1 && m.seq_pos_max(2) == -1,
                "unified: seq_keep(0) kept other sequences: seq 1 " + pos_str(m, 1) + ", seq 2 " +
                    pos_str(m, 2));
-      c.expect(m.get_breakdown().cells_used == 4, "unified: cells used after seq_keep(0)");
+      c.expect(m.get_breakdown().cells_used == 4 * cells_per_token(m),
+               "unified: cells used after seq_keep(0)");
       if (has(t, BABE_KV_CAP_SEQ_CP)) {
         m.seq_cp(0, 1, -1, -1);
         m.seq_keep(1);
@@ -780,14 +823,16 @@ void c07(ctx& c, const target& t) {
         c.expect(m.seq_pos_max(0) == -1, "seq_keep(1) kept seq 0 of shared cells");
         c.expect(m.seq_pos_min(1) == 0 && m.seq_pos_max(1) == 3,
                  "seq_keep(1) lost shared cells: " + pos_str(m, 1));
-        c.expect(m.get_breakdown().cells_used == 4, "seq_keep(1) freed shared cells");
+        c.expect(m.get_breakdown().cells_used == 4 * cells_per_token(m),
+                 "seq_keep(1) freed shared cells");
       }
     } else {
       // stream scope (llama.cpp): only the stream of seq 0 is affected
       c.expect(m.seq_pos_max(1) == 2 && m.seq_pos_max(2) == 1,
                "multi-stream: seq_keep(0) changed other streams: seq 1 " + pos_str(m, 1) +
                    ", seq 2 " + pos_str(m, 2));
-      c.expect(m.get_breakdown().cells_used == 9, "multi-stream: cells used after seq_keep(0)");
+      c.expect(m.get_breakdown().cells_used == 9 * cells_per_token(m),
+               "multi-stream: cells used after seq_keep(0)");
     }
     e.must_decode(c, 0, 4, 1);
   });
@@ -808,9 +853,21 @@ float max_err(const std::vector<float>& a, const std::vector<float>& b) {
   return m;
 }
 
+/// The toy model of C-08 / C-15 for the target's memory class: attention_swa
+/// gets a sliding window of 8 on layer 1.
+void toy_for(const target& t, ref::toy_config& tc) {
+  if (target_class(t) == memory_kind::attention_swa) {
+    tc.swa = swa_type::standard;
+    tc.n_swa = 8;
+    tc.swa_layers.assign(tc.n_layer, false);
+    tc.swa_layers.back() = true;
+  }
+}
+
 void c08(ctx& c, const target& t) {
   ref::toy_config tc;
   tc.seed = 7;
+  toy_for(t, tc);
   const ref::toy_transformer toy(tc);
   config cfg;
   cfg.spec = toy.spec();
@@ -856,8 +913,17 @@ void c08(ctx& c, const target& t) {
   for (int i = 16; i < n; ++i) {
     run(i, i + 1, "single-token decode");
   }
-  c.require(m.seq_rm(0, 12, -1), "seq_rm(0, 12, -1) refused");
-  run(12, n, "prompt cache: recompute from 12");
+  if (policies::can_reuse_prefix(m, 0, 12)) {
+    c.require(m.seq_rm(0, 12, -1), "seq_rm(0, 12, -1) refused");
+    run(12, n, "prompt cache: recompute from 12");
+  } else {
+    // a sliding window that no longer holds what position 12 attends to:
+    // the engine re-processes the prompt (plan section 7)
+    c.expect(m.info().swa != swa_type::none,
+             "can_reuse_prefix(12) is false for a memory without a window: " + pos_str(m, 0));
+    c.require(m.seq_rm(0, -1, -1), "seq_rm(0, -1, -1) refused");
+    run(0, n, "prompt cache: full re-processing");
+  }
   check_inv(c, m, "toy decode");
 
   // K-shift with the built-in RoPE rotation (rope_shift_fn, also through the
@@ -966,7 +1032,7 @@ void c11(ctx& c, const target& t) {
     engine e(m, cfg);
     e.must_decode(c, 0, 0, 5);
     e.must_decode(c, 1, 0, 2);
-    c.expect(m.get_breakdown().cells_used == 7,
+    c.expect(m.get_breakdown().cells_used == 7 * cells_per_token(m),
              "cells used after 7 tokens: " + std::to_string(m.get_breakdown().cells_used));
     const memory_breakdown b2 = m.get_breakdown();
     c.expect(b2.k_bytes + b2.v_bytes + b2.r_bytes + b2.s_bytes == total,
@@ -993,8 +1059,10 @@ void c12(ctx& c, const target& t) {
       c.expect(p.ok && p.visible == ref.visible && p.hash == ref.hash,
                "after " + after + " B sees other cells or bytes (visible " +
                    std::to_string(p.visible) + ")");
-      c.expect(m.seq_pos_min(b) == 0 && m.seq_pos_max(b) == 5,
-               "after " + after + " B is " + pos_str(m, b));
+      // a window may drop B's cells that B can no longer see; B can continue
+      const bool min_ok = m.info().swa == swa_type::none ? m.seq_pos_min(b) == 0
+                                                         : policies::can_reuse_prefix(m, b, 6);
+      c.expect(min_ok && m.seq_pos_max(b) == 5, "after " + after + " B is " + pos_str(m, b));
       check_inv(c, m, after);
     };
     c.expect(m.seq_rm(a, 2, 4), "seq_rm(A, 2, 4) refused");
@@ -1192,10 +1260,15 @@ class kv_model {
 void c13(ctx& c, const target& t) {
   const uint32_t n_ops = model_ops();
   for_each_layout(c, t, 3, 16, [&](memory_i& m, const config& cfg) {
-    if (m.info().kind != memory_kind::attention || m.info().swa != swa_type::none) {
+    const memory_info& info = m.info();
+    // iSWA: the model describes the base child (every token, no window);
+    // the SWA child holds a subset, checked through bounds, the probe of
+    // layer 0 and the engine's re-processing rule (plan section 7)
+    const bool iswa = info.kind == memory_kind::attention_swa;
+    if ((info.kind != memory_kind::attention || info.swa != swa_type::none) && !iswa) {
       c.skip(
-          "the C-13 model covers attention memories without SWA (iSWA, recurrent and "
-          "hybrid models follow with M8-M10)");
+          "the C-13 model covers attention memories without a window and iSWA memories "
+          "(recurrent and hybrid models follow with M9-M10)");
     }
     engine e(m, cfg);
     const auto n_seq = cfg.params.n_seq_max;
@@ -1214,6 +1287,11 @@ void c13(ctx& c, const target& t) {
         const uint32_t free = model.free_in(s);
         if (free < 8 && rng.below(3) == 0) {
           n = std::max(free + rng.below(2), 1U);  // the capacity boundary: fits / one too many
+        }
+        if (iswa && !policies::can_reuse_prefix(m, s, model.pmax(s) + 1)) {
+          // the window lost what the next token attends to: re-process
+          c.require(m.seq_rm(s, -1, -1), at + "seq_rm(s, -1, -1) of a lost window refused");
+          model.rm(s, -1, -1);
         }
         const pos_t p0 = model.pmax(s) + 1;
         what = "decode seq " + std::to_string(s) + " at " + std::to_string(p0) + " +" +
@@ -1288,7 +1366,7 @@ void c13(ctx& c, const target& t) {
       } else {
         what = "probe";
         for (seq_id_t q = 0; q < static_cast<seq_id_t>(n_seq); ++q) {
-          if (model.free_in(q) == 0) {
+          if (model.free_in(q) == 0 || (iswa && m.seq_pos_max(q) != model.pmax(q))) {
             continue;
           }
           const auto p = e.probe(c, q);
@@ -1300,14 +1378,19 @@ void c13(ctx& c, const target& t) {
         }
       }
       for (seq_id_t q = 0; q < static_cast<seq_id_t>(n_seq); ++q) {
-        c.require(m.seq_pos_min(q) == model.pmin(q) && m.seq_pos_max(q) == model.pmax(q),
-                  at + "after " + what + ": seq " + std::to_string(q) + " is " + pos_str(m, q) +
-                      ", model " + std::to_string(model.pmin(q)) + ".." +
-                      std::to_string(model.pmax(q)));
+        const pos_t lo = m.seq_pos_min(q);
+        const pos_t hi = m.seq_pos_max(q);
+        const bool ok = iswa ? (hi <= model.pmax(q) && (lo == -1) == (hi == -1) &&
+                                (lo == -1 || (lo >= model.pmin(q) && lo <= hi)))
+                             : (lo == model.pmin(q) && hi == model.pmax(q));
+        c.require(ok, at + "after " + what + ": seq " + std::to_string(q) + " is " + pos_str(m, q) +
+                          ", model " + std::to_string(model.pmin(q)) + ".." +
+                          std::to_string(model.pmax(q)));
       }
-      c.require(m.get_breakdown().cells_used == model.used(),
-                at + "after " + what + ": " + std::to_string(m.get_breakdown().cells_used) +
-                    " cells used, model " + std::to_string(model.used()));
+      const uint32_t used = m.get_breakdown().cells_used;
+      c.require(iswa ? (used >= model.used() && used <= 2 * model.used()) : used == model.used(),
+                at + "after " + what + ": " + std::to_string(used) + " cells used, model " +
+                    std::to_string(model.used()));
       try {
         m.check_invariants();
       } catch (const std::exception& ex) {
@@ -1327,9 +1410,7 @@ void c14(ctx& c, const target& t) {
     c.skip("needs CAP_SEQ_ADD and CAP_SHIFT");
   }
   for_each_layout(c, t, 1, 32, [&](memory_i& m, const config& cfg) {
-    if (!m.get_can_shift()) {
-      c.skip("get_can_shift() is false");
-    }
+    const bool can_shift = m.get_can_shift();
     engine e(m, cfg);
     e.must_decode(c, 0, 0, 6);
     m.seq_add(0, 2, -1, 2);
@@ -1350,6 +1431,18 @@ void c14(ctx& c, const target& t) {
       });
     } else {
       c.note("state_write part not checked: no CAP_STATE_IO");
+    }
+    if (!can_shift) {
+      // the shift cannot be performed (e.g. iSWA without swa_full): it stays
+      // pending and blocks until the memory is cleared (C-09, V5)
+      c.expect(e.update(c) == memory_status::failed_compute,
+               "get_can_shift() == false: init_update with a pending shift is not failed_compute");
+      c.expect(e.decode_run(c, 0, 8, 1) == memory_status::failed_prepare,
+               "init_batch after a refused update: the shift must stay pending");
+      m.clear(true);
+      e.must_decode(c, 0, 0, 1);
+      check_inv(c, m, "clear of a pending shift");
+      return;
     }
     c.expect(e.update(c) == memory_status::success, "init_update with a pending shift");
     e.must_decode(c, 0, 8, 1);
@@ -1424,8 +1517,16 @@ void c10(ctx& c, const target& t) {
       load_state(*m3, cfg.spec, cfg.params, r, 1, state_all);
     }
     check_inv(c, *m3, "loading a sequence state into another sequence");
-    c.expect(m3->seq_pos_min(1) == m.seq_pos_min(0) && m3->seq_pos_max(1) == m.seq_pos_max(0),
-             "seq 1 after loading seq 0: " + pos_str(*m3, 1) + ", saved " + pos_str(m, 0));
+    if (m.info().swa == swa_type::none) {
+      c.expect(m3->seq_pos_min(1) == m.seq_pos_min(0) && m3->seq_pos_max(1) == m.seq_pos_max(0),
+               "seq 1 after loading seq 0: " + pos_str(*m3, 1) + ", saved " + pos_str(m, 0));
+    } else {
+      // a sequence state of a window holds only the window of its last
+      // position (llama-verification.md part 1, 3.17)
+      c.expect(m3->seq_pos_max(1) == m.seq_pos_max(0) && m3->seq_pos_min(1) >= m.seq_pos_min(0) &&
+                   policies::can_reuse_prefix(*m3, 1, m.seq_pos_max(0) + 1),
+               "seq 1 after loading seq 0: " + pos_str(*m3, 1) + ", saved " + pos_str(m, 0));
+    }
     c.expect(m3->seq_pos_max(0) == 2, "loading into seq 1 changed seq 0: " + pos_str(*m3, 0));
     c.expect(e3.probe(c, 1).visible == e.probe(c, 0).visible,
              "the restored sequence sees another number of cells");
@@ -1474,6 +1575,10 @@ void c15(ctx& c, const target& t) {
   ref::toy_config tc;
   tc.seed = 9;
   tc.n_layer = 1;
+  if (target_class(t) == memory_kind::attention_swa) {
+    tc.n_layer = 2;  // iSWA needs a full and a sliding-window layer (no context shift then)
+  }
+  toy_for(t, tc);
   const ref::toy_transformer toy(tc);
   config cfg;
   cfg.spec = toy.spec();
@@ -1544,7 +1649,22 @@ void c15(ctx& c, const target& t) {
   if (has(t, BABE_KV_CAP_STATE_IO)) {
     policies::checkpoint_store store(4, 0);
     c.expect(store.maybe_checkpoint(m, 0, 15), "maybe_checkpoint refused");
-    c.require(m.seq_rm(0, 3, -1), "seq_rm(0, 3, -1) refused");
+    if (m.info().swa == swa_type::none) {
+      c.require(m.seq_rm(0, 3, -1), "seq_rm(0, 3, -1) refused");
+    } else {
+      // the window moves past the checkpoint: 24 more tokens, then the
+      // sequence is cut back to 0..15, which leaves the window empty
+      std::vector<int32_t> more = prompt;
+      std::vector<pos_t> more_pos = iota(prompt.size());
+      for (int i = 0; i < 24; ++i) {
+        more.push_back((i * 3 + 2) % static_cast<int32_t>(tc.n_vocab));
+        more_pos.push_back(static_cast<pos_t>(more_pos.size()));
+      }
+      run(more, more_pos, prompt.size(), "decode past the checkpoint");
+      c.require(m.seq_rm(0, 16, -1), "seq_rm(0, 16, -1) refused");
+      c.expect(!policies::can_reuse_prefix(m, 0, 15),
+               "the window still holds the prompt: " + pos_str(m, 0));
+    }
     const policies::reuse_result rr =
         policies::prompt_cache_reuse(m, 0, prompt, prompt, &store, policies::reuse_options{});
     c.expect(rr.from_checkpoint && rr.n_past == 15,

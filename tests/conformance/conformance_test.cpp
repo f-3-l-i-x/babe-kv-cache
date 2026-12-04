@@ -5,6 +5,8 @@
 //                   (sdk::descriptor of the loopback definition)
 //   kv.dlopen       babe.loopback.kv from the loopback plugin library
 //   c_minimal_kv    the pure C11 plugin (PL-01: attention parts)
+//   kv_iswa.*       the built-in kv_cache_iswa on the same three paths
+//                   (registry "kv_iswa", in-process ABI, babe.loopback.kv_iswa)
 // A check whose capability the target lacks is skipped with the reason
 // (C-10 and C-14 for c_minimal_kv: no CAP_STATE_IO, CAP_SEQ_ADD, CAP_SHIFT).
 #include <gtest/gtest.h>
@@ -41,13 +43,21 @@ const std::map<std::string, target>& targets() {
                                    sdk::descriptor<loopback::kv_def>(), nullptr, "in-process"))};
     m["kv_dlopen"] = target{"babe.loopback.kv (dlopen)", reg->find("babe.loopback.kv")};
     m["c_minimal_kv"] = target{"babe.c_minimal_kv (dlopen)", reg->find("babe.c_minimal_kv")};
+    m["kv_iswa_builtin"] = target{"kv_iswa (builtin)", reg->find("kv_iswa")};
+    m["kv_iswa_inprocess"] =
+        target{"kv_iswa (in-process ABI)",
+               std::make_shared<const memory_factory>(make_plugin_factory(
+                   sdk::descriptor<loopback::kv_iswa_def>(), nullptr, "in-process"))};
+    m["kv_iswa_dlopen"] =
+        target{"babe.loopback.kv_iswa (dlopen)", reg->find("babe.loopback.kv_iswa")};
     return m;
   }();
   return all;
 }
 
 std::vector<std::string> target_keys() {
-  return {"kv_builtin", "kv_inprocess", "kv_dlopen", "c_minimal_kv"};
+  return {"kv_builtin",      "kv_inprocess",      "kv_dlopen",     "c_minimal_kv",
+          "kv_iswa_builtin", "kv_iswa_inprocess", "kv_iswa_dlopen"};
 }
 
 std::vector<std::string> check_ids() {
@@ -90,7 +100,8 @@ INSTANTIATE_TEST_SUITE_P(Matrix, Conformance,
                          param_name);
 
 // The expected skips are exactly the ones the capabilities explain: the
-// built-in kv on every path runs everything (C-10 since M7); c_minimal_kv
+// built-in kv and kv_iswa on every path run everything (C-10 since M7);
+// c_minimal_kv
 // (no CAP_STATE_IO, CAP_SEQ_ADD, CAP_SHIFT) skips C-10 and C-14. Every check
 // id is covered (C-01..C-15), so a check that starts skipping is caught.
 TEST(ConformanceCoverage, SkipsAreExplainedByCapabilities) {

@@ -116,6 +116,13 @@ class BABE_KV_EXPORT kv_cache final : public memory_i, public detail::composable
   // --- detail::composable_i
   memory_context_ptr init_ubatches(std::span<const ubatch> ubatches) override;
   [[nodiscard]] errc check_seq_op(const detail::seq_op& op) const override;
+  void validate_seq_op(const detail::seq_op& op) const override;
+  /// Reads and checks the whole payload and simulates the placement of its
+  /// cells (state_read without the commit point and without a change).
+  std::unique_ptr<detail::state_stage> stage_state_read(io_read_i& io, seq_id_t seq,
+                                                        uint32_t flags) override;
+  /// Applies a stage of this cache (state_read after its commit point).
+  [[nodiscard]] bool commit_state_read(detail::state_stage& stage) noexcept override;
 
   // --- llama-like internals (public for contexts, composites, white-box tests)
   /// Simulates placing every ubatch (find_slot + apply_ubatch), then restores
@@ -177,7 +184,7 @@ class BABE_KV_EXPORT kv_cache final : public memory_i, public detail::composable
   [[nodiscard]] tensor_view v_view(int32_t il, uint32_t s, uint32_t n_kv) const noexcept;
   /// Changes on every mutation (seq_*, clear, apply_ubatch, update); a
   /// context created before a mutation is stale and refuses apply().
-  [[nodiscard]] uint64_t generation() const noexcept { return gen_; }
+  [[nodiscard]] uint64_t generation() const noexcept override { return gen_; }
 
   /// llama_hparams::is_masked_swa (src/llama-hparams.h:569-603, verified part
   /// 1, 3.15), p_cell = cell position, p_token = token position:
@@ -192,6 +199,7 @@ class BABE_KV_EXPORT kv_cache final : public memory_i, public detail::composable
 
  private:
   friend struct test::kv_cache_access;
+  struct kv_stage;  // stage_state_read / commit_state_read
 
   struct layer {
     int32_t il = -1;

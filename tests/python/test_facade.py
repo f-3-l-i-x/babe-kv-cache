@@ -49,7 +49,7 @@ def test_registry_lists_builtins_and_plugins(lib, loopback_path):
     n = ctypes.c_uint32()
     bk.check(lib, lib.babe_kv_registry_load_plugin(reg, loopback_path, ctypes.byref(n),
                                                    ctypes.byref(err)), err)
-    assert n.value == 1
+    assert n.value == 2  # babe.loopback.kv and babe.loopback.kv_iswa
     names = []
     for i in range(lib.babe_kv_registry_count(reg)):
         fi = bk.FactoryInfo()
@@ -60,7 +60,9 @@ def test_registry_lists_builtins_and_plugins(lib, loopback_path):
         assert fi.caps & bk.CAP_ATTN_FULL
     lib.babe_kv_registry_destroy(reg)
     assert names[0] == ("kv", "builtin")
-    assert names[1][0] == "babe.loopback.kv" and names[1][1].endswith(".so")
+    assert names[1] == ("kv_iswa", "builtin")
+    assert names[2][0] == "babe.loopback.kv" and names[2][1].endswith(".so")
+    assert names[3][0] == "babe.loopback.kv_iswa" and names[3][1].endswith(".so")
 
 
 def test_board_size_estimate(lib):

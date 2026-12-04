@@ -145,10 +145,35 @@ whole state), `no_slot` (more cells than `kv_size`, or no room).
 
 Writing with a pending K-shift throws `pending_update` (V5).
 
-### `kv_iswa`
+### `kv_iswa` (composite payload)
 
-Follows with M8 (plan 7): the payloads of the base and the SWA cache, with
-`state_partial_only` only the SWA cache.
+`state_format_id` `"babe.kv_iswa.1"` (built-in `kv_iswa` and
+`babe.loopback.kv_iswa`); the envelope names memory kind `attention_swa`
+and the fingerprint of the whole spec (both children's layers). The payload
+of a composite is a list of tagged sections, one per child:
+
+```
+u32 n_sections
+per section:
+  u32 tag        (kv_iswa: 1 = base cache, 2 = SWA cache)
+  u64 n_bytes
+  the child's payload (n_bytes, the "babe.kv.1" layout above)
+```
+
+`state_all` writes every child in child order (base, then SWA);
+`state_partial_only` writes the SWA section only (the base cache has no
+partial part). A sequence state of the SWA cache holds only the window of the
+sequence's last position, the base section every cell of the sequence.
+
+Reading checks the section count against the flags, every tag and length
+(`state_format`), stages every child's payload completely (reads and checks
+it and simulates the placement of its cells), then announces the commit
+point once and commits all children; any error leaves every child unchanged
+(S-55). Reading `state_partial_only` restores the SWA cache and, in the same
+call, removes from the base cache every position behind the restored last
+position of each affected sequence (`seq_rm(seq, p_ckpt + 1, -1)`; a
+sequence without cells is removed from the base cache too), so a checkpoint
+restore leaves both children consistent.
 
 ### `recurrent`
 

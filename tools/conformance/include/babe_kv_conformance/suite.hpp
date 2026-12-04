@@ -13,7 +13,12 @@
 // Configurations: a small transformer (2 layers, 2 KV heads of 8, RoPE) with
 // f32 K/V, tried as one unified stream and as one stream per sequence;
 // C-08 uses babe_kv_ref::toy_transformer (2 layers, 2 KV heads of 32), C-15
-// the same model with one layer.
+// the same model with one layer. A target that does not take the
+// transformer but an iSWA model (memory class attention_swa, e.g. kv_iswa)
+// gets the same models with a standard sliding window on layer 1 (window 4;
+// 8 for the toy models, and C-15 keeps two layers); the checks then expect
+// the per-variant results of plan 13.5 (C-02 kv_iswa, C-09 failed_compute
+// without get_can_shift) and the window rules of plan section 7.
 //
 //   C-01 fresh memory                 C-08 equivalence oracle (toy model)
 //   C-02 positions after n tokens     C-09 seq_add / K-shift capabilities
