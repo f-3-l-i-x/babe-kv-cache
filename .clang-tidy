@@ -33,6 +33,10 @@ CheckOptions:
     value: true
   - key: cppcoreguidelines-special-member-functions.AllowMissingMoveFunctionsWhenCopyIsDeleted
     value: true
+  # BABE_KV_SIZE_THROUGH (babe_kv_types.h) takes the size of pointer members
+  # to compute the v1.0 struct sizes of the C ABI
+  - key: bugprone-sizeof-expression.WarnOnSizeOfPointerToAggregate
+    value: false
   - key: performance-unnecessary-value-param.AllowedTypes
     value: 'std::span;.*_view$'
 ...

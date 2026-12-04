@@ -83,18 +83,18 @@ babe_kv_enable_coverage()
 # --------------------------------------------------------------------------
 # Library targets
 # --------------------------------------------------------------------------
-# Milestones add further targets (docs/plan.md section 15):
-#   babe_kv::plugin_sdk and plugins (M6), tools (M6).
-#   babe_kv_policies starts in M2 (sizing) and is completed in M7.
+# Milestones add further targets (docs/plan.md section 15): tools (M6 part B);
+# babe_kv_policies starts in M2 (sizing) and is completed in M7.
 include(GNUInstallDirs)
 add_subdirectory(src)
+add_subdirectory(plugins)
 add_subdirectory(policies)
 add_subdirectory(ref)
 
 # --------------------------------------------------------------------------
 # Installation
 # --------------------------------------------------------------------------
-set(BABE_KV_INSTALL_TARGETS babe_kv babe_kv_static_pic babe_kv_policies)
+set(BABE_KV_INSTALL_TARGETS babe_kv babe_kv_static_pic babe_kv_plugin_sdk babe_kv_policies)
 if(BABE_KV_INSTALL_REF)
   list(APPEND BABE_KV_INSTALL_TARGETS babe_kv_ref)
   install(DIRECTORY "${PROJECT_SOURCE_DIR}/ref/include/babe_kv_ref"

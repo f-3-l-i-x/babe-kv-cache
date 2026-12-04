@@ -1,0 +1,57 @@
+// Loopback plugin definitions (docs/plan.md 11.4 "Loopback"): babe's own
+// built-in memories exported through the C ABI v1 with the plugin SDK, under
+// the names babe.loopback.* and with the built-ins' state_format_id.
+//
+// Used twice: plugins/loopback/loopback.cpp builds the .so (dlopen path) and
+// the tests register the same descriptors in-process (ABI path without
+// dlopen, plan 13.5). M6 exports "kv"; kv_iswa, recurrent and hybrid join
+// with M8-M10.
+#pragma once
+
+#include <babe_kv/c/babe_kv_plugin.h>
+#include <babe_kv/kv_cache.hpp>
+#include <babe_kv/memory.hpp>
+#include <babe_kv/model_spec.hpp>
+#include <babe_kv/params.hpp>
+#include <babe_kv/plugin_sdk.hpp>
+
+#include <memory>
+#include <string>
+
+namespace babe::kv::loopback {
+
+inline bool kv_supports(const model_memory_spec& spec, const memory_params& /*params*/,
+                        std::string* why) {
+  const memory_kind kind = spec.classify();
+  if (kind != memory_kind::attention) {
+    if (why != nullptr) {
+      *why = "babe.loopback.kv holds models of memory class attention only (this model is " +
+             std::string(to_string(kind)) + ")";
+    }
+    return false;
+  }
+  return true;
+}
+
+inline std::unique_ptr<memory_i> kv_create(const model_memory_spec& spec,
+                                           const memory_params& params) {
+  return std::make_unique<kv_cache>(spec, params);
+}
+
+/// Same capabilities as the built-in "kv" factory (register_builtins).
+inline constexpr uint64_t kv_caps =
+    BABE_KV_CAP_ATTN_FULL | BABE_KV_CAP_ATTN_SWA | BABE_KV_CAP_SEQ_CP | BABE_KV_CAP_SHIFT |
+    BABE_KV_CAP_PARTIAL_SEQ_RM | BABE_KV_CAP_UNIFIED | BABE_KV_CAP_MULTI_STREAM | BABE_KV_CAP_F16 |
+    BABE_KV_CAP_Q8_0 | BABE_KV_CAP_SEQ_ADD | BABE_KV_CAP_COMPOSABLE;
+
+inline constexpr sdk::plugin_def kv_def{
+    .name = "babe.loopback.kv",
+    .version = "0.1.0",
+    .description = "built-in kv_cache through the C ABI v1 (loopback)",
+    .caps = kv_caps,
+    .state_format_id = "babe.kv.1",
+    .supports = &kv_supports,
+    .create = &kv_create,
+};
+
+}  // namespace babe::kv::loopback

@@ -334,3 +334,45 @@ and S-37 (G-01c).
   per stream for `n_ubatch` 1, 3, 512, P-EQ-5 `n_kv_pad` 1 ≡ 256 bit for bit
   (skipping and dense), a pure-SWA toy model and random sessions
   (`BABE_KV_PROP_ITERS / 8` cases).
+
+### Implementation notes M6 (part A)
+
+Registry, C ABI v1, SDK, loader and the loopback plugin. Interface details:
+`abi.md`; deviations: `semantics.md` S-38 (selection by layer kinds) and S-39
+(refinements of the ABI sketch).
+
+- **Registry** (`include/babe_kv/registry.hpp`, `src/registry/`):
+  `memory_registry::with_builtins()` registers `kv` (`register_builtins`);
+  `kv_iswa`, `recurrent` and `hybrid` join with M8-M10 and report
+  "not registered" until then. `select` returns the rule, the rejected
+  candidates with their reasons and the error code `create` throws; the
+  selection is logged at debug level.
+- **C ABI** (`include/babe_kv/c/`): plain C11 headers, fixed-width fields,
+  explicit padding, `struct_size` everywhere, v1.0 size macros.
+  `include/babe_kv/abi.hpp` holds the C++ helpers of both sides
+  (status mapping, struct_size rules, conversions, host trampolines for the
+  splitter, io, shift, log and alloc, and their plugin-side counterparts).
+- **Forwarding `batch_allocr`:** `batch_allocr(split_source&)` forwards the
+  split calls, so a plugin's C++ memory splits through the host's allocator
+  (`babe_kv_splitter`) with its own split strategy, as in llama.cpp.
+- **Host adapters** (`src/plugin/cabi_memory.cpp`): `cabi_memory`
+  (`memory_i`, `detail::composable_i`) and `cabi_mctx` (with separate
+  attention and recurrent views, because both interfaces have a
+  `has_layer`). The adapter keeps the plugin library alive, checks L2 against
+  the host's `batch_allocr` and maps statuses (abi.md).
+- **Loader** (`src/plugin/plugin_loader.cpp`, `dyn_lib_posix.cpp`): explicit
+  paths, process cache by `(st_dev, st_ino)`, `RTLD_NOW | RTLD_LOCAL |
+  RTLD_NODELETE`, every load logged (`include/babe_kv/log.hpp`, a process-wide
+  log sink with a default stderr sink for info and above).
+- **SDK** (`include/babe_kv/plugin_sdk.hpp`, target `babe_kv::plugin_sdk`):
+  `plugin_def`, `sdk::descriptor<Def>()`, `BABE_KV_DEFINE_PLUGINS`; instances
+  allocate through the host's allocator.
+- **Loopback** (`plugins/loopback`): `babe.loopback.kv`; the tests use the
+  same definition in-process. `tests/plugin` adds a counter plugin (PL-11)
+  and uses the link smoke module as a plugin whose entry returns NULL.
+- **Tests:** unit (`abi_test.cpp`, `registry_test.cpp`) and plugin
+  (`tests/plugin`: layout freeze in C and C++, export check with `nm`,
+  descriptor checks, error mapping, loader, process cache, threads and the
+  three-path loopback equivalence). PL-01, PL-06 (unresolved symbol), PL-13
+  and the `bad/` plugins of PL-03/04/05/08/15/16 follow with part B; their
+  checks run in-process with modified descriptors here.

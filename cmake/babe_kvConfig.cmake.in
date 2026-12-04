@@ -6,7 +6,7 @@
 #   babe_kv::babe_kv_policies    engine-side helpers (M7)
 #   babe_kv::babe_kv_ref         reference attention / toy models (optional,
 #                                BABE_KV_INSTALL_REF)
-#   babe_kv::plugin_sdk          header-only plugin SDK (M6)
+#   babe_kv::plugin_sdk          header-only plugin SDK + babe_kv_static_pic (M6)
 # and the CMake function babe_kv_add_plugin() (BabeKvPlugin.cmake).
 
 @PACKAGE_INIT@

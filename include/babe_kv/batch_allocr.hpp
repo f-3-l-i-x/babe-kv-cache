@@ -50,7 +50,32 @@ class BABE_KV_EXPORT batch_allocr {
     uint64_t epoch_ = 0;
   };
 
+  /// Source of ubatches for an allocator that does not own its batch: the
+  /// plugin side of the C ABI forwards the split calls to the allocator of
+  /// the host (babe_kv_splitter, see cabi::c_split_source in abi.hpp).
+  class BABE_KV_EXPORT split_source {
+   public:
+    split_source() = default;
+    split_source(const split_source&) = delete;
+    split_source& operator=(const split_source&) = delete;
+    virtual ~split_source();
+
+    virtual void split_reset() noexcept = 0;
+    virtual ubatch split_simple(uint32_t n_ubatch) = 0;
+    virtual ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) = 0;
+    virtual ubatch split_seq(uint32_t n_ubatch) = 0;
+    [[nodiscard]] virtual uint32_t n_tokens() const noexcept = 0;
+    [[nodiscard]] virtual uint32_t n_used() const noexcept = 0;
+  };
+
   batch_allocr();
+  /// Forwarding allocator: split_reset(), split_*(), n_tokens() and n_used()
+  /// go to `src`, which must outlive the allocator. init() and
+  /// ubatch_reserve() throw error(unsupported); n_outputs(), out_ids() and
+  /// seq_pos_min/max() report nothing (0, empty, -1); generation() is 0 and
+  /// epoch() observes nothing (L2 is enforced by the owner of the real
+  /// allocator). The split_* argument checks of this class still apply.
+  explicit batch_allocr(split_source& src);
   ~batch_allocr();
   batch_allocr(const batch_allocr&) = delete;
   batch_allocr& operator=(const batch_allocr&) = delete;

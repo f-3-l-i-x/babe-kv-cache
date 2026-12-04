@@ -333,6 +333,16 @@ Test: `AllTypes/ShiftRowsTest.ShiftsOnlyRowsWithDelta`.
 | Rationale | Deliberate plan decision: the board's numbers use no padding, and padding is only a kernel-efficiency concern of the engine. |
 | Test | `PEqLayout.P5_PaddingDoesNotChangeTheResult`, `BoardFlow.G07_Prefill` (`get_n_kv` 21, with `n_kv_pad` 256: 256), `KvCacheMask.PaddedNKvMasksExtraCells` |
 
+### S-38 Memory selection by layer kinds and bindings instead of the architecture switch (M6)
+
+| Field | Content |
+|---|---|
+| Topic | Which memory implementation a model gets (`memory_registry::select` / `create`) |
+| llama.cpp | `llama_model::create_memory` (`src/llama-model.cpp:3021-3600`) is a `switch` over the architecture: embedding architectures get no memory, a few architectures get special caches (MSA, DSA, hybrid-idx), `llm_arch_is_recurrent` → `llama_memory_recurrent`, `llm_arch_is_hybrid` → `llama_memory_hybrid` (`_iswa` with `swa_type != NONE`), otherwise `swa_type != NONE` → `llama_kv_cache_iswa`, else `llama_kv_cache`. New memories need a new case in this function. |
+| babe_kv | The registry derives the memory class from the layer kinds (`model_memory_spec::classify`, plan 4.3) and selects (1) the explicit override `params.impl`, (2) a plugin bound to `spec.arch`, else one bound to the first vendor layer kind of the spec, (3) the built-in of the class (`kv`, `kv_iswa`, `recurrent`, `hybrid`). The capabilities the class, the stream layout and the K/V dtypes need are checked before `supports()`. A rejected candidate is an error with its reason; there is no fallback to a later rule. A pure-SWA model is `attention` and gets `kv` (S-13); a non-unified memory with `n_seq_max == 1` needs neither `cap_unified` nor `cap_multi_stream` (one stream either way). Until M8-M10, the classes `attention_swa`, `recurrent` and `hybrid` report `unsupported` ("not registered"). |
+| Rationale | Plan 11.1 (level 1: the model decides, new model families come as plugins). The result for the architectures babe covers is the same as llama.cpp's switch: recurrent / hybrid by their layers, iSWA when full and sliding-window layers are mixed. |
+| Test | `RegistrySelect.*`, `RegistryRequiredCaps.PerMemoryClassStreamsAndTypes`, `Registry.AddRejectsInvalidFactories` |
+
 ## Corrected plan expectations
 
 ### S-16 Batch validation rules of plan 4.4 (M2)
@@ -401,3 +411,13 @@ Test: `AllTypes/ShiftRowsTest.ShiftsOnlyRowsWithDelta`.
 | babe_kv | The board states 512 MiB for its model (32 layers, 8 KV heads × 128, f16: 128 KiB per token) and draws cells up to 4095 **per slot** for 2 slots. Both cannot hold at once: 512 MiB = 536 870 912 B are 4096 cells **in total** (`n_ctx` 4096: G-01a unified, G-01b two streams of 2048), while two streams of 4096 cells (`n_ctx` 8192) take 2 × 536 870 912 = 1 073 741 824 B (1 GiB). G-01c uses the cell example (`kv_size` 4096 per stream, the base setup of 13.3) and expects 1 GiB; G-01a/b check the 512 MiB. |
 | Rationale | `kv_size` counts cells per stream (plan section 1); the board mixes the per-slot cell picture with the total size of `n_ctx` 4096. Both readings are tested. |
 | Test | `GoldenKv.G01a_SizeUnified`, `GoldenKv.G01b_SizeNonUnified`, `GoldenKv.G01c_BoardCellExample` |
+
+### S-39 C ABI v1 and registry: refinements of the plan sketch (M6)
+
+| Field | Content |
+|---|---|
+| Topic | Plan 11.1 (registry), 11.3 (header sketch) and 11.4 (loader, adapters) as implemented |
+| llama.cpp | not applicable (babe's plugin interface); `split_equal(n_ubatch, sequential, n_keep_tail)` is verified in `src/llama-batch.cpp:724` and used by the hybrid memories (`src/llama-memory-hybrid-iswa.cpp:90`) |
+| babe_kv | (1) `babe_kv_splitter::split_equal` takes `n_keep_tail` (the sketch had only `sequential`), so hybrid memories can split through the ABI like llama.cpp. (2) Three status codes extend the sketch, `E_IO` (-10), `E_INVALID_BATCH` (-11) and `E_STATE_MISMATCH` (-12), so that every `errc` maps one-to-one (the sketch's codes keep their values). (3) Every struct has explicit `reserved` padding; in `babe_kv_plugin` the two binding counts are adjacent (`n_arch_bindings`, `n_layer_kind_bindings`, then `layer_kind_bindings`) to avoid padding. (4) Named constants for the model flags (`BABE_KV_MODEL_*`), mask flags (`BABE_KV_MASK_*`), state flags, `which` values, swa types and log levels; `BABE_KV_<STRUCT>_V1_0_SIZE` macros define the minimum `struct_size`. (5) `babe_kv_host_api::alloc` returns zero-filled memory. (6) `memory_registry::create` returns `std::unique_ptr<memory_i>` as in the plan (it converts to `shared_ptr`); the plugin library is kept alive by the instance, not by the pointer type. `select` does not throw for a rejected candidate: `selection::code` holds the error that `create` throws (`invalid_arg` for an unknown `impl`, otherwise `unsupported`). (7) The library cache is keyed by `(st_dev, st_ino)` as in plan 11.4 (also hard links); `dlopen` failures are `error(io)` with the `dlerror()` text, a missing entry is `error(abi)`. `load_plugins_from_env` rejects relative entries. (8) Through the ABI, `get_breakdown()` knows only the total bytes (reported in `k_bytes`) and the used cells; `check_seq_op` of the adapter reports `unsupported` (no dry run in the ABI; plugin children of composites are v0.2); `init_update` of a plugin without `CAP_SHIFT` returns a `no_update` context; the reservation ubatch of `init_full` stays inside the plugin (`get_ubatch()` is empty). (9) State I/O is wired through the ABI (host and SDK adapters, PL-15), but the loopback `kv` has no `CAP_STATE_IO` until the state format of M7, like the built-in. |
+| Rationale | Fidelity to the verified split interface, lossless error codes, a layout without compiler-dependent padding, and the plan's v0.1 scope cut. |
+| Test | `AbiLayout.CAndCppAgree` (with the `static_assert`s of `abi_layout.h`), `AbiStatus.*`, `AbiSplitter.*`, `AbiHostApi.*`, `CabiErrors.*`, `CabiContext.*`, `PluginLoader.*`, `RegistrySelect.*` |

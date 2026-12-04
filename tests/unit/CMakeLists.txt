@@ -37,6 +37,15 @@ babe_kv_add_test(babe_kv_unit_kv
   LINK_LIBRARIES babe_kv)
 target_include_directories(babe_kv_unit_kv PRIVATE "${PROJECT_SOURCE_DIR}/tests/support")
 
+babe_kv_add_test(babe_kv_unit_registry
+  LABEL unit
+  SOURCES
+    abi_test.cpp
+    registry_test.cpp
+    ../support/sanitizer_options.cpp
+  LINK_LIBRARIES babe_kv)
+target_include_directories(babe_kv_unit_registry PRIVATE "${PROJECT_SOURCE_DIR}/tests/support")
+
 babe_kv_add_test(babe_kv_unit_testkit
   LABEL unit
   SOURCES

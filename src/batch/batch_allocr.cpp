@@ -62,6 +62,9 @@ struct batch_allocr::impl {
   std::vector<bool> used;
   std::vector<uint32_t> out_ids;
 
+  // forwarding allocator (plugin side of the C ABI), see split_source
+  split_source* remote = nullptr;
+
   // L2: bumped whenever the arena is released and on destruction; shared
   // with the epoch tokens of memory contexts so they survive the allocator
   std::shared_ptr<uint64_t> epoch = std::make_shared<uint64_t>(0);
@@ -641,17 +644,22 @@ void check_n_ubatch(uint32_t n_ubatch, const char* fn) {
 }
 }  // namespace
 
+batch_allocr::split_source::~split_source() = default;
+
 batch_allocr::batch_allocr() : impl_(std::make_unique<impl>()) {}
+batch_allocr::batch_allocr(split_source& src) : impl_(std::make_unique<impl>()) {
+  impl_->remote = &src;
+}
 batch_allocr::~batch_allocr() = default;
 batch_allocr::batch_allocr(batch_allocr&&) noexcept = default;
 batch_allocr& batch_allocr::operator=(batch_allocr&&) noexcept = default;
 
 uint64_t batch_allocr::generation() const noexcept {
-  return impl_ ? *impl_->epoch : 0;
+  return impl_ && impl_->remote == nullptr ? *impl_->epoch : 0;
 }
 
 batch_allocr::epoch_token batch_allocr::epoch() const {
-  if (!impl_) {
+  if (!impl_ || impl_->remote != nullptr) {
     return {};
   }
   return {impl_->epoch, *impl_->epoch};
@@ -661,6 +669,9 @@ void batch_allocr::init(const batch_view& batch, const memory_i* mem, uint32_t n
                         bool output_all) {
   if (!impl_) {
     impl_ = std::make_unique<impl>();  // moved-from allocator
+  }
+  if (impl_->remote != nullptr) {
+    throw error(errc::unsupported, "batch_allocr::init: forwarding allocator");
   }
   impl_->clear();
   try {
@@ -672,12 +683,18 @@ void batch_allocr::init(const batch_view& batch, const memory_i* mem, uint32_t n
 }
 
 uint32_t batch_allocr::n_tokens() const noexcept {
+  if (impl_ && impl_->remote != nullptr) {
+    return impl_->remote->n_tokens();
+  }
   return impl_ ? impl_->n_tokens() : 0;
 }
 uint32_t batch_allocr::n_outputs() const noexcept {
   return impl_ ? impl_->n_outputs : 0;
 }
 uint32_t batch_allocr::n_used() const noexcept {
+  if (impl_ && impl_->remote != nullptr) {
+    return impl_->remote->n_used();
+  }
   return impl_ ? impl_->n_used : 0;
 }
 
@@ -703,13 +720,18 @@ pos_t batch_allocr::seq_pos_max(seq_id_t s) const noexcept {
 }
 
 void batch_allocr::split_reset() noexcept {
-  if (impl_) {
+  if (impl_ && impl_->remote != nullptr) {
+    impl_->remote->split_reset();
+  } else if (impl_) {
     impl_->split_reset();
   }
 }
 
 ubatch batch_allocr::split_simple(uint32_t n_ubatch) {
   check_n_ubatch(n_ubatch, "split_simple");
+  if (impl_ && impl_->remote != nullptr) {
+    return impl_->remote->split_simple(n_ubatch);
+  }
   return impl_ ? impl_->split_simple(n_ubatch) : ubatch{};
 }
 
@@ -720,17 +742,26 @@ ubatch batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_
                                        std::to_string(n_ubatch) + ") must be > n_keep_tail (" +
                                        std::to_string(n_keep_tail) + ")");
   }
+  if (impl_ && impl_->remote != nullptr) {
+    return impl_->remote->split_equal(n_ubatch, sequential, n_keep_tail);
+  }
   return impl_ ? impl_->split_equal(n_ubatch, sequential, n_keep_tail) : ubatch{};
 }
 
 ubatch batch_allocr::split_seq(uint32_t n_ubatch) {
   check_n_ubatch(n_ubatch, "split_seq");
+  if (impl_ && impl_->remote != nullptr) {
+    return impl_->remote->split_seq(n_ubatch);
+  }
   return impl_ ? impl_->split_seq(n_ubatch) : ubatch{};
 }
 
 ubatch batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs) {
   if (!impl_) {
     impl_ = std::make_unique<impl>();
+  }
+  if (impl_->remote != nullptr) {
+    throw error(errc::unsupported, "batch_allocr::ubatch_reserve: forwarding allocator");
   }
   impl_->clear();
   return impl_->reserve(n_seq_tokens, n_seqs);

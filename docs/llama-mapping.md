@@ -20,7 +20,7 @@ milestone. Each row names the source in llama.cpp and the counterpart in
 | `llama_hparams` (layer part: `n_embd_k/v_gqa`, `swa_type`, `n_swa`, `is_swa`, `is_recurrent`, `n_embd_r/s`), `llama_cparams` (memory part) | `model_memory_spec`, `memory_params` | implemented (M2), see S-13, S-14 |
 | `llama_swa_type` (`src/llama-hparams.h`) | `swa_type` (same values) | implemented (M2) |
 | `n_ctx` / `n_ctx_seq` padding (`src/llama-context.cpp:395-410`) | `policies::kv_size_from_n_ctx` | implemented (M2), see S-17 |
-| `llama_model::create_memory` | `memory_registry::create` | planned (M6) |
+| `llama_model::create_memory` (`src/llama-model.cpp:3021`) | `memory_registry::select` / `create` (built-ins, plugin bindings, `params.impl`) | implemented (M6), selection by layer kinds: `semantics.md` S-38 |
 | `ggml_set_rows` in `cpy_k`/`cpy_v` (`ggml/src/ggml-cpu/ops.cpp:5631-5713`) | `ops::set_rows`, `ops::set_cols` (transposed V) | implemented (M1) |
 | `ggml_type` F32/F16/Q8_0 (`ggml/include/ggml.h:219-227`), `ggml_row_size` | `dtype`, `traits`, `row_bytes` | implemented (M1) |
 | `GGML_FP32_TO_FP16`/`GGML_FP16_TO_FP32` (`ggml/src/ggml-impl.h:439-486`) | `fp32_to_fp16`, `fp16_to_fp32` | implemented (M1), NaN see `semantics.md` S-03 |
