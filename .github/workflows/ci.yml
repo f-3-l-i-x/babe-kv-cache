@@ -1,8 +1,8 @@
 # CI for babe-kv-cache (docs/plan.md section 14).
 # Jobs: build-test, sanitizers, lint, coverage, abi, install-test, python,
 # bench-smoke.
-# ctest labels: unit golden property conformance plugin python (crosscheck
-# runs locally only, tests/crosscheck/README.md).
+# ctest labels: unit golden property conformance plugin python example
+# (crosscheck runs locally only, tests/crosscheck/README.md).
 name: ci
 
 on:
@@ -211,6 +211,13 @@ jobs:
         run: |
           build/example/example_host build/example/acme_ring_kv.so
           "$RUNNER_TEMP/babe_kv/bin/babe-kv-conformance" build/example/acme_ring_kv.so
+      - name: Build and run examples/ as a consumer of the installed package
+        run: |
+          cmake -S examples -B build/consumer -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/babe_kv"
+          cmake --build build/consumer
+          build/consumer/running_example
+          build/consumer/c_host_example
       - name: Install test through ctest
         run: ctest --test-dir build/dev-release -R PluginInstall --output-on-failure
 

@@ -7,6 +7,7 @@
 #include <babe_kv/dtype.hpp>
 #include <babe_kv/error.hpp>
 #include <babe_kv/memory_recurrent.hpp>
+#include <babe_kv/version.hpp>
 
 #include <algorithm>
 #include <array>
@@ -162,7 +163,7 @@ memory_recurrent::memory_recurrent(const model_memory_spec& spec, const memory_p
   cells_.resize(size_);
 
   info_.name = "recurrent";
-  info_.version = "0.1.0";
+  info_.version = BABE_KV_VERSION_STRING;
   info_.origin = "builtin";
   info_.state_format_id = "babe.recurrent.1";
   info_.kind = memory_kind::recurrent;

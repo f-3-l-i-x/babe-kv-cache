@@ -881,3 +881,30 @@ S-92, S-93.
   `SetColsTest.ManyTokensInBlocksAndAnyCellOrder` (four dtype
   combinations); the fp16 and q8_0 changes are covered by the existing
   oracle tests and the crosscheck.
+
+### Implementation notes M11 (part C)
+
+Release preparation for v0.1.0. Semantics: S-94.
+
+- **Version.** `project(babe_kv VERSION 0.1.0)` is the only definition.
+  `cmake/version.hpp.in` generates `babe_kv/version.hpp` into the build
+  tree's `include/` (next to `export.h`, both installed); the C facade's
+  `babe_kv_version()`, the built-in factories, the implementations'
+  `memory_info::version` and the loopback plugin use
+  `BABE_KV_VERSION_STRING`. `Version.*` (tests/plugin/version_test.cpp)
+  compares them with the CMake value passed as a compile definition.
+- **Examples.** `examples/` is one CMake project that works in-tree
+  (`BABE_KV_BUILD_EXAMPLES`; it detects the in-tree targets and registers
+  CTest runs with the label `example`) and as a consumer of an installed
+  package (`find_package(babe_kv 0.1 REQUIRED)`, plus a compile check of
+  every installed header). `examples/plugin_example` stays a separate
+  project (a plugin and its host). The install test (PL-13) and the CI job
+  install-test build both against a fresh prefix.
+- **Packaging.** `babe_kv::babe_kv_host` carries the C headers through
+  `babe_kv::c_abi`; `LICENSE`, `NOTICE`, `README.md` and `CHANGELOG.md` go to
+  `share/doc/babe_kv`. `NOTICE` lists every file ported from or derived from
+  llama.cpp / ggml with its upstream source.
+- **Docs.** `CHANGELOG.md` (Keep a Changelog) with the features per
+  milestone, the deviation summary, the known limitations and the v0.2 list;
+  the README has the status, a quick start (build, install, CMake consumer,
+  C facade, plugins), the supported memories and the test / CI matrix.

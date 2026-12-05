@@ -18,6 +18,7 @@
 #include <babe_kv/rope_shift.hpp>
 #include <babe_kv/state.hpp>
 #include <babe_kv/tensor.hpp>
+#include <babe_kv/version.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -144,7 +145,7 @@ babe_kv_status write_span(std::span<const uint32_t> s, const uint32_t** idx, uin
 extern "C" {
 
 const char* babe_kv_version(void) {
-  return "0.1.0";
+  return BABE_KV_VERSION_STRING;
 }
 
 uint32_t babe_kv_abi_version(void) {

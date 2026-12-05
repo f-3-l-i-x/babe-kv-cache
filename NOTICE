@@ -17,6 +17,66 @@ logic is ported from, and verified against, the following upstream project:
   src/llama-memory-recurrent.{h,cpp}, src/llama-memory-hybrid.{h,cpp},
   src/llama-batch.{h,cpp} and the f16 / q8_0 reference conversions in ggml.
 
+Files of this project that are ported from, or derived from, llama.cpp /
+ggml at the reference commit (paths of this project -> upstream sources):
+
+  Ports of the memory subsystem
+    include/babe_kv/memory.hpp, src/core/memory.cpp
+        -> src/llama-memory.h, src/llama-memory.cpp
+    include/babe_kv/io.hpp, src/core/io.cpp
+        -> src/llama-io.h
+    include/babe_kv/batch.hpp, include/babe_kv/batch_allocr.hpp,
+    src/batch/batch_allocr.cpp
+        -> src/llama-batch.h, src/llama-batch.cpp
+    include/babe_kv/kv_cells.hpp, src/kv/kv_cells.cpp
+        -> src/llama-kv-cells.h
+    include/babe_kv/kv_cache.hpp, src/kv/kv_cache.cpp
+        -> src/llama-kv-cache.h, src/llama-kv-cache.cpp (slot search, KQ
+           mask, K-shift, state payload layout)
+    include/babe_kv/composite_memory.hpp, src/kv/composite_memory.cpp,
+    include/babe_kv/kv_cache_iswa.hpp, src/kv/kv_cache_iswa.cpp
+        -> src/llama-kv-cache-iswa.h, src/llama-kv-cache-iswa.cpp
+    include/babe_kv/memory_recurrent.hpp, src/kv/memory_recurrent.cpp
+        -> src/llama-memory-recurrent.h, src/llama-memory-recurrent.cpp
+    include/babe_kv/memory_hybrid.hpp, src/kv/memory_hybrid.cpp
+        -> src/llama-memory-hybrid.h, src/llama-memory-hybrid.cpp
+    include/babe_kv/model_spec.hpp, src/core/model_spec.cpp,
+    include/babe_kv/params.hpp, src/core/params.cpp,
+    policies/include/babe_kv/policies/sizing.hpp, policies/src/sizing.cpp
+        -> src/llama-hparams.h, src/llama-cparams.h, src/llama-context.cpp
+           (the memory-related parameters and the context sizing)
+
+  Numerics (ggml)
+    include/babe_kv/dtype.hpp, src/core/dtype.cpp
+        -> ggml/include/ggml.h (type ids, block sizes)
+    include/babe_kv/fp16.hpp
+        -> ggml/src/ggml-impl.h (GGML_FP32_TO_FP16 / GGML_FP16_TO_FP32)
+    include/babe_kv/q8_0.hpp, src/core/q8_0.cpp
+        -> ggml/src/ggml-quants.c (quantize_row_q8_0_ref,
+           dequantize_row_q8_0)
+    include/babe_kv/rope_shift.hpp, src/core/rope_shift.cpp,
+    ref/include/babe_kv_ref/rope.hpp, ref/src/rope.cpp
+        -> ggml/src/ggml-cpu/ops.cpp (rope), src/llama-kv-cache.cpp
+           (build_rope_shift)
+
+  Engine policies (llama-server and llama_context behaviour)
+    policies/include/babe_kv/policies/{prompt_cache,checkpoint_store,
+    context_shift,rollback}.hpp, policies/src/{prompt_cache,
+    checkpoint_store,context_shift,rollback}.cpp,
+    testkit/include/babe_kv_testkit/engine_sim.hpp, testkit/src/engine_sim.cpp
+        -> tools/server/server.cpp, tools/server/server-context.cpp,
+           common/common.h, common/common.cpp, src/llama-context.cpp
+
+  Test oracles (transcriptions of ggml reference code)
+    testkit/include/babe_kv_testkit/ggml_oracle.hpp, tests/numeric/fp16_test.cpp,
+    tests/python/test_q8_0.py
+        -> ggml/src/ggml-impl.h, ggml/src/ggml-quants.c
+
+The rest of the project (the registry and plugin architecture, the C ABI and
+the host C facade, the testkit, the tools, the benchmarks and the tests) is
+original work under this project's MIT license; it refers to llama.cpp for
+the behaviour it checks.
+
 The upstream MIT license text applies to the ported portions:
 
   MIT License

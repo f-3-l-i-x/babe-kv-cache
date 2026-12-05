@@ -22,97 +22,58 @@ through a stable C ABI, frozen as ABI 1.0.
 
 ## Status
 
-Milestones **M0 to M10** are done:
-scaffold and CI, core types and numerics, batch allocator, the standard KV cache
-(metadata and tensor data), the testkit with the property tests, a toy
-transformer that checks decoding through the cache against a cache-free
-reference, the plugin architecture of M6, the state I/O, K-shift and
-engine policies of M7, the composite base and the sliding-window cache
-of M8, the recurrent memory of M9 and the hybrid memory of M10:
+**v0.1.0** (see [`CHANGELOG.md`](CHANGELOG.md)): milestones **M0 to M11** of
+[`docs/plan.md`](docs/plan.md) (section 15) are done.
 
-- the memory registry, the plugin C ABI v1 with the SDK and
-  `babe_kv_add_plugin()`, the `dlopen` loader and the loopback plugin (the
-  built-in `kv` through the C ABI);
-- `c_minimal_kv`, a KV memory written in plain C11 against the ABI header
-  only, and negative / ABI-compatibility test plugins (`plugins/bad`);
-- the host C facade `babe_kv_host.h` (also as `libbabe_kv_host.so`) with
-  Python tests through `ctypes`;
-- the conformance suite C-01..C-15 and the tools `babe-kv-inspect` and
-  `babe-kv-conformance`;
-- state I/O of the KV cache (M7): `state_write` / `state_read` with
-  llama.cpp's payload layout, whole memory or one sequence (also into
-  another sequence), atomic reads, and the host envelope `save_state` /
-  `load_state` (model fingerprint, params digest, CRC-32) used by the C
-  facade; the format is described in
-  [`docs/state-format.md`](docs/state-format.md) and frozen by the golden
-  files `tests/data/state_v1*.bin`;
-- the K-shift (M7): `init_update(shift_fn)` rotates K of every layer by the
-  accumulated shifts (`seq_add` / `seq_div`), with the built-in RoPE rotation
-  `babe::kv::rope_shift_fn(spec)` for f32, f16 and q8_0 K (also through the
-  C ABI and as `babe_kv_update_rope` in the C facade);
-- `babe_kv_policies` (M7): prompt cache reuse (common prefix, llama-server's
-  chunk reuse `n_cache_reuse`), context shift, context checkpoints and the
-  decode rollback, as described in [`docs/policies.md`](docs/policies.md).
+- M0-M5: scaffold and CI, core types and numerics (f32, f16, q8_0
+  bit-identical with ggml's reference), the batch allocator, the standard KV
+  cache (metadata and tensor data), the testkit with the property tests and
+  a toy transformer that checks decoding through the cache against a
+  cache-free reference;
+- M6: the memory registry, the plugin C ABI v1 with the SDK and
+  `babe_kv_add_plugin()`, the `dlopen` loader, the loopback plugin, the
+  plain-C plugin `c_minimal_kv`, the host C facade `babe_kv_host.h` (also as
+  `libbabe_kv_host.so`) with Python tests through `ctypes`, the conformance
+  suite C-01..C-15 and the tools `babe-kv-inspect` and `babe-kv-conformance`;
+- M7: state I/O with llama.cpp's payload layout and the host envelope
+  ([`docs/state-format.md`](docs/state-format.md)), the K-shift with the
+  built-in RoPE rotation, and `babe_kv_policies` (prompt cache reuse,
+  context shift, checkpoints, rollback; [`docs/policies.md`](docs/policies.md));
+- M8: `composite_memory` and the sliding-window cache `kv_iswa`;
+- M9: the recurrent memory `recurrent`;
+- M10: the hybrid memory `hybrid` with an atomic composite `apply()`;
+- M11: the ABI 1.0 freeze of the C ABI and the host facade
+  ([`docs/abi.md`](docs/abi.md)), the deviation audit
+  ([`docs/deviations.md`](docs/deviations.md)), crosscheck item 1 against
+  llama-cpp-python's ggml ([`tests/crosscheck/README.md`](tests/crosscheck/README.md)),
+  the benchmarks ([`docs/benchmarks.md`](docs/benchmarks.md)) and the
+  release preparation (version header, examples, install check, changelog).
 
-- the sliding-window cache `kv_iswa` (M8): `composite_memory` (children
-  that place the same ubatches, every sequence operation checked on every
-  child first, atomic state reads across children) and `kv_cache_iswa` (a
-  base cache for the full-attention layers and a SWA cache for the
-  sliding-window layers, as `llama_kv_cache_iswa`), selected for models that
-  mix both layer kinds, also through the loopback plugin and the C facade;
-  verified against a model of the composite in the testkit (P-ATOM,
-  P-SWA-1/2, P-SWA-ATOM, P-STATE, P-SHIFT), the golden tests G-16 / G-17 and
-  golden state files, with the engine policies (checkpoints of the window,
-  context shift with `swa_full`, rollback) and the conformance suite.
+Known limitations and the v0.2 list are in [`CHANGELOG.md`](CHANGELOG.md).
 
-- the recurrent memory `recurrent` (M9, `memory_recurrent`, as
-  `llama_memory_recurrent`): one state per sequence in f32 r/s rows,
-  llama.cpp's slot search with the reorder into a contiguous block,
-  copy-on-write after `seq_cp` and zeroing of new states done by `apply()`,
-  the verified `seq_rm` rule (with `seq_rm(-1, ...)` all-or-nothing, decision
-  D3), atomic state I/O with llama.cpp's payload layout, selected for models
-  whose layers are all recurrent, also through the loopback plugin and the C
-  facade; verified with a toy recurrent model (Mamba's state shapes) against
-  its cache-free reference, a model of the memory in the testkit (P-REC,
-  P-ATOM, P-STATE), G-17 with and without checkpoints, golden state files,
-  the engine policies (checkpoints of the full state, the context shift that
-  moves only the position, rollbacks reported as refused) and the
-  conformance suite on every path.
+## Supported memories
 
-- the hybrid memory `hybrid` (M10, `memory_hybrid`, as
-  `llama_memory_hybrid`): an attention cache and a recurrent memory over
-  the same sequences and ubatches, llama.cpp's split, `seq_rm` decided by
-  the recurrent part first (a suffix cut such as `seq_rm(0, 9, -1)` after 60
-  tokens is refused and changes neither part; `seq_rm(-1, ...)`
-  all-or-nothing, D3), the other sequence operations checked so that both
-  parts always end every sequence at the same position (H1), checkpoints of
-  the recurrent part whose restore truncates the attention part in the same
-  call, atomic state reads; selected for models that mix attention and
-  recurrent layers, also through the loopback plugin and the C facade;
-  verified with a toy hybrid model (layers of the toy transformer and the
-  toy recurrent model) against its cache-free reference, a model of the
-  memory in the testkit (P-HYB with H1 after every operation, P-ATOM,
-  P-STATE), the board statement G-15, G-17 with and without checkpoints,
-  golden state files, the engine policies (checkpoints of the recurrent
-  part, the context shift of the attention part, rollbacks reported as
-  refused) and the conformance suite on every path.
+| Name | Class (`model_memory_spec::classify`) | llama.cpp counterpart | Notes |
+|---|---|---|---|
+| `kv` | `attention`: only full attention layers, or only SWA layers | `llama_kv_cache` | unified or one stream per sequence; f32 / f16 / q8_0 K and V; rows or transposed V; K-shift; state I/O |
+| `kv_iswa` | `attention_swa`: full and sliding-window attention layers mixed | `llama_kv_cache_iswa` | a base cache and a SWA cache; `swa_full`; checkpoints of the window |
+| `recurrent` | `recurrent`: only recurrent layers | `llama_memory_recurrent` | one f32 r/s state per sequence; copy-on-write `seq_cp`; suffix cuts are refused |
+| `hybrid` | `hybrid`: attention and recurrent layers mixed | `llama_memory_hybrid` | an attention cache and a recurrent memory that always end every sequence at the same position |
+| plugins | `custom` (vendor layer kinds) or any class | - | `.so` files with the C ABI v1, loaded from explicit paths only |
 
-M11 (part of the release v0.1.0) adds the ABI 1.0 freeze of the C ABI and
-the host facade ([`docs/abi.md`](docs/abi.md)), the deviation audit
-([`docs/deviations.md`](docs/deviations.md)), crosscheck item 1 against
-llama-cpp-python's ggml (fp16 bit-identical for all 2^32 inputs, q8_0
-bit-identical with `quantize_row_q8_0_ref`; local only,
-[`tests/crosscheck/README.md`](tests/crosscheck/README.md)) and the
-benchmarks `babe-kv-bench` with a baseline
-([`docs/benchmarks.md`](docs/benchmarks.md)).
+The registry selects the implementation from the layer kinds of the model
+(level 1); `memory_params::impl` overrides it within the class (level 2).
+Every deliberate deviation from llama.cpp `32da68d` is documented with its
+tests in [`docs/semantics.md`](docs/semantics.md).
 
-The release v0.1.0 completes M11 ([`docs/plan.md`](docs/plan.md), section 15).
+## Quick start
 
-## Build
+### Build and test
 
-Requirements: Linux, CMake ≥ 3.25, Ninja, gcc ≥ 12 or clang ≥ 18.
-GoogleTest is first looked up with `find_package(GTest)` and otherwise fetched
-with FetchContent (tag `v1.15.2`).
+Requirements: Linux (x86-64 or another LP64 target), CMake ≥ 3.25, Ninja,
+gcc ≥ 12 or clang ≥ 18. GoogleTest is first looked up with
+`find_package(GTest)` and otherwise fetched with FetchContent (tag
+`v1.15.2`); offline, pass `-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=<path>`.
 
 ```sh
 cmake --preset dev-debug
@@ -120,23 +81,209 @@ cmake --build --preset dev-debug
 ctest --preset dev-debug
 ```
 
-Presets (build directory is always `build/<preset>`):
+Presets (the build directory is always `build/<preset>`):
 
 | Preset | Purpose |
 |---|---|
 | `dev-debug`, `dev-release` | development, warnings as errors (`BABE_KV_WERROR=ON`) |
 | `asan-ubsan` | AddressSanitizer + UndefinedBehaviorSanitizer (`-fno-sanitize-recover`) |
-| `tsan` | ThreadSanitizer |
+| `tsan` | ThreadSanitizer (RelWithDebInfo) |
 | `coverage` | gcov instrumentation for a gcovr report |
 | `debug`, `release` | as above, but without `-Werror` |
 
-With clang: `CC=clang CXX=clang++ cmake --preset dev-debug -B build/clang-dev-debug`.
+Another compiler: `CC=clang-18 CXX=clang++-18 cmake --preset dev-debug -B build/clang-debug`,
+then `cmake --build build/clang-debug` and `ctest --test-dir build/clang-debug`.
 
-Offline: `-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=<path-to-googletest>`.
+The running example (the board example of plan section 12 on a small model,
+with the cell table after every step) and the C facade example are built
+with the library:
 
-Property tests (ctest label `property`) run `BABE_KV_PROP_ITERS` random cases
-per test (default 200) from the base seed `BABE_KV_SEED`; a failure prints the
-case seed and a minimised C++ reproducer:
+```sh
+build/dev-debug/examples/running_example
+build/dev-debug/examples/c_host_example
+```
+
+### Install and use from CMake
+
+```sh
+cmake --preset dev-release
+cmake --build --preset dev-release
+cmake --install build/dev-release --prefix "$HOME/.local/babe_kv"
+```
+
+This installs the headers (`include/babe_kv`), the static libraries,
+`libbabe_kv_host.so`, the tools, the package configuration
+(`lib/cmake/babe_kv`) and `LICENSE`, `NOTICE` and this file
+(`share/doc/babe_kv`). A consumer:
+
+```cmake
+cmake_minimum_required(VERSION 3.25)
+project(my_engine LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+find_package(babe_kv 0.1 REQUIRED)
+add_executable(my_engine main.cpp)
+target_link_libraries(my_engine PRIVATE babe_kv::babe_kv babe_kv::babe_kv_policies)
+```
+
+```cpp
+#include <babe_kv/batch_allocr.hpp>
+#include <babe_kv/registry.hpp>
+
+#include <numeric>
+#include <vector>
+
+int main() {
+  using namespace babe::kv;
+  auto reg = memory_registry::with_builtins();  // plugins only from explicit paths
+  auto spec = model_memory_spec::transformer(/*n_layer*/ 2, /*n_head_kv*/ 2, /*head_dim*/ 64);
+  memory_params mp;
+  mp.kv_size = 256;   // cells per stream
+  mp.n_seq_max = 2;   // one stream per sequence (unified = false)
+  auto mem = reg->create(spec, mp);  // classify -> attention -> "kv"
+
+  std::vector<pos_t> pos(16);
+  std::iota(pos.begin(), pos.end(), 0);
+  batch_view bv;  // sequence 0, output of the last token
+  bv.n_tokens = 16;
+  bv.pos = pos.data();
+  batch_allocr balloc;  // must outlive the context
+  balloc.init(bv, mem.get(), mp.n_seq_max, /*output_all*/ false);
+  auto ctx = mem->init_batch(balloc, /*n_ubatch*/ 512, /*embd_all*/ false);
+  if (ctx->get_status() != memory_status::success) return 1;  // no memory slot
+  do {
+    if (!ctx->apply()) return 1;
+    // per layer: ctx->attn()->cpy_k / cpy_v, set_input_kq_mask, get_k / get_v
+  } while (ctx->next());
+  return mem->seq_pos_max(0) == 15 ? 0 : 1;
+}
+```
+
+[`examples/`](examples) is such a consumer (`cmake -S examples -B build/examples
+-DCMAKE_PREFIX_PATH="$HOME/.local/babe_kv"`): it builds the running example
+and the C facade example and compiles every installed header on its own.
+
+Exported targets: `babe_kv::babe_kv` (the core with the C facade),
+`babe_kv::babe_kv_policies`, `babe_kv::babe_kv_host` (`libbabe_kv_host.so`,
+only the C facade), `babe_kv::plugin_sdk`, `babe_kv::c_abi` (the C headers
+only), `babe_kv::babe_kv_static_pic` and, with `BABE_KV_INSTALL_REF=ON`,
+`babe_kv::babe_kv_ref`. The version is in `babe_kv/version.hpp`
+(`BABE_KV_VERSION_STRING`, `babe::kv::version_string`); the library reports
+its own with `babe_kv_version()`.
+
+### The C facade
+
+[`babe_kv_host.h`](include/babe_kv/c/babe_kv_host.h) is a C11 interface for
+hosts in other languages (Python through `ctypes`, Go through cgo): opaque
+registry, memory and decode handles, status codes and an optional error
+buffer, no exceptions. Link `babe_kv::babe_kv_host`:
+
+```c
+#include <babe_kv/c/babe_kv_host.h>
+
+babe_kv_error err = {.struct_size = sizeof(err)};
+babe_kv_registry* reg = NULL;
+babe_kv_handle* h = NULL;
+babe_kv_registry_create(&reg, &err);
+babe_kv_create(reg, &spec, &params, NULL, &h, &err);    /* the registry selects */
+babe_kv_decode* d = NULL;
+if (babe_kv_decode_begin(h, n, pos, NULL, NULL, NULL, 512, &d, &err) == BABE_KV_OK) {
+  do {
+    babe_kv_decode_apply(d, &err);
+    /* babe_kv_decode_cpy_kv, babe_kv_decode_set_input_kq_mask, babe_kv_decode_get_kv */
+  } while (babe_kv_decode_next(d) == 1);
+  babe_kv_decode_end(d);
+}
+babe_kv_destroy(h);
+babe_kv_registry_destroy(reg);
+```
+
+A complete program (model descriptions, sequence operations, state save and
+load for every built-in memory) is
+[`examples/c_host_example.c`](examples/c_host_example.c); the Python
+bindings of the tests are in [`tests/python/babe_kv_ctypes.py`](tests/python/babe_kv_ctypes.py).
+
+### Writing a plugin
+
+A plugin is a shared object whose only export is `babe_kv_plugin_entry_v1`
+(C ABI v1, frozen as 1.0, [`docs/abi.md`](docs/abi.md)). In C++ the SDK
+wraps any `memory_i`:
+
+```cpp
+#include <babe_kv/kv_cache.hpp>
+#include <babe_kv/plugin_sdk.hpp>
+
+#include <memory>
+
+namespace {
+std::unique_ptr<babe::kv::memory_i> create(const babe::kv::model_memory_spec& spec,
+                                           const babe::kv::memory_params& params) {
+  return std::make_unique<babe::kv::kv_cache>(spec, params);
+}
+constexpr const char* arch[] = {"acme-arch"};
+constexpr babe::kv::sdk::plugin_def ring_def{
+    .name = "acme.ring_kv",
+    .version = "1.0.0",
+    .description = "example plugin",
+    .caps = BABE_KV_CAP_ATTN_FULL | BABE_KV_CAP_UNIFIED | BABE_KV_CAP_MULTI_STREAM |
+            BABE_KV_CAP_SEQ_CP | BABE_KV_CAP_F16,
+    .arch_bindings = arch,  // the default implementation for this architecture
+    .create = &create,
+};
+}  // namespace
+
+BABE_KV_DEFINE_PLUGINS(babe::kv::sdk::descriptor<ring_def>())
+```
+
+```cmake
+find_package(babe_kv 0.1 REQUIRED)
+babe_kv_add_plugin(acme_ring_kv SOURCES acme_ring_kv.cpp)   # C plugins: C_ONLY
+```
+
+`babe_kv_add_plugin()` builds a `MODULE` with hidden visibility, a version
+script that exports only the entry point, `--exclude-libs,ALL` and
+`--no-undefined`. A host loads it from an explicit path
+(`memory_registry::load_plugin`, `babe_kv_registry_load_plugin`); every load
+is logged. The complete example with its host is
+[`examples/plugin_example`](examples/plugin_example); a plugin in plain C11 is
+[`plugins/c_minimal_kv`](plugins/c_minimal_kv). Check a plugin with the
+installed tools:
+
+```sh
+"$HOME/.local/babe_kv/bin/babe-kv-inspect" --plugin build/example/acme_ring_kv.so --model transformer --arch acme-arch
+"$HOME/.local/babe_kv/bin/babe-kv-conformance" build/example/acme_ring_kv.so
+```
+
+### Tools
+
+```sh
+# list implementations (built-ins and explicitly loaded plugins) and show
+# which one the registry selects for a model, and why the others are not
+build/dev-debug/tools/babe-kv-inspect --plugin build/dev-debug/plugins/babe_kv_c_minimal_kv.so \
+    --model iswa --kv-size 4096 --n-seq-max 2
+# run the conformance suite against a built-in or every implementation of a plugin
+build/dev-debug/tools/babe-kv-conformance -v kv build/dev-debug/plugins/babe_kv_c_minimal_kv.so
+```
+
+## Tests and CI
+
+CTest labels:
+
+| Label | Content |
+|---|---|
+| `unit` | unit tests of every component, the testkit and the policies; every public header compiles on its own |
+| `numeric` | fp16 (exhaustive), q8_0, RoPE against transcriptions of ggml's reference code |
+| `golden` | the board numbers of plan 13.3 (G-01..G-17) |
+| `property` | random operation sequences against the testkit's models, with a shrinker |
+| `state` | state I/O, golden state files, damaged inputs |
+| `conformance` | C-01..C-15 for every implementation on every path (built-in, loopback plugin, in-process SDK) |
+| `plugin` | loader, ABI freeze and compatibility, negative plugins, C facade, exports, install test (PL-01..PL-16) |
+| `python` | pytest over the C facade through `ctypes` (`BABE_KV_PYTHON_TESTS=ON`) |
+| `example` | the programs of `examples/` |
+| `crosscheck` | against llama-cpp-python's ggml (`BABE_KV_CROSSCHECK=ON`, local only) |
+
+Property tests run `BABE_KV_PROP_ITERS` random cases per test (default 200)
+from the base seed `BABE_KV_SEED`; a failure prints the case seed and a
+minimised C++ reproducer:
 
 ```sh
 ctest --preset dev-release -L property
@@ -152,8 +299,7 @@ BABE_KV_PEQ_CALIB_SEEDS=1000 build/dev-release/tests/property/babe_kv_property \
     --gtest_filter=PEq1.ToleranceCalibration
 ```
 
-Python tests (ctest label `python`, pytest over the C facade via `ctypes`;
-numpy-based tests skip themselves without numpy):
+Python tests (numpy-based tests skip themselves without numpy):
 
 ```sh
 cmake --preset dev-debug -DBABE_KV_PYTHON_TESTS=ON -DPython3_EXECUTABLE=/path/to/venv/bin/python
@@ -163,31 +309,33 @@ ctest --preset dev-debug -L python
 
 In sanitizer builds the Python tests preload the sanitizer runtime
 (`LD_PRELOAD`, see [`docs/abi.md`](docs/abi.md), "Sanitizers and plugins").
+On kernels with a large `vm.mmap_rnd_bits` the sanitizer runtimes need less
+address space randomisation: `sudo sysctl -w vm.mmap_rnd_bits=28` (as in CI)
+or, without root, `setarch -R ctest --preset tsan`.
 
-## Tools and plugins
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), ubuntu-24.04):
 
-```sh
-# list implementations (built-ins and explicitly loaded plugins) and show
-# which one the registry selects for a model, and why the others are not
-build/dev-debug/tools/babe-kv-inspect --plugin build/dev-debug/plugins/babe_kv_c_minimal_kv.so \
-    --model iswa --kv-size 4096 --n-seq-max 2
-# run the conformance suite against a built-in or every implementation of a plugin
-build/dev-debug/tools/babe-kv-conformance -v kv build/dev-debug/plugins/babe_kv_c_minimal_kv.so
-```
+| Job | Content |
+|---|---|
+| build-test | gcc-12, gcc-13, gcc-14, clang-18 × Debug, Release: build and all tests |
+| sanitizers | ASan + UBSan with gcc-13 and clang-18 (with `-fsanitize=function`), TSan with clang-18 |
+| lint | clang-format-18 and clang-tidy-18 over every C and C++ source |
+| coverage | gcovr report (no threshold in v0.1) |
+| abi | the ABI freeze, plugins built against the frozen 1.0 and a future 1.1 header, `nm -D` export checks |
+| install-test | `cmake --install`, then `examples/plugin_example` and `examples/` against the installed package |
+| python | Python 3.13 with numpy and pytest |
+| bench-smoke | every benchmark case once (`babe-kv-bench --smoke`) |
 
-A plugin is a shared object whose only export is `babe_kv_plugin_entry_v1`.
-C++ plugins use the SDK (`include/babe_kv/plugin_sdk.hpp`), C plugins only the
-headers (`plugins/c_minimal_kv`); both are built with `babe_kv_add_plugin()`
-from the installed package (`find_package(babe_kv)`, example in
-[`examples/plugin_example`](examples/plugin_example)). Plugins are loaded only
-from explicit paths and every load is logged.
+## CMake options
 
-Important CMake options: `BABE_KV_BUILD_TESTS`, `BABE_KV_WERROR`,
-`BABE_KV_SANITIZE` (`address;undefined` or `thread`), `BABE_KV_COVERAGE`,
-`BABE_KV_SHARED`, `BABE_KV_BUILD_TOOLS`, `BABE_KV_INSTALL_REF`,
-`BABE_KV_PYTHON_TESTS`, `BABE_KV_CROSSCHECK` (local crosscheck against
-llama-cpp-python's ggml, [`tests/crosscheck/README.md`](tests/crosscheck/README.md)),
-`BABE_KV_BENCHMARKS` (`babe-kv-bench`, [`docs/benchmarks.md`](docs/benchmarks.md)).
+`BABE_KV_BUILD_TESTS`, `BABE_KV_BUILD_TOOLS`, `BABE_KV_BUILD_EXAMPLES` (ON for
+a top-level build), `BABE_KV_WERROR`, `BABE_KV_SANITIZE` (`address;undefined`
+or `thread`), `BABE_KV_COVERAGE`, `BABE_KV_SHARED` (`babe_kv` as a shared
+library), `BABE_KV_INSTALL_REF`, `BABE_KV_PYTHON_TESTS`, `BABE_KV_CROSSCHECK`
+(local crosscheck against llama-cpp-python's ggml,
+[`tests/crosscheck/README.md`](tests/crosscheck/README.md)),
+`BABE_KV_BENCHMARKS` (`babe-kv-bench`, [`docs/benchmarks.md`](docs/benchmarks.md)),
+`BABE_KV_PLUGIN_NO_UNDEFINED` (`--no-undefined` for plugins).
 
 ## Architecture overview
 
@@ -220,8 +368,10 @@ Further documents:
 - [`docs/policies.md`](docs/policies.md): policies and engine helpers
 - [`docs/benchmarks.md`](docs/benchmarks.md): `babe-kv-bench`, baseline results and known costs
 - [`tests/crosscheck/README.md`](tests/crosscheck/README.md): crosscheck against llama.cpp's ggml (results)
+- [`CHANGELOG.md`](CHANGELOG.md): releases, known limitations, the v0.2 list
 
 ## License
 
 MIT, see [`LICENSE`](LICENSE). The logic closely follows llama.cpp / ggml (MIT);
-attribution is in [`NOTICE`](NOTICE).
+the attribution and the list of ported files are in [`NOTICE`](NOTICE), which
+is installed with the package.

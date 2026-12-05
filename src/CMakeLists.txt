@@ -76,6 +76,11 @@ generate_export_header(babe_kv
   EXPORT_FILE_NAME "${BABE_KV_GENERATED_INCLUDE_DIR}/babe_kv/export.h"
   STATIC_DEFINE BABE_KV_STATIC_DEFINE)
 
+# babe_kv/version.hpp: BABE_KV_VERSION_* from project(VERSION), the single
+# source of the version (also babe_kv_version() and memory_info::version).
+configure_file("${PROJECT_SOURCE_DIR}/cmake/version.hpp.in"
+  "${BABE_KV_GENERATED_INCLUDE_DIR}/babe_kv/version.hpp" @ONLY)
+
 add_library(babe_kv_static_pic STATIC)
 add_library(babe_kv::babe_kv_static_pic ALIAS babe_kv_static_pic)
 babe_kv_configure_core(babe_kv_static_pic)
@@ -106,6 +111,9 @@ target_compile_features(babe_kv_c_abi INTERFACE c_std_11)
 add_library(babe_kv_host SHARED cfacade/host.cpp)
 add_library(babe_kv::babe_kv_host ALIAS babe_kv_host)
 target_link_libraries(babe_kv_host PRIVATE babe_kv_static_pic ${CMAKE_DL_LIBS})
+# Consumers of babe_kv::babe_kv_host get the C headers (babe_kv_host.h and
+# the ABI types) and nothing of the C++ core.
+target_link_libraries(babe_kv_host PUBLIC babe_kv_c_abi)
 babe_kv_set_warnings(babe_kv_host)
 set(BABE_KV_HOST_VERSION_MAP "${PROJECT_SOURCE_DIR}/cmake/host.version.map")
 set_target_properties(babe_kv_host PROPERTIES

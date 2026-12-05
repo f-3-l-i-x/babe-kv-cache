@@ -89,7 +89,8 @@ file(GLOB_RECURSE BABE_KV_POLICY_HEADERS CONFIGURE_DEPENDS
   RELATIVE "${PROJECT_SOURCE_DIR}/policies/include"
   "${PROJECT_SOURCE_DIR}/policies/include/babe_kv/*.hpp")
 set(BABE_KV_HEADER_CHECK_SOURCES "")
-foreach(header IN LISTS BABE_KV_PUBLIC_HEADERS BABE_KV_POLICY_HEADERS)
+# The generated headers (build tree include/babe_kv) are installed too.
+foreach(header IN LISTS BABE_KV_PUBLIC_HEADERS BABE_KV_POLICY_HEADERS ITEMS babe_kv/version.hpp)
   string(MAKE_C_IDENTIFIER "${header}" id)
   set(src "${CMAKE_CURRENT_BINARY_DIR}/header_check/${id}.cpp")
   file(CONFIGURE OUTPUT "${src}"

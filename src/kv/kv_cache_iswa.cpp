@@ -8,6 +8,7 @@
 #include <babe_kv/memory.hpp>
 #include <babe_kv/model_spec.hpp>
 #include <babe_kv/params.hpp>
+#include <babe_kv/version.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -40,7 +41,7 @@ void checked(const model_memory_spec& spec, const memory_params& params) {
 memory_info make_info(const model_memory_spec& spec, const memory_params& params) {
   memory_info info;
   info.name = "kv_iswa";
-  info.version = "0.1.0";
+  info.version = BABE_KV_VERSION_STRING;
   info.origin = "builtin";
   info.state_format_id = "babe.kv_iswa.1";
   info.kind = memory_kind::attention_swa;

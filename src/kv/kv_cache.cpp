@@ -7,6 +7,7 @@
 #include <babe_kv/error.hpp>
 #include <babe_kv/kv_cache.hpp>
 #include <babe_kv/ops.hpp>
+#include <babe_kv/version.hpp>
 
 #include <algorithm>
 #include <array>
@@ -231,7 +232,7 @@ kv_cache::kv_cache(const model_memory_spec& spec, const memory_params& params,
   swa_floor_.assign(params_.n_seq_max, -1);
 
   info_.name = "kv";
-  info_.version = "0.1.0";
+  info_.version = BABE_KV_VERSION_STRING;
   info_.origin = "builtin";
   info_.state_format_id = "babe.kv.1";
   info_.kind = memory_kind::attention;

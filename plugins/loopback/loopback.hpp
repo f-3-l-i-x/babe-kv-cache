@@ -17,6 +17,7 @@
 #include <babe_kv/model_spec.hpp>
 #include <babe_kv/params.hpp>
 #include <babe_kv/plugin_sdk.hpp>
+#include <babe_kv/version.hpp>
 
 #include <memory>
 #include <string>
@@ -50,7 +51,7 @@ inline constexpr uint64_t kv_caps =
 
 inline constexpr sdk::plugin_def kv_def{
     .name = "babe.loopback.kv",
-    .version = "0.1.0",
+    .version = BABE_KV_VERSION_STRING,
     .description = "built-in kv_cache through the C ABI v1 (loopback)",
     .caps = kv_caps,
     .state_format_id = "babe.kv.1",
@@ -81,7 +82,7 @@ inline std::unique_ptr<memory_i> kv_iswa_create(const model_memory_spec& spec,
 /// Same capabilities as the built-in "kv_iswa" factory (register_builtins).
 inline constexpr sdk::plugin_def kv_iswa_def{
     .name = "babe.loopback.kv_iswa",
-    .version = "0.1.0",
+    .version = BABE_KV_VERSION_STRING,
     .description = "built-in kv_cache_iswa through the C ABI v1 (loopback)",
     .caps = kv_caps,
     .state_format_id = "babe.kv_iswa.1",
@@ -114,7 +115,7 @@ inline constexpr uint64_t recurrent_caps = BABE_KV_CAP_RECURRENT | BABE_KV_CAP_S
 
 inline constexpr sdk::plugin_def recurrent_def{
     .name = "babe.loopback.recurrent",
-    .version = "0.1.0",
+    .version = BABE_KV_VERSION_STRING,
     .description = "built-in memory_recurrent through the C ABI v1 (loopback)",
     .caps = recurrent_caps,
     .state_format_id = "babe.recurrent.1",
@@ -162,7 +163,7 @@ inline constexpr uint64_t hybrid_caps =
 
 inline constexpr sdk::plugin_def hybrid_def{
     .name = "babe.loopback.hybrid",
-    .version = "0.1.0",
+    .version = BABE_KV_VERSION_STRING,
     .description = "built-in memory_hybrid through the C ABI v1 (loopback)",
     .caps = hybrid_caps,
     .state_format_id = "babe.hybrid.1",

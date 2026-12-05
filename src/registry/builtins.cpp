@@ -7,6 +7,7 @@
 #include <babe_kv/model_spec.hpp>
 #include <babe_kv/params.hpp>
 #include <babe_kv/registry.hpp>
+#include <babe_kv/version.hpp>
 
 #include <memory>
 #include <string>
@@ -95,7 +96,7 @@ bool hybrid_supports(const model_memory_spec& spec, const memory_params& /*param
 void register_builtins(memory_registry& reg) {
   memory_factory kv;
   kv.name = "kv";
-  kv.version = "0.1.0";
+  kv.version = BABE_KV_VERSION_STRING;
   kv.description = "standard KV cache (llama_kv_cache)";
   // static capabilities of the implementation; an instance reports the
   // subset for its configuration (attn_full or attn_swa) in memory_info
@@ -113,7 +114,7 @@ void register_builtins(memory_registry& reg) {
 
   memory_factory iswa;
   iswa.name = "kv_iswa";
-  iswa.version = "0.1.0";
+  iswa.version = BABE_KV_VERSION_STRING;
   iswa.description = "sliding-window KV cache: base + SWA kv_cache (llama_kv_cache_iswa)";
   iswa.caps = cap_attn_full | cap_attn_swa | cap_seq_cp | cap_shift | cap_partial_seq_rm |
               cap_state_io | cap_unified | cap_multi_stream | cap_f16 | cap_q8_0 | cap_seq_add |
@@ -129,7 +130,7 @@ void register_builtins(memory_registry& reg) {
 
   memory_factory recr;
   recr.name = "recurrent";
-  recr.version = "0.1.0";
+  recr.version = BABE_KV_VERSION_STRING;
   recr.description = "recurrent state memory (llama_memory_recurrent)";
   recr.caps = cap_recurrent | cap_seq_cp | cap_shift | cap_state_io | cap_seq_add | cap_composable;
   recr.origin = "builtin";
@@ -143,7 +144,7 @@ void register_builtins(memory_registry& reg) {
 
   memory_factory hyb;
   hyb.name = "hybrid";
-  hyb.version = "0.1.0";
+  hyb.version = BABE_KV_VERSION_STRING;
   hyb.description = "attention cache plus recurrent state memory (llama_memory_hybrid)";
   hyb.caps = cap_attn_full | cap_attn_swa | cap_recurrent | cap_seq_cp | cap_shift | cap_state_io |
              cap_unified | cap_multi_stream | cap_f16 | cap_q8_0 | cap_seq_add | cap_composable;

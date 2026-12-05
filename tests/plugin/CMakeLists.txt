@@ -70,6 +70,7 @@ babe_kv_add_test(babe_kv_plugin_abi_tests
     bad_plugin_test.cpp
     host_facade_test.cpp
     host_facade_c.c
+    version_test.cpp
     ../support/sanitizer_options.cpp
   LINK_LIBRARIES babe_kv babe_kv_conformance ${CMAKE_DL_LIBS})
 target_include_directories(babe_kv_plugin_abi_tests PRIVATE "${PROJECT_SOURCE_DIR}/tests/support")
@@ -77,7 +78,8 @@ add_dependencies(babe_kv_plugin_abi_tests
   babe_kv_loopback babe_kv_c_minimal_kv ${BABE_KV_BAD_PLUGINS})
 target_compile_definitions(babe_kv_plugin_abi_tests PRIVATE
   BABE_KV_LOOPBACK_PLUGIN="$<TARGET_FILE:babe_kv_loopback>"
-  BABE_KV_C_MINIMAL_PLUGIN="$<TARGET_FILE:babe_kv_c_minimal_kv>")
+  BABE_KV_C_MINIMAL_PLUGIN="$<TARGET_FILE:babe_kv_c_minimal_kv>"
+  BABE_KV_TEST_PROJECT_VERSION="${PROJECT_VERSION}")
 foreach(plugin IN LISTS BABE_KV_BAD_PLUGINS)
   target_compile_definitions(babe_kv_plugin_abi_tests PRIVATE
     BABE_KV_PLUGIN_${plugin}="$<TARGET_FILE:${plugin}>")

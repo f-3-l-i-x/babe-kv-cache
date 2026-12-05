@@ -11,6 +11,7 @@
 #include <babe_kv/memory_recurrent.hpp>
 #include <babe_kv/model_spec.hpp>
 #include <babe_kv/params.hpp>
+#include <babe_kv/version.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -87,7 +88,7 @@ bool all_attn_swa(const model_memory_spec& spec) {
 memory_info make_info(const model_memory_spec& spec, const memory_params& params) {
   memory_info info;
   info.name = "hybrid";
-  info.version = "0.1.0";
+  info.version = BABE_KV_VERSION_STRING;
   info.origin = "builtin";
   info.state_format_id = "babe.hybrid.1";
   info.kind = memory_kind::hybrid;

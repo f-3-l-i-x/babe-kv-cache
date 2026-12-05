@@ -60,7 +60,8 @@ enum {
 /* ------------------------------------------------------------------------
  * library */
 
-/* "0.1.0" (static string) */
+/* Version of the library, "MAJOR.MINOR.PATCH" (static string; "0.1.0" in the
+ * release v0.1.0, BABE_KV_VERSION_STRING of babe_kv/version.hpp). */
 BABE_KV_HOST_API const char* babe_kv_version(void);
 /* BABE_KV_ABI_MAJOR << 16 | BABE_KV_ABI_MINOR of the library */
 BABE_KV_HOST_API uint32_t babe_kv_abi_version(void);

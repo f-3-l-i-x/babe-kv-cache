@@ -26,6 +26,7 @@ endif()
 option(BABE_KV_BUILD_TESTS   "Build the test suite (GoogleTest)"                ${BABE_KV_IS_TOP_LEVEL})
 option(BABE_KV_SHARED        "Build babe_kv as a shared library"                OFF)
 option(BABE_KV_BUILD_TOOLS   "Build babe-kv-inspect and babe-kv-conformance"    ${BABE_KV_IS_TOP_LEVEL})
+option(BABE_KV_BUILD_EXAMPLES "Build (and with the tests, run) examples/"       ${BABE_KV_IS_TOP_LEVEL})
 option(BABE_KV_WERROR        "Treat compiler warnings as errors"                OFF)
 option(BABE_KV_COVERAGE      "Instrument for coverage (gcov/gcovr)"             OFF)
 option(BABE_KV_PYTHON_TESTS  "Register the Python (ctypes) tests with CTest"    OFF)
@@ -117,7 +118,12 @@ install(DIRECTORY "${PROJECT_SOURCE_DIR}/include/babe_kv"
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
 install(DIRECTORY "${PROJECT_SOURCE_DIR}/policies/include/babe_kv/policies"
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/babe_kv")
+# License and attribution: the installed headers and libraries contain code
+# ported from llama.cpp / ggml (MIT), see NOTICE.
+install(FILES LICENSE NOTICE README.md CHANGELOG.md
+  DESTINATION "${CMAKE_INSTALL_DOCDIR}")
 install(FILES "${PROJECT_BINARY_DIR}/include/babe_kv/export.h"
+  "${PROJECT_BINARY_DIR}/include/babe_kv/version.hpp"
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/babe_kv")
 
 # --------------------------------------------------------------------------
@@ -157,6 +163,12 @@ if(BABE_KV_BUILD_TESTS)
   add_subdirectory(tests)
 endif()
 
+# Examples (examples/CMakeLists.txt; also a standalone consumer of an
+# installed package). After the tests so that CTest sees their runs.
+if(BABE_KV_BUILD_EXAMPLES)
+  add_subdirectory(examples)
+endif()
+
 # --------------------------------------------------------------------------
 # Summary
 # --------------------------------------------------------------------------
@@ -170,6 +182,7 @@ if(BABE_KV_IS_TOP_LEVEL)
   message(STATUS "  coverage        : ${BABE_KV_COVERAGE}")
   message(STATUS "  shared          : ${BABE_KV_SHARED}")
   message(STATUS "  tools           : ${BABE_KV_BUILD_TOOLS}")
+  message(STATUS "  examples        : ${BABE_KV_BUILD_EXAMPLES}")
   message(STATUS "  python tests    : ${BABE_KV_PYTHON_TESTS}")
   message(STATUS "  crosscheck      : ${BABE_KV_CROSSCHECK}")
   message(STATUS "  benchmarks      : ${BABE_KV_BENCHMARKS}")
