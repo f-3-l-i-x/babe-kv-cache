@@ -184,8 +184,8 @@ S-18 to S-27 (and S-08, now implemented).
 - **`kv_cache`:** one 64-byte aligned buffer holds all K/V tensors
   (`cache_k_l<il>`, `cache_v_l<il>`); `get_breakdown()` reports the tensor
   bytes without alignment padding, so it equals `estimate_bytes`.
-  `prepare()` keeps an undo log (slot cells, or a full stream snapshot as
-  soon as a slot reuses an occupied cell) and restores heads and the I7
+  `prepare()` keeps an undo log of the cells its dry run changes (see "Dry
+  run" in the M10 review notes) and restores cells, flags, heads and the I7
   bookkeeping without allocating, so `init_batch` never changes
   `state_digest` (S-18), also when it runs out of memory. `apply_ubatch`
   and the sequence operations allocate everything before their first
@@ -769,3 +769,67 @@ expectations: `semantics.md` S-82 to S-86.
   `tests/python/test_hybrid.py` (an engine in Python that writes the K/V
   rows and folds the states through the facade, G-15 with the payload parsed
   independently, `seq_keep` across streams), `InspectTool.HybridStateFile`.
+
+### Implementation notes M10 (second review)
+
+Follow-up of the review of "M10: apply review fixes". Semantics: S-24,
+S-79, S-87, S-88.
+
+- **Atomic composite `apply()`.** `detail::composable_i::prepare_apply(ctx)`
+  is the context-level counterpart of `prepare_seq_op`: the memory reserves
+  everything the next `apply()` of its batch context `ctx` allocates,
+  without changing anything. `composite_context::apply()` prepares every
+  child in the batch order and applies them only once all are prepared.
+  `kv_cache_context` keeps a `kv_cache::ubatch_reserve` (the `node_pool` of
+  the ubatch's cells and the per-sequence eviction maxima) that
+  `apply_ubatch(sinfo, ub, res)` uses up; `memory_recurrent_context` keeps a
+  `memory_recurrent::ubatch_plan` (the metadata after `find_slot`, swapped in
+  by the apply, the slot, the row moves and their scratch rows) and the
+  views of the ubatch; a composite context prepares its children. A
+  prepared `apply()` of the built-in contexts does not allocate. The
+  default of the hook prepares nothing (the C ABI adapter): such a child can
+  still fail after another child applied and breaks the composite context,
+  as before. `kv_cache_context::next()` no longer allocates (the stream maps
+  are sized in the constructor), so `next()` of a composite cannot leave
+  its children at different ubatches.
+- **Dry run.** `kv_cache::prepare()` places every ubatch but the last one
+  and undoes the placements. The undo log is per cell: before a placement
+  it records the state of every slot cell and, if the slot reuses occupied
+  cells, of every cell that the I7 purge can touch (the cells of an evicted
+  sequence up to its highest evicted position, without the slot cells), the
+  stream flags (`has_shift`, merge marks) of every touched stream, and
+  reserves the index nodes those states need; the restore runs backwards
+  (`kv_cells::restore_cell`, `flags_set`) and does not allocate. The last
+  ubatch is only searched (`find_slot`): nothing follows that would see its
+  cells. Before, a stream whose slot reused an occupied cell was copied whole
+  (`snapshot_all`) and moved back, and every other ubatch kept a
+  default-constructed `kv_cells` (12.5 KB, zero-filled) in its undo entry,
+  so a single-token decode paid for a stream-sized copy as soon as a SWA
+  window was full and for the zero-fill otherwise.
+- **Measurements** (gcc 13, Release, `-O3`; 128k cells, f32, 2 layers, one
+  sequence, prefill in batches of 2048 with `n_ubatch` 512, then decode
+  steps; instructions per step from callgrind over 1000 steps, times on
+  this machine; before = `d3d06a7~1`, review = `d3d06a7`):
+
+  | case | before | review | now |
+  |---|---|---|---|
+  | `kv`, 120k prefill, 1-token decode | 44.3 k instr, 2.9 us | 57.1 k instr, 3.0 us | 18.9 k instr, 1.7 us |
+  | `kv_iswa` (window 4096), 120k prefill, 1-token decode | 4.82 M instr, 450 us | 4.15 M instr, 320 us | 30.5 k instr, 2.7 us |
+  | pure SWA `kv` (window 4096), stream full, 1-token decode | 18-23 ms | 10-12 ms | 1.8 us |
+  | pure SWA `kv`, stream full, 2048-token batches | 18-23 ms | 12 ms | 2.0-2.5 ms |
+  | `kv_iswa`, 100k prefill, 2048-token batches | 2.4 ms | 29.1 M instr, 2.7 ms | 25.8 M instr, 2.7 ms |
+
+  The last row is the least favourable case of the per-cell log: a small
+  SWA stream (4608 cells) whose three placed ubatches touch about as many
+  cells as a stream copy holds. The micro-benchmark is an M11 benchmark
+  candidate (plan 15).
+- **Tests.** `OomIswa.FailedApplyChangesNothingAndCanBeRetried` and
+  `OomHybrid.FailedApplyChangesNothingAndCanBeRetried` (every allocation of
+  every ubatch's `apply()` failed in turn), `OomContexts.ApplyAfterPrepareApplyDoesNotAllocate`,
+  `Composite.FailedPreparationChangesNoChild`,
+  `KvCachePrepare.DryRunRestoresEveryCellAndFlagExactly` (the dry run
+  empties a merged sequence through the I7 purge),
+  `KvCells.RestoreCellPutsBackEveryCellWithoutAllocating`, the merge mark of
+  a sequence with one cell (`*.ShiftingTheOnlyCellOfAMergedSequenceKeepsTheMark`,
+  S-24) and `KvIswa.ChildrenNeedNotAgreeOnTheLastPosition` (S-88: why
+  `kv_cache_iswa::check_invariants` has no cross-child position check).

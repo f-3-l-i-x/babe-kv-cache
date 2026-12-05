@@ -8,7 +8,9 @@
 //                  runs; if none is left: failed_prepare, every child
 //                  unchanged (V1);
 //   context        next() / apply() run the child contexts in lockstep
-//                  (in the batch order, default: child order);
+//                  (in the batch order, default: child order); apply()
+//                  lets every child reserve first (prepare_apply), so a
+//                  ubatch is applied by every child or by none (S-79);
 //                  attn() forwards by the global layer index il to the child
 //                  that holds the layer; a context is refused once any child
 //                  changed after it was created (L1) or its allocator was
@@ -109,6 +111,8 @@ class BABE_KV_EXPORT composite_memory : public memory_i, public detail::composab
   memory_context_ptr init_ubatches(std::span<const ubatch> ubatches) override;
   [[nodiscard]] errc check_seq_op(const detail::seq_op& op) const override;
   void validate_seq_op(const detail::seq_op& op) const override;
+  /// composite_context::prepare_apply of a batch context of this composite.
+  bool prepare_apply(memory_context_i& ctx) override;
   /// Sum of the children's generations.
   [[nodiscard]] uint64_t generation() const noexcept override;
   std::unique_ptr<detail::state_stage> stage_state_read(io_read_i& io, seq_id_t seq,
@@ -208,7 +212,9 @@ class BABE_KV_EXPORT composite_context final : public memory_context_i, public a
 
   // --- memory_context_i
   [[nodiscard]] memory_status get_status() const override { return status_; }
-  /// batch: applies the current ubatch in every child; update: performs the
+  /// batch: prepares every child (prepare_apply), then applies the current
+  /// ubatch in every child, so that a failed allocation changes no child
+  /// (unless a child cannot prepare, S-79); update: performs the
   /// pending shift of every child whose update context is success and that
   /// has not completed it in an earlier apply() of this context (a retry
   /// after a failed rotation resumes the failed children only, S-47; false
@@ -248,6 +254,13 @@ class BABE_KV_EXPORT composite_context final : public memory_context_i, public a
   /// true if no child changed since the context was created or last applied
   /// and the allocator still holds the ubatches.
   [[nodiscard]] bool valid() const noexcept;
+  /// Batch context: lets every child reserve what its apply() of the current
+  /// ubatch allocates (composable_i::prepare_apply, in the batch order);
+  /// changes no child. false if apply() would return false; throws on an
+  /// allocation failure.
+  [[nodiscard]] bool prepare_apply();
+  /// The composite of the context (nullptr for a status-only context).
+  [[nodiscard]] const composite_memory* owner() const noexcept { return mem_; }
 
  private:
   [[nodiscard]] attn_context_i* attn_of(int32_t il) const noexcept;
@@ -261,7 +274,7 @@ class BABE_KV_EXPORT composite_context final : public memory_context_i, public a
   kind_t kind_ = kind_t::batch;
   size_t i_cur_ = 0;
   bool applied_ = false;
-  bool broken_ = false;  // a child failed to apply after another one applied
+  bool broken_ = false;  // a child failed to apply after another one applied (S-79)
   std::vector<uint64_t> gens_;
   std::vector<bool> done_;  // update: child contexts that completed their shift
   batch_allocr::epoch_token epoch_;

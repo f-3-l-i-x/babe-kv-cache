@@ -24,6 +24,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -233,6 +234,7 @@ class refusing_kv final : public memory_i, public detail::composable_i {
   bool fail_init_full = false;
   size_t state_size_extra = 0;
   std::shared_ptr<bool> fail_apply = std::make_shared<bool>(false);
+  bool fail_prepare = false;  // prepare_apply throws std::bad_alloc
 
   [[nodiscard]] const memory_info& info() const override { return kv_.info(); }
   memory_context_ptr init_batch(batch_allocr& b, uint32_t n, bool e) override {
@@ -283,6 +285,13 @@ class refusing_kv final : public memory_i, public detail::composable_i {
     return kv_.check_seq_op(op);
   }
   [[nodiscard]] uint64_t generation() const noexcept override { return kv_.generation(); }
+  /// Prepares nothing (like a plugin child), or fails like an allocation.
+  bool prepare_apply(memory_context_i& /*ctx*/) override {
+    if (fail_prepare) {
+      throw std::bad_alloc();
+    }
+    return true;
+  }
   std::unique_ptr<detail::state_stage> stage_state_read(io_read_i& io, seq_id_t s,
                                                         uint32_t f) override {
     auto st = kv_.stage_state_read(io, s, f);
@@ -1182,6 +1191,71 @@ TEST(Composite, ChildApplyFailureBreaksTheContext) {
   EXPECT_FALSE(ctx->apply());
   EXPECT_EQ(m.child_memory(0).seq_pos_max(0), 1);
   EXPECT_EQ(m.child_memory(1).seq_pos_max(0), -1);
+}
+
+TEST(Composite, FailedPreparationChangesNoChild) {  // S-79
+  // every child prepares before the first one applies: a child whose
+  // preparation fails (an allocation) leaves the child before it unapplied,
+  // and the same context applies once the preparation succeeds
+  const model_memory_spec spec = model_memory_spec::transformer(2, 2, 4);
+  const memory_params p = iswa_params(32);
+  auto failing = std::make_unique<refusing_kv>(spec, p, [](int32_t il) { return il == 1; });
+  refusing_kv* f = failing.get();
+  std::vector<test_composite::part> parts;
+  parts.push_back(make_part(std::make_unique<kv_cache>(spec, p, [](int32_t il) { return il == 0; }),
+                            0, "c0", 1));
+  parts.push_back(make_part(std::move(failing), 1, "c1", 2));
+  test_composite m(spec, p, std::move(parts), equal_split());
+  batch_builder b;
+  b.add_run(0, 0, 4, true);
+  batch_allocr balloc;
+  balloc.init(b.view(), &m, 1, false);
+  memory_context_ptr ctx = m.init_batch(balloc, 2, false);
+  ASSERT_EQ(ctx->get_status(), memory_status::success);
+  const uint64_t d0 = m.state_digest();
+  f->fail_prepare = true;
+  EXPECT_FALSE(ctx->apply());
+  EXPECT_EQ(m.state_digest(), d0);
+  EXPECT_EQ(m.child_memory(0).seq_pos_max(0), -1);
+  f->fail_prepare = false;
+  ASSERT_TRUE(ctx->apply());  // not broken: nothing was applied
+  EXPECT_EQ(m.child_memory(0).seq_pos_max(0), 1);
+  EXPECT_EQ(m.child_memory(1).seq_pos_max(0), 1);
+  m.check_invariants();
+}
+
+TEST(KvIswa, ChildrenNeedNotAgreeOnTheLastPosition) {  // S-88
+  // equal last positions of the two children are no invariant: a seq_add on
+  // positions that only the base child still holds, or a checkpoint whose
+  // last position was removed afterwards, separates them legally
+  const model_memory_spec spec = iswa_spec();
+  const memory_params p = iswa_params(64, 1, true, 4);
+  {
+    kv_cache_iswa m(spec, p);
+    ASSERT_EQ(decode_run(m, spec, p, 0, 0, 20), memory_status::success);
+    ASSERT_GT(m.get_swa()->seq_pos_min(0), 4);
+    m.seq_add(0, 0, 5, 100);
+    EXPECT_EQ(m.get_base()->seq_pos_max(0), 104);
+    EXPECT_EQ(m.get_swa()->seq_pos_max(0), 19);
+    EXPECT_EQ(m.seq_pos_max(0), 19);  // the SWA child's (S-54)
+    m.check_invariants();
+  }
+  {
+    kv_cache_iswa m(spec, p);
+    ASSERT_EQ(decode_run(m, spec, p, 0, 0, 12), memory_status::success);
+    const std::vector<std::byte> ckpt = write_state(m, 0, state_partial_only);
+    ASSERT_EQ(decode_run(m, spec, p, 0, 12, 8), memory_status::success);
+    ASSERT_TRUE(m.seq_rm(0, 11, 12));
+    buffer_reader r(ckpt);
+    m.state_read(r, 0, state_partial_only);  // the base child holds 19 >= 11 (S-55)
+    EXPECT_EQ(m.get_base()->seq_pos_max(0), 10);
+    EXPECT_EQ(m.get_swa()->seq_pos_max(0), 11);
+    m.check_invariants();
+    // the sequence continues behind both children
+    ASSERT_EQ(decode_run(m, spec, p, 0, 12, 2), memory_status::success);
+    EXPECT_EQ(m.get_base()->seq_pos_max(0), 13);
+    EXPECT_EQ(m.get_swa()->seq_pos_max(0), 13);
+  }
 }
 
 TEST(Composite, BatchOrderDecidesWhichChildAppliesFirst) {  // S-79

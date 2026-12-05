@@ -248,6 +248,12 @@ BABE_KV_DEFINE_PLUGINS(babe::kv::sdk::descriptor<paged_def>())
   pointers exactly for the bits in `Def.caps`. The trampolines forward to the
   `memory_i` (and `memory_context_i` / `attn_context_i` / `recr_context_i`)
   of the instance; `init_ubatches` needs `detail::composable_i`.
+- The C ABI v1 has no counterpart of `composable_i::prepare_seq_op` /
+  `prepare_apply`: the host adapter of a plugin memory uses their defaults
+  (nothing is reserved in advance). A plugin used as the child of a
+  composite (v0.2) can therefore still fail in `apply()` after another
+  child applied, which breaks that composite context (semantics.md S-79);
+  the built-in composites of v0.1 have only built-in children.
 - The same descriptor can be registered in-process without `dlopen`
   (`make_plugin_factory(sdk::descriptor<Def>(), nullptr, "in-process")`); this
   is the second path of the conformance suite.

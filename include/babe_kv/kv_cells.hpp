@@ -217,6 +217,40 @@ class BABE_KV_EXPORT kv_cells {
   [[nodiscard]] kv_cells snapshot_all() const { return *this; }
   void restore_all(const kv_cells& other) { *this = other; }
 
+  // --- undo log of single cells (the dry run of kv_cache::prepare)
+  /// Everything one cell holds.
+  struct cell_state {
+    pos_t pos = -1;
+    pos_t shift = 0;
+    cell_ext ext;
+    seq_set seq;
+    /// Index nodes that restore_cell needs for this state: one of the used
+    /// set and one per sequence.
+    [[nodiscard]] size_t n_cell_nodes() const noexcept { return pos == -1 ? 0 : 1; }
+    [[nodiscard]] size_t n_seq_nodes() const noexcept {
+      return pos == -1 ? 0 : static_cast<size_t>(seq.count());
+    }
+  };
+  /// The flags of the whole stream that the cell operations change.
+  struct flags_state {
+    bool has_shift = false;
+    seq_set merged;
+  };
+  [[nodiscard]] cell_state cell_get(uint32_t i) const;
+  [[nodiscard]] flags_state flags_get() const noexcept { return {has_shift_, merged_}; }
+  /// Puts cell i (i < size()) back into a state that cell_get returned,
+  /// fixing up the used set and the per-sequence positions. Takes the index
+  /// nodes from the pool (restore_cell does not allocate while the pool
+  /// holds the nodes of cell_state::n_cell_nodes / n_seq_nodes) and does not
+  /// touch has_shift / merged: restore those with flags_set once every cell
+  /// is back. The state must be consistent with the other cells (the state
+  /// cell i had before the changes being undone).
+  void restore_cell(uint32_t i, const cell_state& st, node_pool& pool) noexcept;
+  void flags_set(const flags_state& f) noexcept {
+    has_shift_ = f.has_shift;
+    merged_ = f.merged;
+  }
+
   /// Throws error(internal) naming the violated invariant (see top of file).
   void check_invariants() const;
 

@@ -164,8 +164,9 @@ memory_hybrid::memory_hybrid(const model_memory_spec& spec, const memory_params&
           make_info(spec, params)),
       attn_(dynamic_cast<kv_cache*>(&child_memory(0))),
       recr_(dynamic_cast<memory_recurrent*>(&child_memory(1))) {
-  // C2: the recurrent child prepares first; it also applies first, because
-  // its apply() is atomic and holds the large allocation (S-79)
+  // C2: the recurrent child prepares first; it also applies first (both
+  // children reserve before either applies, so the order only matters for a
+  // child that cannot prepare, S-79)
   set_batch_order({1, 0});
 }
 

@@ -903,6 +903,71 @@ TEST(KvCacheSeqDiv, ShiftSignAndHeadUntouched) {
   EXPECT_EQ(kv.check_seq_op({detail::seq_op::div, 0, 0, -1, -1, 0}), errc::invalid_arg);
 }
 
+TEST(KvCacheSeqAdd, ShiftingTheOnlyCellOfAMergedSequenceKeepsTheMark) {  // S-24
+  // seq_add and seq_div re-key the only cell of a merged sequence in place:
+  // the mark stays until the sequence loses its last cell
+  kv_cache kv(small_spec(), small_params(16));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 3).status, memory_status::success);
+  kv.seq_add(0, 2, -1, -1);  // 0, 1, 1
+  ASSERT_TRUE(kv.cells(0).seq_merged(0));
+  ASSERT_TRUE(kv.seq_rm(0, 1, -1));
+  ASSERT_EQ(kv.cells(0).seq_n_cells(0), 1u);
+  EXPECT_TRUE(kv.cells(0).seq_merged(0));
+  kv.seq_add(0, 0, -1, 8);
+  EXPECT_EQ(kv.seq_pos_max(0), 8);
+  EXPECT_TRUE(kv.cells(0).seq_merged(0));
+  kv.seq_div(0, 0, -1, 2);
+  EXPECT_EQ(kv.seq_pos_max(0), 4);
+  EXPECT_TRUE(kv.cells(0).seq_merged(0));
+  kv.check_invariants();
+  kv.seq_add(0, 0, -1, -5);  // the last cell goes: the mark with it
+  EXPECT_EQ(kv.seq_pos_max(0), -1);
+  EXPECT_FALSE(kv.cells(0).seq_merged(0));
+  kv.check_invariants();
+}
+
+TEST(KvCachePrepare, DryRunRestoresEveryCellAndFlagExactly) {  // V1, design.md "Dry run"
+  // A window of 1 masks every cell for the next token. The dry run of a
+  // batch of three ubatches of sequence 0 places the first one into the
+  // sequence's own cell and the second one into a cell of the merged
+  // sequence 1, purging its other cell (I7): sequence 1 is empty and its
+  // merge mark gone until the undo log puts the cells and the mark back.
+  model_memory_spec spec = swa_spec(swa_type::standard, 1);
+  kv_cache kv(spec, small_params(4, 2, true));
+  batch_allocr balloc;
+  ASSERT_EQ(decode_run(kv, balloc, 0, 0, 1).status, memory_status::success);
+  ASSERT_EQ(decode_run(kv, balloc, 1, 0, 2).status, memory_status::success);
+  kv.seq_add(1, 1, -1, -1);                              // positions 0, 0
+  ASSERT_TRUE(kv.init_update(nullptr, false)->apply());  // no RoPE: resets the shifts
+  ASSERT_TRUE(kv.cells(0).seq_merged(1));
+  ASSERT_EQ(kv.cells(0).get_used(), 3u);
+  const kv_cells before = kv.cells(0);
+  const uint32_t head = kv.head(0);
+  const uint64_t gen = kv.generation();
+  batch_builder b;
+  b.add_run(0, 1, 3, true);
+  balloc.init(b.view(), &kv, 2, false);
+  memory_context_ptr ctx = kv.init_batch(balloc, 1, false);
+  ASSERT_EQ(ctx->get_status(), memory_status::success);
+  EXPECT_TRUE(kv.cells(0) == before);
+  EXPECT_TRUE(kv.cells(0).seq_merged(1));
+  EXPECT_EQ(kv.head(0), head);
+  EXPECT_EQ(kv.generation(), gen);
+  kv.check_invariants();
+  // the slots of the dry run are the ones the batch takes
+  auto* kc = dynamic_cast<kv_cache_context*>(ctx.get());
+  ASSERT_NE(kc, nullptr);
+  std::vector<uint32_t> taken;
+  do {
+    ASSERT_TRUE(ctx->apply());
+    taken.push_back(kc->slot().idxs[0][0]);
+    kv.check_invariants();
+  } while (ctx->next());
+  EXPECT_EQ(taken, (vec{0, 1, 2}));
+  EXPECT_EQ(kv.seq_pos_max(1), -1);  // reused and purged for real now
+}
+
 TEST(KvCacheSeqAdd, OverflowIsRejectedBeforeAnyChange) {
   kv_cache kv(small_spec(), small_params(16));
   batch_allocr balloc;

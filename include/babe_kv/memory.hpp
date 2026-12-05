@@ -346,6 +346,24 @@ class BABE_KV_EXPORT composable_i {
   /// (V2, docs/semantics.md S-87). The default does nothing: for a memory
   /// whose sequence operations do not allocate.
   virtual void prepare_seq_op(const seq_op& op) { (void)op; }
+  /// The counterpart of prepare_seq_op for a batch context `ctx` that this
+  /// memory's init_ubatches returned: allocates in advance everything that
+  /// the next ctx.apply() of its current ubatch needs, so that the apply
+  /// cannot fail on an allocation as long as neither the memory nor ctx
+  /// changes in between. Changes nothing in the memory; throws (e.g.
+  /// std::bad_alloc) on an allocation failure. Returns false if ctx.apply()
+  /// would return false anyway (stale or applied context, not a context of
+  /// this memory). A composite context prepares every child before the
+  /// first child applies, so that a ubatch is applied by every child or by
+  /// none, also when memory runs out (semantics.md S-79, S-87). The default
+  /// prepares nothing and returns true: for a memory whose apply() does not
+  /// allocate, or that cannot reserve in advance (the C ABI adapter: a
+  /// plugin child's apply() may still fail after another child applied,
+  /// which breaks the composite context, S-79).
+  virtual bool prepare_apply(memory_context_i& ctx) {
+    (void)ctx;
+    return true;
+  }
   /// Changes on every mutation of the memory, so that a composite can refuse
   /// a context once any child changed (contract L1/L2 across children).
   /// 0 = not tracked (the default).

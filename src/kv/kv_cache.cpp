@@ -672,24 +672,55 @@ kv_cache::slot_info kv_cache::find_slot(const ubatch& ub, bool cont) const {
   return res;
 }
 
-void kv_cache::apply_ubatch(const slot_info& sinfo, const ubatch& ub) {
+bool kv_cache::ubatch_reserve::covers(const ubatch& ub, uint32_t n_seq_max) const noexcept {
+  size_t n_ids = 0;
+  for (uint32_t i = 0; i < ub.n_tokens && i < ub.n_seq_id.size(); ++i) {
+    n_ids += static_cast<size_t>(std::max(ub.n_seq_id[i], 0));
+  }
+  return max_rm.size() == n_seq_max && pool.n_cell_nodes() >= ub.n_tokens &&
+         pool.n_seq_nodes() >= n_ids;
+}
+
+void kv_cache::reserve_ubatch(const slot_info& sinfo, const ubatch& ub, ubatch_reserve& res) const {
   const size_t per = sinfo.size();
   if (sinfo.empty() || sinfo.strm.size() != sinfo.idxs.size() ||
-      per * sinfo.n_groups() != ub.n_tokens) {
+      per * sinfo.n_groups() != ub.n_tokens || ub.n_seq_id.size() < ub.n_tokens) {
     throw error(errc::invalid_arg, "kv_cache::apply_ubatch: slot does not match the ubatch");
   }
-  // Strong guarantee (semantics.md S-87): every allocation comes before the
-  // first change. The index nodes of the new cells come from a pool, the
-  // removals (SWA reuse, I7 purge) only erase nodes. The slot was found on
-  // this very state (the context checks the generation), so the cell
-  // operations below cannot refuse.
-  std::vector<pos_t> max_rm(params_.n_seq_max, -1);
   size_t n_ids = 0;
   for (uint32_t i = 0; i < ub.n_tokens; ++i) {
-    n_ids += static_cast<size_t>(ub.n_seq_id[i]);
+    n_ids += static_cast<size_t>(std::max(ub.n_seq_id[i], 0));
   }
-  kv_cells::node_pool pool;
-  kv_cells::reserve(pool, ub.n_tokens, n_ids);
+  res.max_rm.resize(params_.n_seq_max, -1);
+  const size_t n_cell = res.pool.n_cell_nodes();
+  const size_t n_seq = res.pool.n_seq_nodes();
+  kv_cells::reserve(res.pool, ub.n_tokens > n_cell ? ub.n_tokens - n_cell : 0,
+                    n_ids > n_seq ? n_ids - n_seq : 0);
+}
+
+void kv_cache::apply_ubatch(const slot_info& sinfo, const ubatch& ub) {
+  ubatch_reserve res;
+  apply_ubatch(sinfo, ub, res);
+}
+
+void kv_cache::apply_ubatch(const slot_info& sinfo, const ubatch& ub, ubatch_reserve& res) {
+  // Strong guarantee (semantics.md S-87): every allocation comes before the
+  // first change. The index nodes of the new cells come from the
+  // reservation, the removals (SWA reuse, I7 purge) only erase nodes. The
+  // slot was found on this very state (the context checks the generation),
+  // so the cell operations below cannot refuse.
+  if (!res.covers(ub, params_.n_seq_max)) {
+    reserve_ubatch(sinfo, ub, res);
+  } else {
+    const size_t per = sinfo.size();
+    if (sinfo.empty() || sinfo.strm.size() != sinfo.idxs.size() ||
+        per * sinfo.n_groups() != ub.n_tokens) {
+      throw error(errc::invalid_arg, "kv_cache::apply_ubatch: slot does not match the ubatch");
+    }
+  }
+  const size_t per = sinfo.size();
+  std::vector<pos_t>& max_rm = res.max_rm;
+  std::fill(max_rm.begin(), max_rm.end(), -1);
 
   ++gen_;
   sync_swa_floors();
@@ -708,9 +739,9 @@ void kv_cache::apply_ubatch(const slot_info& sinfo, const ubatch& ub) {
         any_rm = true;
         cells.rm(idx);
       }
-      cells.pos_set(idx, ub.pos[i], pool);
+      cells.pos_set(idx, ub.pos[i], res.pool);
       for (int32_t k = 0; k < ub.n_seq_id[i]; ++k) {
-        cells.seq_add(idx, ub.seq_id[i][k], pool);
+        cells.seq_add(idx, ub.seq_id[i][k], res.pool);
       }
     }
   }
@@ -739,71 +770,136 @@ void kv_cache::apply_ubatch(const slot_info& sinfo, const ubatch& ub) {
 }
 
 std::vector<kv_cache::slot_info> kv_cache::prepare(std::span<const ubatch> ubatches) {
-  // Undo log. A stream gets a full snapshot as soon as one of its slot cells
-  // is occupied (SWA reuse: the I7 purge can touch cells outside the slot);
-  // otherwise only the slot cells are recorded: they were empty, so undoing
-  // them clears them. Restored in reverse order, without allocating (moves
-  // and removals only), so a failed allocation during the dry run leaves the
-  // cache unchanged (semantics.md S-87).
-  struct undo_t {
+  for (const ubatch& ub : ubatches) {
+    validate_ubatch(ub);
+  }
+  validate_positions(ubatches);
+
+  // The dry run places every ubatch but the last one (find_slot of the next
+  // ubatch must see the cells of the previous ones; nothing follows the
+  // last one, so it is only searched) and then undoes the placements. The
+  // undo log holds the previous state of every cell that apply_ubatch
+  // changes: the slot cells and, after SWA reuse, every cell of an evicted
+  // sequence up to the evicted position (the I7 purge), plus the flags of
+  // every touched stream. It is restored in reverse order without
+  // allocating (the index nodes are reserved before each placement), so a
+  // failed allocation during the dry run leaves the cache unchanged
+  // (semantics.md S-87); its size is that of the placed ubatches, not that
+  // of a stream (design.md, "Dry run").
+  struct undo_cell {
     uint32_t stream;
-    bool full;
-    std::vector<uint32_t> idxs;
-    kv_cells saved;
+    uint32_t idx;
+    kv_cells::cell_state st;
   };
-  std::vector<undo_t> undo;
-  std::vector<bool> full_saved(n_stream_, false);
-  std::vector<uint32_t> heads_old = v_heads_;
-  std::vector<pos_t> floors_old = swa_floor_;
+  std::vector<undo_cell> undo;
+  size_t n_undo = 0;  // entries whose nodes are reserved: restored on undo
+  kv_cells::node_pool undo_pool;
+  std::vector<std::pair<uint32_t, kv_cells::flags_state>> flags;  // per touched stream
+  std::vector<uint32_t> heads_old;
+  std::vector<pos_t> floors_old;
   const uint64_t gen_old = gen_;
+  bool placed = false;
 
   auto restore = [&]() noexcept {
-    for (auto it = undo.rbegin(); it != undo.rend(); ++it) {
-      kv_cells& cells = v_cells_[it->stream];
-      if (it->full) {
-        cells = std::move(it->saved);
-        continue;
-      }
-      for (const uint32_t i : it->idxs) {
-        if (!cells.is_empty(i)) {
-          cells.rm(i);
-        }
-      }
+    if (!placed) {
+      return;
+    }
+    for (size_t k = n_undo; k-- > 0;) {
+      v_cells_[undo[k].stream].restore_cell(undo[k].idx, undo[k].st, undo_pool);
+    }
+    for (const auto& [strm, f] : flags) {
+      v_cells_[strm].flags_set(f);
     }
     v_heads_ = std::move(heads_old);
     swa_floor_ = std::move(floors_old);
     gen_ = gen_old;
   };
 
-  for (const ubatch& ub : ubatches) {
-    validate_ubatch(ub);
-  }
-  validate_positions(ubatches);
   std::vector<slot_info> res;
+  res.reserve(ubatches.size());
   bool success = true;
   try {
-    for (const ubatch& ub : ubatches) {
+    if (ubatches.size() > 1) {
+      size_t n_placed = 0;  // tokens of every ubatch but the last
+      for (size_t u = 0; u + 1 < ubatches.size(); ++u) {
+        n_placed += ubatches[u].n_tokens;
+      }
+      undo.reserve(n_placed);
+    }
+    for (size_t u = 0; u < ubatches.size(); ++u) {
+      const ubatch& ub = ubatches[u];
       slot_info sinfo = find_slot(ub, false);
       if (sinfo.empty()) {
         success = false;
         break;
       }
+      if (u + 1 == ubatches.size()) {
+        res.push_back(std::move(sinfo));
+        break;
+      }
+      if (!placed) {
+        heads_old = v_heads_;
+        floors_old = swa_floor_;
+      }
+      // record the cells this placement changes, then reserve their nodes
+      const size_t first = undo.size();
+      std::vector<pos_t> max_rm;
       for (uint32_t g = 0; g < sinfo.n_groups(); ++g) {
         const uint32_t strm = sinfo.strm[g];
-        if (full_saved[strm]) {
-          continue;
-        }
         const kv_cells& cells = v_cells_[strm];
-        const bool reuse = std::any_of(sinfo.idxs[g].begin(), sinfo.idxs[g].end(),
-                                       [&](uint32_t i) { return !cells.is_empty(i); });
-        if (reuse) {
-          undo.push_back(undo_t{strm, true, {}, cells.snapshot_all()});
-          full_saved[strm] = true;
-        } else {
-          undo.push_back(undo_t{strm, false, sinfo.idxs[g], kv_cells{}});
+        if (std::none_of(flags.begin(), flags.end(),
+                         [&](const auto& f) { return f.first == strm; })) {
+          flags.emplace_back(strm, cells.flags_get());
+        }
+        for (const uint32_t idx : sinfo.idxs[g]) {
+          undo.push_back({strm, idx, cells.cell_get(idx)});
+          const kv_cells::cell_state& st = undo.back().st;
+          if (st.pos != -1) {
+            max_rm.resize(params_.n_seq_max, -1);
+            st.seq.for_each([&](seq_id_t s) {
+              max_rm[static_cast<size_t>(s)] = std::max(max_rm[static_cast<size_t>(s)], st.pos);
+            });
+          }
         }
       }
-      apply_ubatch(sinfo, ub);
+      // I7: the positions of an evicted sequence up to the evicted one (the
+      // new tokens of the ubatch lie behind them, S-29), except the slot
+      // cells logged above
+      std::vector<std::pair<uint32_t, uint32_t>> slot_cells;  // (stream, cell), sorted
+      if (!max_rm.empty()) {
+        for (uint32_t g = 0; g < sinfo.n_groups(); ++g) {
+          for (const uint32_t idx : sinfo.idxs[g]) {
+            slot_cells.emplace_back(sinfo.strm[g], idx);
+          }
+        }
+        std::sort(slot_cells.begin(), slot_cells.end());
+      }
+      for (size_t s = 0; s < max_rm.size(); ++s) {
+        if (max_rm[s] == -1) {
+          continue;
+        }
+        const uint32_t strm = seq_to_stream_[s];
+        const kv_cells& cells = v_cells_[strm];
+        if (std::none_of(flags.begin(), flags.end(),
+                         [&](const auto& f) { return f.first == strm; })) {
+          flags.emplace_back(strm, cells.flags_get());
+        }
+        cells.for_each_cell(static_cast<seq_id_t>(s), 0, max_rm[s] + 1, [&](uint32_t idx) {
+          if (!std::binary_search(slot_cells.begin(), slot_cells.end(), std::pair{strm, idx})) {
+            undo.push_back({strm, idx, cells.cell_get(idx)});
+          }
+        });
+      }
+      size_t n_cell = 0;
+      size_t n_seq = 0;
+      for (size_t k = first; k < undo.size(); ++k) {
+        n_cell += undo[k].st.n_cell_nodes();
+        n_seq += undo[k].st.n_seq_nodes();
+      }
+      kv_cells::reserve(undo_pool, n_cell, n_seq);
+      n_undo = undo.size();
+      placed = true;
+      apply_ubatch(sinfo, ub);  // throws only before its first change
       res.push_back(std::move(sinfo));
     }
   } catch (...) {
@@ -1095,6 +1191,11 @@ std::unique_ptr<kv_cache::seq_op_plan> kv_cache::take_plan(const detail::seq_op&
 void kv_cache::prepare_seq_op(const detail::seq_op& op) {
   validate_op(op);
   plan_ = make_plan(op);
+}
+
+bool kv_cache::prepare_apply(memory_context_i& ctx) {
+  auto* kc = dynamic_cast<kv_cache_context*>(&ctx);
+  return kc != nullptr && kc->owner() == this && kc->prepare_apply();
 }
 
 void kv_cache::seq_cp(seq_id_t src, seq_id_t dst, pos_t p0, pos_t p1) {
@@ -1880,6 +1981,16 @@ kv_cache_context::kv_cache_context(memory_status status) : status_(status) {}
 kv_cache_context::kv_cache_context(kv_cache* kv, std::vector<kv_cache::slot_info> sinfos,
                                    std::vector<ubatch> ubatches)
     : kv_(kv), sinfos_(std::move(sinfos)), ubatches_(std::move(ubatches)), gen_(kv->generation()) {
+  const uint32_t ns = kv_->n_stream();
+  size_t per_max = 0;
+  for (const kv_cache::slot_info& si : sinfos_) {
+    per_max = std::max(per_max, si.size());
+  }
+  stream_tokens_.resize(ns);
+  for (auto& toks : stream_tokens_) {
+    toks.reserve(per_max);
+  }
+  stream_group_.assign(ns, -1);
   build_stream_maps();
 }
 
@@ -1916,10 +2027,14 @@ std::unique_ptr<kv_cache_context> kv_cache_context::make_full(kv_cache* kv) {
 
 kv_cache_context::~kv_cache_context() = default;
 
-void kv_cache_context::build_stream_maps() {
-  const uint32_t ns = kv_->n_stream();
-  stream_tokens_.assign(ns, {});
-  stream_group_.assign(ns, -1);
+void kv_cache_context::build_stream_maps() noexcept {
+  // allocates only in the constructor (the capacities cover every ubatch),
+  // so that next() of a composite cannot fail in one child after another
+  // one moved on
+  for (auto& toks : stream_tokens_) {
+    toks.clear();
+  }
+  std::fill(stream_group_.begin(), stream_group_.end(), -1);
   if (i_cur_ >= sinfos_.size()) {
     return;
   }
@@ -1927,13 +2042,31 @@ void kv_cache_context::build_stream_maps() {
   const auto per = static_cast<uint32_t>(si.size());
   for (uint32_t g = 0; g < si.n_groups(); ++g) {
     const uint32_t s = si.strm[g];
+    if (s >= stream_tokens_.size()) {
+      continue;
+    }
     stream_group_[s] = static_cast<int32_t>(g);
     auto& toks = stream_tokens_[s];
-    toks.resize(per);
-    for (uint32_t k = 0; k < per; ++k) {
-      toks[k] = g * per + k;
+    for (uint32_t k = 0; k < per && toks.size() < toks.capacity(); ++k) {
+      toks.push_back(g * per + k);
     }
   }
+}
+
+bool kv_cache_context::can_apply_batch() const noexcept {
+  return kv_ != nullptr && !is_fail(status_) && status_ != memory_status::no_update && !is_full_ &&
+         !is_update_ && kv_->generation() == gen_ && !epoch_.expired() && !applied_ &&
+         i_cur_ < ubatches_.size();
+}
+
+bool kv_cache_context::prepare_apply() {
+  if (!can_apply_batch()) {
+    return false;
+  }
+  if (!res_.covers(ubatches_[i_cur_], kv_->n_seq_max())) {
+    kv_->reserve_ubatch(sinfos_[i_cur_], ubatches_[i_cur_], res_);
+  }
+  return true;
 }
 
 bool kv_cache_context::apply() noexcept {
@@ -1955,7 +2088,8 @@ bool kv_cache_context::apply() noexcept {
     if (applied_ || i_cur_ >= ubatches_.size()) {
       return false;
     }
-    kv_->apply_ubatch(sinfos_[i_cur_], ubatches_[i_cur_]);
+    // with a reservation of prepare_apply this does not allocate
+    kv_->apply_ubatch(sinfos_[i_cur_], ubatches_[i_cur_], res_);
     n_kv_ = kv_->get_n_kv(sinfos_[i_cur_]);
     applied_ = true;
     gen_ = kv_->generation();

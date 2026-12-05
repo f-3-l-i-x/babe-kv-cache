@@ -387,6 +387,11 @@ void composite_memory::validate_seq_op(const detail::seq_op& op) const {
   }
 }
 
+bool composite_memory::prepare_apply(memory_context_i& ctx) {
+  auto* cc = dynamic_cast<composite_context*>(&ctx);
+  return cc != nullptr && cc->owner() == this && cc->prepare_apply();
+}
+
 void composite_memory::run_seq_op(const detail::seq_op& op) {
   validate_seq_op(op);  // every child first: an error changes no child (P-ATOM)
   // every child allocates what its operation needs before the first child
@@ -743,10 +748,20 @@ bool composite_context::apply() noexcept {
   if (applied_ || i_cur_ >= ubatches_.size()) {
     return false;
   }
+  // every child reserves what its apply allocates before the first child
+  // applies, so that running out of memory changes no child (S-79, S-87)
+  try {
+    if (!prepare_apply()) {
+      return false;
+    }
+  } catch (...) {
+    return false;
+  }
   const std::vector<size_t>& order = mem_->order_;
   for (size_t k = 0; k < order.size(); ++k) {
     if (!children_[order[k]]->apply()) {
-      // only an allocation failure gets here once valid() held; a child
+      // unreachable for built-in children once they are prepared; a child
+      // that cannot prepare (a C ABI plugin) may still fail here: a child
       // that applied before stays applied, and the context is unusable
       // (semantics.md S-52, S-79)
       broken_ = k > 0;
@@ -756,6 +771,20 @@ bool composite_context::apply() noexcept {
   }
   applied_ = true;
   record_generations();
+  return true;
+}
+
+bool composite_context::prepare_apply() {
+  if (mem_ == nullptr || kind_ != kind_t::batch || is_fail(status_) ||
+      status_ == memory_status::no_update || broken_ || !valid() || applied_ ||
+      i_cur_ >= ubatches_.size()) {
+    return false;
+  }
+  for (const size_t i : mem_->order_) {
+    if (!mem_->children_[i].comp->prepare_apply(*children_[i])) {
+      return false;
+    }
+  }
   return true;
 }
 

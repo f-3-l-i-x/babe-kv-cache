@@ -433,6 +433,46 @@ void kv_cells::set(std::span<const uint32_t> idxs, const kv_cells& other) {
   }
 }
 
+kv_cells::cell_state kv_cells::cell_get(uint32_t i) const {
+  check_index(i);
+  return {pos_[i], shift_[i], ext_[i], seq_[i]};
+}
+
+void kv_cells::restore_cell(uint32_t i, const cell_state& st, node_pool& pool) noexcept {
+  if (pos_[i] != -1) {
+    seq_pos_rm(i);  // erases only
+    used_.erase(i);
+  }
+  pos_[i] = st.pos;
+  shift_[i] = st.shift;
+  ext_[i] = st.ext;
+  seq_[i] = st.seq;
+  if (st.pos == -1) {
+    return;
+  }
+  // the caller reserved the nodes; inserting without one would allocate in a
+  // noexcept function (std::terminate on failure)
+  if (!pool.cell_nodes_.empty()) {
+    std::set<uint32_t>::node_type node = std::move(pool.cell_nodes_.back());
+    pool.cell_nodes_.pop_back();
+    node.value() = i;
+    used_.insert(std::move(node));
+  } else {
+    used_.insert(i);
+  }
+  st.seq.for_each([&](seq_id_t s) {
+    auto& sp = seq_pos_[static_cast<size_t>(s)];
+    if (!pool.seq_nodes_.empty()) {
+      std::set<std::pair<pos_t, uint32_t>>::node_type node = std::move(pool.seq_nodes_.back());
+      pool.seq_nodes_.pop_back();
+      node.value() = {st.pos, i};
+      sp.insert(std::move(node));
+    } else {
+      sp.insert({st.pos, i});
+    }
+  });
+}
+
 void kv_cells::check_invariants() const {
   const uint32_t n = size();
   if (shift_.size() != n || ext_.size() != n || seq_.size() != n) {

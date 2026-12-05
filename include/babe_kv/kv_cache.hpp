@@ -118,6 +118,8 @@ class BABE_KV_EXPORT kv_cache final : public memory_i, public detail::composable
   [[nodiscard]] errc check_seq_op(const detail::seq_op& op) const override;
   void validate_seq_op(const detail::seq_op& op) const override;
   void prepare_seq_op(const detail::seq_op& op) override;
+  /// kv_cache_context::prepare_apply of a batch context of this cache.
+  bool prepare_apply(memory_context_i& ctx) override;
   /// Reads and checks the whole payload and simulates the placement of its
   /// cells (state_read without the commit point and without a change).
   std::unique_ptr<detail::state_stage> stage_state_read(io_read_i& io, seq_id_t seq,
@@ -136,10 +138,24 @@ class BABE_KV_EXPORT kv_cache final : public memory_i, public detail::composable
   /// non-contiguous unless cont or params.require_contiguous); empty if
   /// there are not enough usable cells.
   [[nodiscard]] slot_info find_slot(const ubatch& ub, bool cont) const;
+  /// Everything apply_ubatch allocates, made in advance (reserve_ubatch).
+  struct ubatch_reserve {
+    kv_cells::node_pool pool;   // index nodes of the new cells
+    std::vector<pos_t> max_rm;  // per sequence: highest evicted position
+    [[nodiscard]] bool covers(const ubatch& ub, uint32_t n_seq_max) const noexcept;
+  };
+  /// Allocates what apply_ubatch(sinfo, ub, res) needs and checks that the
+  /// slot matches the ubatch (error(invalid_arg) otherwise); changes nothing
+  /// in the cache.
+  void reserve_ubatch(const slot_info& sinfo, const ubatch& ub, ubatch_reserve& res) const;
   /// Occupies the slot: evicts reused SWA cells, sets positions and
   /// sequences, purges older positions of evicted sequences (I7) and moves
-  /// the heads behind the slot.
+  /// the heads behind the slot. Allocates its reservation first, so it
+  /// throws only before its first change (S-87).
   void apply_ubatch(const slot_info& sinfo, const ubatch& ub);
+  /// apply_ubatch with a reservation of reserve_ubatch for this slot and
+  /// ubatch: does not allocate (the reservation is used up).
+  void apply_ubatch(const slot_info& sinfo, const ubatch& ub, ubatch_reserve& res);
   /// Performs a pending K-shift (calls fn per layer and shifted stream if the
   /// spec has RoPE), then resets the shifts. false if nothing was pending or
   /// the shift is not possible / fn is missing or throws. A call of fn that
@@ -301,6 +317,15 @@ class BABE_KV_EXPORT kv_cache_context final : public memory_context_i, public at
   [[nodiscard]] bool set_input_kq_mask(int32_t il, uint32_t s, float* dst, size_t row_stride,
                                        mask_flags flags) const noexcept override;
 
+  /// Reserves what apply() of the current ubatch allocates (the index nodes
+  /// of its cells), so that apply() cannot fail on an allocation afterwards;
+  /// changes nothing in the cache. false (nothing reserved) if apply() would
+  /// return false (not a batch context, stale, applied); throws on an
+  /// allocation failure. An unused reservation also serves the next ubatch
+  /// (it is topped up where it does not cover it).
+  [[nodiscard]] bool prepare_apply();
+  /// The cache of the context (nullptr for a context without one).
+  [[nodiscard]] const kv_cache* owner() const noexcept { return kv_; }
   /// Slot of the current ubatch (empty for failed / update contexts).
   [[nodiscard]] const kv_cache::slot_info& slot() const noexcept;
   /// true once apply() succeeded for the current ubatch (always for init_full).
@@ -313,7 +338,9 @@ class BABE_KV_EXPORT kv_cache_context final : public memory_context_i, public at
   [[nodiscard]] bool batch_expired() const noexcept { return epoch_.expired(); }
 
  private:
-  void build_stream_maps();
+  void build_stream_maps() noexcept;
+  /// apply() would apply the current ubatch of a batch context.
+  [[nodiscard]] bool can_apply_batch() const noexcept;
   /// The current ubatch was applied and neither the cache nor the allocator
   /// changed since (L1, L2): views and writes are valid.
   [[nodiscard]] bool data_ready() const noexcept;
@@ -326,6 +353,7 @@ class BABE_KV_EXPORT kv_cache_context final : public memory_context_i, public at
   size_t i_cur_ = 0;
   uint32_t n_kv_ = 0;
   bool applied_ = false;
+  kv_cache::ubatch_reserve res_;  // prepare_apply / apply
   bool is_update_ = false;
   bool is_full_ = false;
   std::optional<shift_fn> fn_;

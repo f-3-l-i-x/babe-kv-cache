@@ -312,6 +312,79 @@ TEST(KvCells, MergedPositionsAreExemptFromI6) {
   c.check_invariants();
 }
 
+TEST(KvCells, ShiftingTheOnlyCellOfAMergedSequenceKeepsTheMark) {  // S-24
+  // the mark is kept until the sequence loses its last cell: pos_add and
+  // pos_div re-key the index node of the only cell in place and do not
+  // empty the sequence on the way
+  kv_cells c;
+  c.resize(4);
+  put(c, 0, 4, {0});
+  put(c, 1, 5, {0});
+  c.pos_add(1, -1);  // both at position 4
+  ASSERT_TRUE(c.seq_merged(0));
+  c.rm(0);
+  ASSERT_EQ(c.seq_n_cells(0), 1u);
+  EXPECT_TRUE(c.seq_merged(0));
+  c.pos_add(1, 3);
+  EXPECT_TRUE(c.seq_merged(0));
+  EXPECT_EQ(c.seq_pos_max(0), 7);
+  c.pos_div(1, 2);
+  EXPECT_TRUE(c.seq_merged(0));
+  EXPECT_EQ(c.seq_pos_max(0), 3);
+  c.check_invariants();
+  EXPECT_FALSE(c.pos_add(1, -2));
+  EXPECT_TRUE(c.seq_merged(0));
+  EXPECT_TRUE(c.pos_add(1, -2));  // negative: the cell is cleared, the sequence empty
+  EXPECT_FALSE(c.seq_merged(0));
+  c.check_invariants();
+}
+
+TEST(KvCells, RestoreCellPutsBackEveryCellWithoutAllocating) {
+  // the undo log of kv_cache::prepare: single cells back into their earlier
+  // states, in reverse order, nodes from a pool, flags restored last
+  kv_cells c;
+  c.resize(8);
+  put(c, 0, 0, {0});
+  put(c, 1, 1, {0, 1});
+  put(c, 2, 2, {1});
+  c.pos_add(2, -1);  // sequence 1 merged at position 1
+  c.reset_shift();
+  ASSERT_TRUE(c.seq_merged(1));
+  const kv_cells before = c;
+  const vec touched{1, 2, 3, 1};
+  std::vector<kv_cells::cell_state> log;
+  const kv_cells::flags_state flags = c.flags_get();
+  kv_cells::node_pool pool;
+  size_t n_cell = 0;
+  size_t n_seq = 0;
+  // change the cells one by one, logging each one first
+  const auto record = [&](uint32_t i) {
+    log.push_back(c.cell_get(i));
+    n_cell += log.back().n_cell_nodes();
+    n_seq += log.back().n_seq_nodes();
+  };
+  record(1);
+  c.rm(1);
+  record(2);
+  c.seq_rm(2, 1);  // sequence 1 is empty now: the mark is gone
+  EXPECT_FALSE(c.seq_merged(1));
+  record(3);
+  put(c, 3, 7, {2});
+  record(1);
+  put(c, 1, 9, {0, 2});
+  c.check_invariants();
+  kv_cells::reserve(pool, n_cell, n_seq);
+  for (size_t k = log.size(); k-- > 0;) {
+    c.restore_cell(touched[k], log[k], pool);
+  }
+  c.flags_set(flags);
+  EXPECT_EQ(pool.n_cell_nodes(), 0u);
+  EXPECT_EQ(pool.n_seq_nodes(), 0u);
+  c.check_invariants();
+  EXPECT_TRUE(c == before);
+  EXPECT_EQ(c.digest(), before.digest());
+}
+
 TEST(KvCells, CpSetRestoresExactly) {
   kv_cells c;
   c.resize(8);

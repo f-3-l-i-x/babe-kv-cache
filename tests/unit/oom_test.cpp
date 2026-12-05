@@ -3,8 +3,8 @@
 // failure the memory must be unchanged (V2, the strong guarantee) with every
 // invariant intact. Covers the sequence operations and the batch path of
 // kv_cache, the composite operations of memory_hybrid (seq_keep across
-// streams, the atomic checkpoint restore, the attention child failing after
-// the recurrent child applied, S-79), the checkpoint restore of kv_iswa and
+// streams, the atomic checkpoint restore, the atomic apply() of both
+// children, S-79), the checkpoint restore and the apply() of kv_iswa and
 // batch_allocr::init. Every allocation of this executable goes through the
 // replaceable operator new of alloc_failure.cpp.
 #include <gtest/gtest.h>
@@ -28,6 +28,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "alloc_failure.hpp"
@@ -112,6 +113,81 @@ int64_t sweep(const std::string& what, const make_fn& make, const op_fn& op, boo
   }
   ADD_FAILURE() << what << ": did not finish";
   return max_points;
+}
+
+/// For every ubatch u of the batch that `fill` builds and every allocation k
+/// of its apply(): a fresh memory, the ubatches before u applied, then
+/// apply() of u with the k-th allocation failing. The failed apply() must
+/// return false and leave the memory unchanged with every invariant intact
+/// (also the composite's: H1 of a hybrid); the retry of the same context
+/// must apply, and the rest of the batch must end where a run without a
+/// failure ends. Returns the number of failure points.
+int64_t sweep_apply(const std::string& what, const make_fn& make,
+                    const std::function<void(batch_builder&)>& fill, uint32_t n_seq_max,
+                    uint32_t n_ubatch) {
+  batch_builder b;
+  fill(b);
+  uint64_t expected = 0;
+  size_t n_ub = 0;
+  {
+    const std::unique_ptr<memory_i> m = make();
+    batch_allocr balloc;
+    balloc.init(b.view(), m.get(), n_seq_max, false);
+    memory_context_ptr ctx = m->init_batch(balloc, n_ubatch, false);
+    EXPECT_EQ(ctx->get_status(), memory_status::success) << what;
+    do {
+      EXPECT_TRUE(ctx->apply()) << what;
+      ++n_ub;
+    } while (ctx->next());
+    expected = m->state_digest();
+  }
+  int64_t points = 0;
+  for (size_t u = 0; u < n_ub; ++u) {
+    for (int64_t k = 0; k < max_points; ++k) {
+      const std::unique_ptr<memory_i> m = make();
+      batch_allocr balloc;
+      balloc.init(b.view(), m.get(), n_seq_max, false);
+      memory_context_ptr ctx = m->init_batch(balloc, n_ubatch, false);
+      if (ctx->get_status() != memory_status::success) {
+        ADD_FAILURE() << what;
+        return points;
+      }
+      for (size_t v = 0; v < u; ++v) {
+        EXPECT_TRUE(ctx->apply()) << what;
+        EXPECT_TRUE(ctx->next()) << what;
+      }
+      const uint64_t before = m->state_digest();
+      bool ok = false;
+      bool fired = false;
+      {
+        const alloc_failure_scope scope(k);
+        ok = ctx->apply();
+        fired = scope.fired();
+      }
+      const std::string at =
+          what + ", ubatch " + std::to_string(u) + ", failed allocation #" + std::to_string(k);
+      if (!fired) {
+        EXPECT_TRUE(ok) << at;
+        points += k;
+        break;
+      }
+      EXPECT_FALSE(ok) << at;
+      EXPECT_EQ(m->state_digest(), before) << at << " changed the memory";
+      EXPECT_EQ(invariants_of(*m), "") << at;
+      // nothing changed: the same context applies on a retry
+      EXPECT_TRUE(ctx->apply()) << at;
+      while (ctx->next()) {
+        EXPECT_TRUE(ctx->apply()) << at;
+      }
+      EXPECT_EQ(m->state_digest(), expected) << at;
+      EXPECT_EQ(invariants_of(*m), "") << at;
+      if (::testing::Test::HasFailure()) {
+        return points;
+      }
+    }
+  }
+  EXPECT_GT(points, 0) << what;
+  return points;
 }
 
 // --- kv_cache -----------------------------------------------------------------
@@ -304,58 +380,18 @@ TEST(OomHybrid, StateReadsAreAtomic) {  // S-78, plan section 9
   }
 }
 
-TEST(OomHybrid, FailedApplyLeavesTheAttentionChildIntact) {  // S-79, S-87
-  // the recurrent child applies first; if the attention child then fails,
-  // it is unchanged, so only H1 of the ubatch's sequence is broken and
-  // seq_rm(s, -1, -1) restores every invariant (S-79)
-  for (const bool unified : {true, false}) {
-    SCOPED_TRACE(unified ? "unified" : "streams");
-    int64_t n_attn_failed = 0;
-    for (int64_t k = 0; k < max_points; ++k) {
-      const std::unique_ptr<memory_hybrid> m = make_hyb(0, unified);
-      batch_builder b;
-      b.add_run(0, 9, 3, true);
-      batch_allocr balloc;
-      balloc.init(b.view(), m.get(), 3, false);
-      memory_context_ptr ctx = m->init_batch(balloc, 4, false);
-      ASSERT_EQ(ctx->get_status(), memory_status::success);
-      const uint64_t attn_before = m->get_mem_attn()->state_digest();
-      const uint64_t recr_before = m->get_mem_recr()->state_digest();
-      bool ok = false;
-      bool fired = false;
-      {
-        const alloc_failure_scope scope(k);
-        ok = ctx->apply();
-        fired = scope.fired();
-      }
-      if (!fired) {
-        EXPECT_TRUE(ok);
-        break;
-      }
-      ASSERT_FALSE(ok) << "failed allocation #" << k;
-      EXPECT_EQ(m->get_mem_attn()->state_digest(), attn_before) << "failed allocation #" << k;
-      EXPECT_EQ(invariants_of(*m->get_mem_attn()), "") << "failed allocation #" << k;
-      EXPECT_EQ(invariants_of(*m->get_mem_recr()), "") << "failed allocation #" << k;
-      if (m->get_mem_recr()->state_digest() == recr_before) {
-        // the recurrent child failed: nothing changed, the context is retried
-        EXPECT_EQ(invariants_of(*m), "") << "failed allocation #" << k;
-        EXPECT_TRUE(ctx->apply()) << "failed allocation #" << k;
-      } else {
-        // the attention child failed after the recurrent child applied
-        ++n_attn_failed;
-        EXPECT_EQ(m->get_mem_recr()->seq_pos_max(0), 11);
-        EXPECT_EQ(m->get_mem_attn()->seq_pos_max(0), 8);
-        EXPECT_FALSE(ctx->apply());  // the context is broken (S-52)
-        ASSERT_TRUE(m->seq_rm(0, -1, -1));
-        EXPECT_EQ(invariants_of(*m), "") << "failed allocation #" << k;
-        // 5 + 7 attention cells, 2 states
-        EXPECT_EQ(m->get_breakdown().cells_used, 14u) << "failed allocation #" << k;
-      }
-      if (HasFailure()) {
-        return;
-      }
+TEST(OomHybrid, FailedApplyChangesNothingAndCanBeRetried) {  // S-79, S-87
+  // both children reserve what their apply allocates before the first one
+  // applies: a failed allocation changes neither child, H1 holds and the
+  // same context applies on a retry
+  for (const uint32_t window : {0u, 4u}) {
+    for (const bool unified : {true, false}) {
+      const std::string what =
+          "hybrid (window " + std::to_string(window) + (unified ? ", unified)" : ", streams)");
+      sweep_apply(
+          what, [=]() -> std::unique_ptr<memory_i> { return make_hyb(window, unified); },
+          [](batch_builder& b) { b.add_run(0, 9, 3).add_run(2, 7, 2, true); }, 3, 2);
     }
-    EXPECT_GT(n_attn_failed, 0);
   }
 }
 
@@ -471,6 +507,96 @@ TEST(OomIswa, SequenceOperationsAreAtomic) {  // V2, S-87
           },
           op);
     }
+  }
+}
+
+TEST(OomIswa, FailedApplyChangesNothingAndCanBeRetried) {  // S-79, S-87
+  // the base child applies first; the SWA child's apply allocates as well
+  // (and reuses masked cells): both reserve before the first one applies,
+  // so a failed allocation changes neither child
+  model_memory_spec spec = small_spec();
+  spec.layers[1].kind = layer_kind::attn_swa;
+  spec.swa = swa_type::standard;
+  spec.n_swa = 4;
+  for (const bool unified : {true, false}) {
+    memory_params p = small_params(64, 3, unified);
+    p.n_ubatch = 4;
+    sweep_apply(
+        unified ? "kv_iswa (unified)" : "kv_iswa (streams)",
+        [=]() -> std::unique_ptr<memory_i> {
+          auto m = std::make_unique<kv_cache_iswa>(spec, p);
+          run(*m, 3, 4, 0, 0, 9);
+          run(*m, 3, 4, 1, 0, 5);
+          run(*m, 3, 4, 2, 0, 7);
+          // the SWA child already reuses masked cells
+          EXPECT_LT(m->get_swa()->get_breakdown().cells_used,
+                    m->get_base()->get_breakdown().cells_used);
+          return m;
+        },
+        [](batch_builder& b) { b.add_run(0, 9, 3).add_run(2, 7, 2, true); }, 3, 2);
+  }
+}
+
+TEST(OomContexts, ApplyAfterPrepareApplyDoesNotAllocate) {  // S-79, S-87
+  // composable_i::prepare_apply reserves everything apply() allocates: with
+  // every allocation failing, the prepared apply() still succeeds (kv_cache
+  // with reuse, kv_iswa, and the hybrid with the reorder and copy-on-write
+  // of its recurrent child)
+  model_memory_spec iswa_spec = small_spec();
+  iswa_spec.layers[1].kind = layer_kind::attn_swa;
+  iswa_spec.swa = swa_type::standard;
+  iswa_spec.n_swa = 4;
+  memory_params iswa_p = small_params(64, 3, true);
+  iswa_p.n_ubatch = 4;
+  const std::vector<std::pair<std::string, make_fn>> mems = {
+      {"kv_cache", [] { return std::unique_ptr<memory_i>(make_swa_kv()); }},
+      {"kv_iswa",
+       [=]() -> std::unique_ptr<memory_i> {
+         auto m = std::make_unique<kv_cache_iswa>(iswa_spec, iswa_p);
+         run(*m, 3, 4, 0, 0, 9);
+         run(*m, 3, 4, 1, 0, 5);
+         run(*m, 3, 4, 2, 0, 7);
+         return m;
+       }},
+      {"hybrid", [] { return std::unique_ptr<memory_i>(make_hyb(4, true)); }},
+      {"hybrid (streams)", [] { return std::unique_ptr<memory_i>(make_hyb(0, false)); }},
+  };
+  for (const auto& [name, make] : mems) {
+    SCOPED_TRACE(name);
+    const std::unique_ptr<memory_i> m = make();
+    auto* comp = dynamic_cast<detail::composable_i*>(m.get());
+    ASSERT_NE(comp, nullptr);
+    batch_builder b;
+    if (name == "kv_cache") {
+      b.add_run(0, 2, 3, true);  // reuses masked cells of sequence 1
+    } else {
+      // sequence 1 continues on a copy of sequence 0 (copy-on-write of the
+      // shared recurrent state)
+      m->seq_cp(0, 1, -1, -1);
+      b.add_run(0, 9, 2).add_run(1, 9, 2, true);
+    }
+    batch_allocr balloc;
+    balloc.init(b.view(), m.get(), name == "kv_cache" ? 2 : 3, false);
+    memory_context_ptr ctx = m->init_batch(balloc, 2, false);
+    ASSERT_EQ(ctx->get_status(), memory_status::success);
+    int n = 0;
+    do {
+      ASSERT_TRUE(comp->prepare_apply(*ctx));
+      ASSERT_TRUE(comp->prepare_apply(*ctx));  // a second preparation reserves nothing new
+      bool ok = false;
+      bool fired = false;
+      {
+        const alloc_failure_scope scope(0);
+        ok = ctx->apply();
+        fired = scope.fired();
+      }
+      EXPECT_TRUE(ok) << "ubatch " << n;
+      EXPECT_FALSE(fired) << "ubatch " << n;
+      EXPECT_FALSE(comp->prepare_apply(*ctx));  // applied: nothing to prepare
+      EXPECT_EQ(invariants_of(*m), "");
+      ++n;
+    } while (ctx->next());
+    EXPECT_GE(n, 2);
   }
 }
 

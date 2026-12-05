@@ -540,6 +540,11 @@ bool memory_recurrent::find_slot(const ubatch& ub, slot_info* slot) {
   return static_cast<uint32_t>(max - min + 1) >= n_seqs;
 }
 
+bool memory_recurrent::prepare_apply(memory_context_i& ctx) {
+  auto* rc = dynamic_cast<memory_recurrent_context*>(&ctx);
+  return rc != nullptr && rc->owner() == this && rc->prepare_apply();
+}
+
 bool memory_recurrent::prepare(std::span<const ubatch> ubatches) {
   // the metadata is small: save it whole (like llama.cpp)
   std::vector<cell> saved = cells_;
@@ -565,40 +570,67 @@ bool memory_recurrent::prepare(std::span<const ubatch> ubatches) {
   return ok;
 }
 
-memory_recurrent::slot_info memory_recurrent::apply_ubatch(const ubatch& ub) {
+void memory_recurrent::plan_ubatch(const ubatch& ub, ubatch_plan& plan) {
+  plan.ready = false;
+  // find_slot works on the metadata: run it on cells_ and swap the result
+  // into the plan (the metadata is small, like the copy of prepare())
   std::vector<cell> saved = cells_;
   const uint32_t head_old = head_;
   const uint32_t used_old = used_;
-  slot_info slot;
-  std::vector<std::pair<uint32_t, uint32_t>> moves;  // (dst, src)
-  std::vector<uint32_t> zero;
-  std::vector<std::byte> tmp;
-  try {
-    if (!find_slot(ub, &slot)) {
-      throw error(errc::no_slot, "memory_recurrent::apply_ubatch: the ubatch does not fit");
-    }
-    size_t max_row = 0;
-    for (const layer& l : layers_) {
-      max_row = std::max({max_row, l.r.view().nb[1], l.s.view().nb[1]});
-    }
-    for (uint32_t k = 0; k < slot.n; ++k) {
-      const uint32_t dst = slot.head + k;
-      const int32_t src = slot.src0[k];
-      if (src < 0) {
-        zero.push_back(dst);
-      } else if (static_cast<uint32_t>(src) != dst) {
-        moves.emplace_back(dst, static_cast<uint32_t>(src));
-      }
-    }
-    tmp.resize(moves.size() * max_row);
-  } catch (...) {
+  const auto restore = [&]() noexcept {
     cells_ = std::move(saved);
     head_ = head_old;
     used_ = used_old;
+  };
+  bool fits = false;
+  try {
+    fits = find_slot(ub, &plan.slot);
+  } catch (...) {
+    restore();
     throw;
+  }
+  plan.cells = std::move(cells_);
+  plan.head = head_;
+  plan.used = used_;
+  restore();
+  if (!fits) {
+    throw error(errc::no_slot, "memory_recurrent::apply_ubatch: the ubatch does not fit");
+  }
+  size_t max_row = 0;
+  for (const layer& l : layers_) {
+    max_row = std::max({max_row, l.r.view().nb[1], l.s.view().nb[1]});
+  }
+  plan.moves.clear();
+  plan.zero.clear();
+  for (uint32_t k = 0; k < plan.slot.n; ++k) {
+    const uint32_t dst = plan.slot.head + k;
+    const int32_t src = plan.slot.src0[k];
+    if (src < 0) {
+      plan.zero.push_back(dst);
+    } else if (static_cast<uint32_t>(src) != dst) {
+      plan.moves.emplace_back(dst, static_cast<uint32_t>(src));
+    }
+  }
+  plan.tmp.resize(plan.moves.size() * max_row);
+  plan.gen = gen_;
+  plan.ready = true;
+}
+
+memory_recurrent::slot_info memory_recurrent::apply_ubatch(const ubatch& ub) {
+  ubatch_plan plan;
+  return apply_ubatch(ub, plan);
+}
+
+memory_recurrent::slot_info memory_recurrent::apply_ubatch(const ubatch& ub, ubatch_plan& plan) {
+  if (!plan.ready || plan.gen != gen_) {
+    plan_ubatch(ub, plan);  // throws before any change
   }
   // from here on nothing can fail: the sources are read before any row is
   // written (the reorder may permute rows), like ggml_get_rows into a copy
+  plan.ready = false;
+  cells_.swap(plan.cells);
+  head_ = plan.head;
+  used_ = plan.used;
   for (const layer& l : layers_) {
     for (const tensor* t : {&l.r, &l.s}) {
       const tensor_view v = t->view();
@@ -607,19 +639,19 @@ memory_recurrent::slot_info memory_recurrent::apply_ubatch(const ubatch& ub) {
         continue;
       }
       auto* base = static_cast<std::byte*>(v.data);
-      for (size_t m = 0; m < moves.size(); ++m) {
-        std::memcpy(tmp.data() + m * row, base + moves[m].second * row, row);
+      for (size_t m = 0; m < plan.moves.size(); ++m) {
+        std::memcpy(plan.tmp.data() + m * row, base + plan.moves[m].second * row, row);
       }
-      for (size_t m = 0; m < moves.size(); ++m) {
-        std::memcpy(base + moves[m].first * row, tmp.data() + m * row, row);
+      for (size_t m = 0; m < plan.moves.size(); ++m) {
+        std::memcpy(base + plan.moves[m].first * row, plan.tmp.data() + m * row, row);
       }
-      for (const uint32_t z : zero) {
+      for (const uint32_t z : plan.zero) {
         std::memset(base + z * row, 0, row);
       }
     }
   }
   ++gen_;
-  return slot;
+  return std::move(plan.slot);
 }
 
 // ---------------------------------------------------------------------------
@@ -1285,33 +1317,55 @@ std::unique_ptr<memory_recurrent_context> memory_recurrent_context::make_full(
 
 memory_recurrent_context::~memory_recurrent_context() = default;
 
-bool memory_recurrent_context::apply() noexcept {
-  if (mem_ == nullptr || status_ != memory_status::success || is_full_ || applied_ ||
-      i_cur_ >= ubatches_.size()) {
-    return false;
+bool memory_recurrent_context::can_apply_batch() const noexcept {
+  return mem_ != nullptr && status_ == memory_status::success && !is_full_ && !applied_ &&
+         i_cur_ < ubatches_.size() && mem_->generation() == gen_ && !epoch_.expired();
+}
+
+bool memory_recurrent_context::prepare_apply() {
+  if (!can_apply_batch()) {
+    return false;  // stale (L1), the ubatches are gone (L2) or nothing to apply
   }
-  if (mem_->generation() != gen_ || epoch_.expired()) {
-    return false;  // stale (L1) or the ubatches are gone (L2)
+  if (plan_.ready && plan_i_ == i_cur_ && plan_.gen == mem_->generation()) {
+    return true;
+  }
+  const ubatch& ub = ubatches_[i_cur_];
+  mem_->plan_ubatch(ub, plan_);
+  plan_i_ = i_cur_;
+  // the views of the ubatch, from the metadata after the slot
+  next_cells_.assign(ub.n_seqs_unq, -1);
+  next_copies_.assign(ub.n_seqs_unq, -1);
+  const memory_recurrent::slot_info& slot = plan_.slot;
+  for (uint32_t k = 0; k < ub.n_seqs_unq && k < ub.seq_id_unq.size(); ++k) {
+    const seq_id_t q = ub.seq_id_unq[k];
+    if (q < 0 || static_cast<size_t>(q) >= plan_.cells.size()) {
+      continue;
+    }
+    const int32_t c = plan_.cells[static_cast<size_t>(q)].tail;
+    next_cells_[k] = c;
+    if (c >= 0 && static_cast<uint32_t>(c) >= slot.head &&
+        static_cast<uint32_t>(c) < slot.head + slot.n) {
+      next_copies_[k] = slot.src0[static_cast<size_t>(c) - slot.head];
+    }
+  }
+  return true;
+}
+
+bool memory_recurrent_context::apply() noexcept {
+  if (!can_apply_batch()) {
+    return false;  // stale (L1), the ubatches are gone (L2) or nothing to apply
   }
   try {
-    const ubatch& ub = ubatches_[i_cur_];
-    std::vector<int32_t> cells(ub.n_seqs_unq, -1);
-    std::vector<int32_t> copies(ub.n_seqs_unq, -1);
-    memory_recurrent::slot_info slot = mem_->apply_ubatch(ub);
-    for (uint32_t k = 0; k < ub.n_seqs_unq; ++k) {
-      const int32_t c = mem_->tail(ub.seq_id_unq[k]);
-      cells[k] = c;
-      if (c >= 0 && static_cast<uint32_t>(c) >= slot.head &&
-          static_cast<uint32_t>(c) < slot.head + slot.n) {
-        copies[k] = slot.src0[static_cast<size_t>(c) - slot.head];
-      }
+    if (!prepare_apply()) {
+      return false;
     }
-    slot_ = std::move(slot);
-    cells_ = std::move(cells);
-    copies_ = std::move(copies);
   } catch (...) {
-    return false;
+    return false;  // nothing changed
   }
+  // with the plan of prepare_apply nothing below allocates or throws
+  slot_ = mem_->apply_ubatch(ubatches_[i_cur_], plan_);
+  cells_.swap(next_cells_);
+  copies_.swap(next_copies_);
   applied_ = true;
   gen_ = mem_->generation();
   return true;

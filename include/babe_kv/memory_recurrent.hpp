@@ -156,6 +156,8 @@ class BABE_KV_EXPORT memory_recurrent final : public memory_i, public detail::co
   memory_context_ptr init_ubatches(std::span<const ubatch> ubatches) override;
   [[nodiscard]] errc check_seq_op(const detail::seq_op& op) const override;
   void validate_seq_op(const detail::seq_op& op) const override;
+  /// memory_recurrent_context::prepare_apply of a batch context of this memory.
+  bool prepare_apply(memory_context_i& ctx) override;
   [[nodiscard]] uint64_t generation() const noexcept override { return gen_; }
   /// Nothing is ever pending.
   [[nodiscard]] bool pending_shift_is_noop() const noexcept override { return true; }
@@ -176,6 +178,28 @@ class BABE_KV_EXPORT memory_recurrent final : public memory_i, public detail::co
   /// zeroing). Throws (and changes nothing) if the ubatch does not fit or
   /// memory for the moves cannot be allocated.
   slot_info apply_ubatch(const ubatch& ub);
+  /// Everything apply_ubatch computes and allocates before its first change:
+  /// the metadata after find_slot, the slot and the scratch rows of the
+  /// moves (plan_ubatch).
+  struct ubatch_plan {
+    std::vector<cell> cells;  // cells_ after find_slot
+    uint32_t head = 0;
+    uint32_t used = 0;
+    slot_info slot;
+    std::vector<std::pair<uint32_t, uint32_t>> moves;  // (dst, src)
+    std::vector<uint32_t> zero;
+    std::vector<std::byte> tmp;
+    uint64_t gen = 0;    // generation of the memory the plan was made for
+    bool ready = false;  // made and not committed yet
+  };
+  /// Computes the plan of apply_ubatch(ub) on the current state without
+  /// changing the memory. Throws error(no_slot) if the ubatch does not fit
+  /// and std::bad_alloc on an allocation failure.
+  void plan_ubatch(const ubatch& ub, ubatch_plan& plan);
+  /// apply_ubatch with a plan of plan_ubatch(ub) made on the current state
+  /// (otherwise the plan is made first): does not allocate; the plan is used
+  /// up.
+  slot_info apply_ubatch(const ubatch& ub, ubatch_plan& plan);
 
   [[nodiscard]] uint32_t get_size() const noexcept { return size_; }
   [[nodiscard]] uint32_t get_head() const noexcept { return head_; }
@@ -285,9 +309,18 @@ class BABE_KV_EXPORT memory_recurrent_context final : public memory_context_i,
   [[nodiscard]] const memory_recurrent::slot_info& slot() const noexcept { return slot_; }
   /// L2: ties the ubatches to the allocator that produced them (init_batch).
   void set_epoch(batch_allocr::epoch_token epoch) noexcept { epoch_ = std::move(epoch); }
+  /// Plans the current ubatch (memory_recurrent::plan_ubatch, with the
+  /// scratch rows of its moves) and sizes the context's own views, so that
+  /// apply() cannot fail on an allocation afterwards; changes nothing in the
+  /// memory. false (nothing planned) if apply() would return false (not a
+  /// batch context, stale, applied); throws on an allocation failure.
+  [[nodiscard]] bool prepare_apply();
+  /// The memory of the context (nullptr for a context without one).
+  [[nodiscard]] const memory_recurrent* owner() const noexcept { return mem_; }
 
  private:
   [[nodiscard]] bool data_ready() const noexcept;
+  [[nodiscard]] bool can_apply_batch() const noexcept;
 
   memory_status status_ = memory_status::success;
   memory_recurrent* mem_ = nullptr;
@@ -297,8 +330,12 @@ class BABE_KV_EXPORT memory_recurrent_context final : public memory_context_i,
   bool is_full_ = false;
   uint64_t gen_ = 0;
   memory_recurrent::slot_info slot_;
-  std::vector<int32_t> cells_;             // per unique sequence of the current ubatch
-  std::vector<int32_t> copies_;            // per unique sequence: source row, -1 = zeroed
+  std::vector<int32_t> cells_;          // per unique sequence of the current ubatch
+  std::vector<int32_t> copies_;         // per unique sequence: source row, -1 = zeroed
+  memory_recurrent::ubatch_plan plan_;  // prepare_apply / apply
+  size_t plan_i_ = 0;                   // ubatch of plan_
+  std::vector<int32_t> next_cells_;     // cells_ / copies_ once plan_ is applied
+  std::vector<int32_t> next_copies_;
   std::shared_ptr<batch_allocr> reserve_;  // init_full: owns the reservation ubatch
   batch_allocr::epoch_token epoch_;
   ubatch empty_ubatch_;
