@@ -51,6 +51,13 @@ target_compile_definitions(c_host_example PRIVATE
 if(BABE_KV_EXAMPLES_IN_TREE)
   babe_kv_set_warnings(running_example)
   babe_kv_set_warnings(c_host_example)
+  # Under sanitizers, link the C example with the C++ driver: libbabe_kv_host
+  # is C++, and with Clang the C++ part of the UBSan runtime (the vptr check
+  # it references) is linked only by the C++ driver. An installed, unsanitized
+  # libbabe_kv_host.so links from plain C as below.
+  if(BABE_KV_SANITIZE)
+    set_target_properties(c_host_example PROPERTIES LINKER_LANGUAGE CXX)
+  endif()
   if(BABE_KV_BUILD_TESTS)
     add_test(NAME Examples.running_example COMMAND running_example)
     add_test(NAME Examples.c_host_example COMMAND c_host_example)
