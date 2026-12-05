@@ -85,7 +85,9 @@ M0 to M11 of [`docs/plan.md`](docs/plan.md), section 15.
   built-in memory; the toy hybrid model, P-HYB, G-15 and G-17.
 - **M11, release:** the ABI 1.0 freeze of the plugin ABI and the host C facade
   (frozen headers, complete freeze tables checked by static assertions in C11
-  and C++, SHA-256 pins; [`docs/abi.md`](docs/abi.md)); the deviation audit
+  and C++, SHA-256 pins; the SONAME of `libbabe_kv_host.so` follows the ABI
+  major, `libbabe_kv_host.so.1`, so binaries linked against it keep working
+  with every 1.x release; [`docs/abi.md`](docs/abi.md)); the deviation audit
   ([`docs/deviations.md`](docs/deviations.md)); crosscheck item 1 against
   llama-cpp-python's ggml (fp16 bit-identical for all 2^32 inputs, q8_0
   bit-identical with `quantize_row_q8_0_ref`; local only,

@@ -75,6 +75,7 @@ endmacro()
 function(babe_kv_python_test_env out_var)
   set(env
     "BABE_KV_HOST_LIB=$<TARGET_FILE:babe_kv_host>"
+    "BABE_KV_VERSION=${PROJECT_VERSION}"
     "PYTHONDONTWRITEBYTECODE=1")
   set(san_lib "")
   if("address" IN_LIST BABE_KV_SANITIZE)

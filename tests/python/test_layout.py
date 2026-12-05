@@ -2,6 +2,8 @@
 and of the facade structs (tests/abi/host_v1_0.def)."""
 
 import ctypes
+import os
+import re
 
 import babe_kv_ctypes as bk
 
@@ -18,5 +20,11 @@ def test_struct_sizes():
 
 
 def test_library_version(lib):
-    assert lib.babe_kv_version() == b"0.1.0"
+    # CTest passes project(VERSION) as BABE_KV_VERSION; the release literal
+    # is pinned once, in Version.ReleaseIs010 (tests/plugin/version_test.cpp).
+    version = lib.babe_kv_version().decode()
+    assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+    expected = os.environ.get("BABE_KV_VERSION")
+    if expected:
+        assert version == expected
     assert lib.babe_kv_status_name(bk.E_NO_SLOT) == b"E_NO_SLOT"

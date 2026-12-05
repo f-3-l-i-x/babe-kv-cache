@@ -13,7 +13,7 @@ The numbers are single-threaded (babe_kv has no threads).
 ```sh
 cmake --preset dev-release -DBABE_KV_BENCHMARKS=ON
 cmake --build --preset dev-release --target babe-kv-bench
-build/dev-release/bench/babe-kv-bench --json bench.json    # all cases, about 2 minutes
+build/dev-release/bench/babe-kv-bench --json bench.json    # all cases, about 15 seconds
 build/dev-release/bench/babe-kv-bench --filter mask/ --filter cpy/k_f16
 build/dev-release/bench/babe-kv-bench --list
 build/dev-release/bench/babe-kv-bench --smoke              # every case once (CI)
@@ -107,15 +107,15 @@ operation; the rate is computed from the median.
 | `cpy/v_f16_ub512` | 586.76 us | 584.05 us | 3.57 GB/s | V rows, f16 |
 | `cpy/v_f16_ub1` | 1.07 us | 1.07 us | 3.83 GB/s | |
 | `cpy/v_trans_f16_ub512` | 796.31 us | 790.87 us | 2.63 GB/s | transposed V, f16 |
-| `cpy/v_trans_f16_ub1` | 32.19 us | 32.14 us | 0.13 GB/s | |
+| `cpy/v_trans_f16_ub1` | 13.5-32.2 us (*) | | 0.30-0.13 GB/s | range over separate runs |
 | `cpy/v_trans_f32_ub512` | 530.78 us | 519.86 us | 3.95 GB/s | transposed V, f32 |
-| `cpy/v_trans_f32_ub1` | 9.18 us | 9.17 us | 0.45 GB/s | |
+| `cpy/v_trans_f32_ub1` | 5.6-12.7 us (*) | | 0.73-0.32 GB/s | range over separate runs |
 | `seq/cp_all` | 17.60 ms | 17.34 ms | 134 ns/cell | unified, 131 056 used |
 | `seq/add_all` | 19.10 ms | 19.08 ms | 146 ns/cell | |
 | `seq/rm_all` | 2.26 ms | 2.20 ms | 17.2 ns/cell | |
 | `seq/rm_tail_half` | 2.02 ms | 2.01 ms | 30.9 ns/cell | 65 528 cells removed |
 | `seq/pos_max` | 4.9 ns | 4.8 ns | | |
-| `seq/can_seq_rm_tail_half` | 2.5 ns | 2.4 ns | | |
+| `seq/can_seq_rm_tail_half` | 2.5 ns | 2.4 ns | | one call; O(1) for `kv_cache` (checks the id only) |
 | `seq/cp_stream` | 25.15 ms | 24.77 ms | 5.34 GB/s | 16 384 cells, 2 layers f16 (134 MB) |
 | `state/write_f16` | 103.19 ms | 101.10 ms | 1.30 GB/s | 134 414 408 bytes, new `buffer_writer` |
 | `state/write_prealloc_f16` | 21.68 ms | 21.42 ms | 6.20 GB/s | preallocated sink |
@@ -133,6 +133,16 @@ operation; the rate is computed from the median.
 | `prefill/kv_batch_init_2048` | 541.12 us | 533.82 us | 264 ns/token | dry run only |
 | `prefill/kv_batch_apply_2048` | 867.21 us | 865.86 us | 423 ns/token | `init_batch` + `apply` |
 | `prefill/kv_decode_1tok` | 986.4 ns | 980.7 ns | | |
+
+(*) The single-token transposed-V cases do not reproduce across process
+runs: the median of one run ranged from 13.5 to 32.2 us (f16) and from 5.6
+to 12.7 us (f32) over 9 separate runs of the same binary, while within each
+run median and minimum differ by less than 1 %. The table gives that range,
+not one run. The likely cause is the power-of-two row stride
+(`kv_size * es` = 8 or 16 KiB at 4096 cells): the 1024 stores of a token
+land in a few sets of the physically indexed L2, so the cost depends on
+where the pages are placed in physical memory, which changes from run to
+run. Compare these cases only over several separate runs.
 
 Reading the numbers: a 1-token decode at 128k cells costs about 1 us of
 cache bookkeeping (`kv`) and 1.7 us (`kv_iswa`); the KQ mask of a decode
@@ -161,7 +171,6 @@ unchanged, the tests named guard them.
 | `cpy/k_q8_0_ub1` | 3.96 us | 2.71 us | 1.5x | q8_0 (3) |
 | `cpy/v_trans_f16_ub512` | 31.28 ms | 796.31 us | 39x | set_cols (4), fp16 (2) |
 | `cpy/v_trans_f32_ub512` | 21.97 ms | 530.78 us | 41x | set_cols (4) |
-| `cpy/v_trans_f32_ub1` | 32.50 us | 9.18 us | 3.5x | set_cols (4) |
 | `slot/find_slot_scan_ub2` | 623.49 us | 45.05 us | 14x | find_slot (5) |
 | `slot/find_slot_fresh_ub512` | 1.66 us | 931.6 ns | 1.8x | find_slot (5) |
 
@@ -194,7 +203,10 @@ unchanged, the tests named guard them.
    cache line, and at 4096 cells a new page, per element). Now it writes a
    block of 64 tokens dimension by dimension, so that consecutive slot
    cells give consecutive stores. The 1-token case keeps the strided
-   stores (inherent to the layout, as in llama.cpp). Test:
+   stores (inherent to the layout, as in llama.cpp): for one token the old
+   and the new code make the same sequence of stores, so the table has no
+   `*_ub1` row for this change (its timings vary between runs, see the
+   baseline note). Test:
    `SetColsTest.ManyTokensInBlocksAndAnyCellOrder` (150 tokens, cells out of
    order in two streams) and the existing `SetCols*`, `KvData.*`, `PEqLayout.*`.
 5. **find_slot**: the ring search called `kv_cells::is_empty`,
@@ -231,6 +243,7 @@ unchanged, the tests named guard them.
 - **Mask of a single token** (2 ns per cell): gathering the cells of the
   sequence dominates; a per-sequence bitmap of the cells would make it a
   sequential read.
-- **Transposed V of a single token** (9-32 us for 1024 elements): one cache
-  line per element, inherent to the layout; engines that can use flash
-  attention keep V in rows (`v_trans = false`).
+- **Transposed V of a single token** (about 6-32 us for 1024 elements,
+  varying between runs): one cache line per element, inherent to the
+  layout; engines that can use flash attention keep V in rows
+  (`v_trans = false`).

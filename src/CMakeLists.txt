@@ -116,9 +116,21 @@ target_link_libraries(babe_kv_host PRIVATE babe_kv_static_pic ${CMAKE_DL_LIBS})
 target_link_libraries(babe_kv_host PUBLIC babe_kv_c_abi)
 babe_kv_set_warnings(babe_kv_host)
 set(BABE_KV_HOST_VERSION_MAP "${PROJECT_SOURCE_DIR}/cmake/host.version.map")
+# The facade is frozen as C ABI 1.0 (docs/abi.md "ABI 1.0 freeze and
+# evolution"), so its SONAME follows the ABI major, not the project version:
+# libbabe_kv_host.so.<BABE_KV_ABI_MAJOR>. Every 1.x release keeps the SONAME
+# and binaries linked against an older 1.x library keep starting; only a new
+# ABI major changes it. The file name still carries the project version.
+file(STRINGS "${PROJECT_SOURCE_DIR}/include/babe_kv/c/babe_kv_types.h"
+  _babe_kv_abi_major_line REGEX "^#define BABE_KV_ABI_MAJOR [0-9]+$")
+string(REGEX REPLACE "^#define BABE_KV_ABI_MAJOR ([0-9]+)$" "\\1"
+  BABE_KV_ABI_MAJOR "${_babe_kv_abi_major_line}")
+if(NOT BABE_KV_ABI_MAJOR MATCHES "^[0-9]+$")
+  message(FATAL_ERROR "BABE_KV_ABI_MAJOR not found in babe_kv_types.h")
+endif()
 set_target_properties(babe_kv_host PROPERTIES
   VERSION ${PROJECT_VERSION}
-  SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}
+  SOVERSION ${BABE_KV_ABI_MAJOR}
   LINK_DEPENDS "${BABE_KV_HOST_VERSION_MAP}")
 target_link_options(babe_kv_host PRIVATE
   "LINKER:--version-script=${BABE_KV_HOST_VERSION_MAP}"

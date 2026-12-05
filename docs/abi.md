@@ -40,10 +40,11 @@ job runs `AbiFreeze.*` explicitly):
 |---|---|
 | `tests/abi/frozen_v1_0/include/babe_kv/c/*.h` | frozen copies of the three headers as of the freeze (never edited) |
 | `tests/abi/abi_v1_0.def`, `tests/abi/host_v1_0.def` | freeze tables: one row per struct (size, alignment), field (offset, size, type), constant, typedef and function |
-| `tests/abi/abi_freeze_c.c` | `_Static_assert` of every row in C11 (types through `__builtin_types_compatible_p`); compiled against the live headers and against the frozen copies |
+| `tests/abi/abi_freeze_c.c` | `_Static_assert` of every row in C11 (types through `__builtin_types_compatible_p`); compiled against the live headers and against the frozen copies. For string constants (the entry symbol name `BABE_KV_PLUGIN_ENTRY_V1_NAME`) C11 can only compare the length (`sizeof`); their content is checked by the C++ TU (`std::string_view` equality) and by the run-time comparison of the `NAME=value` rows |
 | `tests/abi/abi_freeze_cpp.cpp` | the same in C++ (`static_assert`; `std::is_same_v` of every field, typedef and function type; standard layout, trivially copyable); compiled twice as well, the frozen declarations in a namespace of their own |
 | `AbiFreeze.CAndCppAgreeOnTheLiveHeaders`, `AbiFreeze.CAndCppAgreeOnTheFrozenHeaders`, `AbiFreeze.LiveHeadersKeepEveryFrozenRow`, `AbiFreeze.LiveHeadersAreLayoutIdenticalWhileTheMinorIsZero`, `AbiFreeze.FrozenHeadersAreAbi10` | the four views (C or C++, live or frozen) computed by the compilers agree at run time |
 | `AbiFreeze.HostFacadeExportsEveryV10Function` | `libbabe_kv_host.so` exports every function of `host_v1_0.def` and reports the live ABI version |
+| `AbiFreeze.HostFacadeSonameFollowsTheAbiMajor` | the SONAME of the facade library (read from the ELF file) is `libbabe_kv_host.so.<BABE_KV_ABI_MAJOR>` |
 | `AbiFreeze.FrozenFilesAreUnchanged` | SHA-256 of the frozen copies and the tables (`tests/abi/check_frozen.cmake`), so the freeze cannot be loosened by editing it |
 | `babe_kv_test_frozen_v1_0` (`AbiVersions.PluginBuiltAgainstTheFrozenV10HeadersLoads`) | `c_minimal_kv` built against the frozen copies loads and works (PL-04) |
 | `babe_kv_test_future_v1_1` (`AbiVersions.PluginOfAFutureMinorVersionLoads`) | a plugin one minor ahead of the headers (`BABE_KV_ABI_MINOR + 1`, appended fields, an unknown capability bit, a larger expected host API) loads (PL-16) |
@@ -72,6 +73,14 @@ table next to the C++ enums of the core (PL-14).
   function; giving a capability bit or a `reserved` field another meaning. A
   new major has a new entry symbol (`babe_kv_plugin_entry_v2`); a 1.x host
   reports such a library as "not a v1 plugin".
+- **SONAME.** The facade library `libbabe_kv_host.so` takes its SONAME from
+  the ABI major, not from the project version: `libbabe_kv_host.so.1` for
+  every 1.x release (the file name still carries the project version, e.g.
+  `libbabe_kv_host.so.0.1.0`). A binary linked against it (a cgo engine built
+  with `-lbabe_kv_host`) records `NEEDED libbabe_kv_host.so.1` and keeps
+  starting with every later 1.x library; the SONAME changes only with a new
+  ABI major. The C++ library `libbabe_kv.so` is not covered by the freeze and
+  keeps the SONAME `libbabe_kv.so.0.<minor>` of the project version.
 - Receivers stay tolerant: a host ignores capability bits it does not know
   (`BABE_KV_CAP_ALL_V1_0` masks them, PL-16) and fields beyond the size it
   knows; a plugin reads `babe_kv_host_api` only up to `host->struct_size`; a

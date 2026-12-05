@@ -40,7 +40,9 @@ TEST(Version, HeaderVersionEqualsTheCMakeProjectVersion) {
 
 TEST(Version, ReleaseIs010) {
   // v0.1.0 (plan 15, M11); a release bump changes this line together with
-  // project(VERSION) and CHANGELOG.md.
+  // project(VERSION) and CHANGELOG.md. It is the only test that pins the
+  // release literal: every other version check compares with
+  // BABE_KV_VERSION_STRING (C++) or BABE_KV_VERSION (Python, from CTest).
   EXPECT_EQ(cmake_version, "0.1.0");
 }
 

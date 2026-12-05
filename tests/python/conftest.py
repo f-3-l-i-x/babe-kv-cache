@@ -3,6 +3,7 @@
 The tests run through the host C facade (libbabe_kv_host.so) via ctypes.
 CTest passes the paths in the environment:
   BABE_KV_HOST_LIB          libbabe_kv_host.so
+  BABE_KV_VERSION           project(VERSION), the expected babe_kv_version()
   BABE_KV_LOOPBACK_PLUGIN   the loopback plugin (babe.loopback.kv)
   BABE_KV_C_MINIMAL_PLUGIN  the pure C plugin (babe.c_minimal_kv)
 Without them (e.g. a plain `pytest` call) the tests are skipped, as are the

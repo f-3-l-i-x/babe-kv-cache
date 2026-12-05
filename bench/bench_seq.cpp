@@ -51,8 +51,10 @@ void metadata_cases(runner& r, uint32_t cells) {
       [&] { kv.seq_cp(1, 0, half, -1); },
       {used / 2, "cell", 0, note + ", seq_rm(0, n/2, -1), restored by seq_cp untimed"});
   r.measure("seq/pos_max", [&] { do_not_optimize(kv.seq_pos_max(0)); }, {1, "call", 0, note});
+  // kv_cache::can_seq_rm only checks the id (an attention cache can always
+  // remove): one call, independent of the range.
   r.measure("seq/can_seq_rm_tail_half", [&] { do_not_optimize(kv.can_seq_rm(0, half, -1)); },
-            {used / 2, "cell", 0, note});
+            {1, "call", 0, note + " (O(1) for kv_cache)"});
 }
 
 void stream_copy_case(runner& r) {

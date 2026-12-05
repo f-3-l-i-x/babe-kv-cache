@@ -25,7 +25,7 @@ its tests: see `deviations.md`.
 
 # Verification: memory interface, kv_cells, kv_cache vs. llama.cpp 32da68d
 
-Reference: /home/user/ref/llama.cpp, `git log -1` = `32da68d07 tests: make local consts static for MSVC (#33587)`.
+Reference: a llama.cpp checkout at commit 32da68d07, `git log -1` = `32da68d07 tests: make local consts static for MSVC (#33587)`.
 All paths are relative to that checkout. Line numbers are from this commit.
 Verdicts: CONFIRMED / DEVIATES (what the plan should do) / NOT FOUND.
 
@@ -533,7 +533,7 @@ else {
 
 # Verification: iSWA / recurrent / hybrid / batch_allocr vs. llama.cpp 32da68d
 
-Reference: /home/user/ref/llama.cpp @ 32da68d07. All paths are relative to that root.
+Reference: a llama.cpp checkout at commit 32da68d07. All paths are relative to its root.
 The verdicts refer to docs/plan.md (sections 4.4, 5, 7, 8, 9 and the appendix).
 Note: this llama.cpp revision is much newer than "classic" llama.cpp. It adds recurrent rollback snapshots (`n_rs_seq`, `rs_replay`),
 `llama_batch_ext`, MTP contexts, DSA/MSA/DSV4 caches and `llama_memory_hybrid_idx`. With defaults (`n_rs_seq = 0`, `rs_replay = false`,
@@ -942,7 +942,7 @@ plus `data->batch_idxs` (= plan `batch_idx`). Also `type/span/attn_scope/embd_st
 
 # Verification: formats, numerics, RoPE/K-shift, decode rollback, server policies
 
-Reference: /home/user/ref/llama.cpp @ 32da68d07 ("tests: make local consts static for MSVC").
+Reference: a llama.cpp checkout at commit 32da68d07 ("tests: make local consts static for MSVC").
 All paths relative to that tree. Verdicts are vs docs/plan.md.
 
 ---

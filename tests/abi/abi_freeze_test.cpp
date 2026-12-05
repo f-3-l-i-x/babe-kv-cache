@@ -11,9 +11,13 @@
 #include <gtest/gtest.h>
 
 #include <dlfcn.h>
+#include <elf.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <iterator>
 #include <span>
 #include <string>
 #include <vector>
@@ -67,6 +71,48 @@ void expect_compatible(std::span<const babe_kv_abi_row> live,
       EXPECT_EQ(l.value, f.value) << l.name;
     }
   }
+}
+
+// DT_SONAME of a 64-bit ELF shared library read from the file ("" if there is
+// none): the .dynamic section and the string table it links to.
+std::string elf64_soname(const char* path) {
+  std::ifstream in(path, std::ios::binary);
+  const std::vector<char> image{std::istreambuf_iterator<char>(in),
+                                std::istreambuf_iterator<char>()};
+  const auto read = [&image]<typename T>(T& out, uint64_t offset) {
+    if (offset > image.size() || image.size() - offset < sizeof(T)) {
+      return false;
+    }
+    std::memcpy(&out, image.data() + offset, sizeof(T));
+    return true;
+  };
+  Elf64_Ehdr eh{};
+  if (!read(eh, 0) || std::memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
+      eh.e_ident[EI_CLASS] != ELFCLASS64) {
+    return {};
+  }
+  for (uint64_t i = 0; i < eh.e_shnum; ++i) {
+    Elf64_Shdr dyn{};
+    if (!read(dyn, eh.e_shoff + (i * eh.e_shentsize)) || dyn.sh_type != SHT_DYNAMIC) {
+      continue;
+    }
+    Elf64_Shdr str{};
+    if (!read(str, eh.e_shoff + (uint64_t{dyn.sh_link} * eh.e_shentsize))) {
+      return {};
+    }
+    for (uint64_t off = 0; off + sizeof(Elf64_Dyn) <= dyn.sh_size; off += sizeof(Elf64_Dyn)) {
+      Elf64_Dyn d{};
+      if (!read(d, dyn.sh_offset + off) || d.d_tag == DT_NULL) {
+        break;
+      }
+      if (d.d_tag == DT_SONAME && d.d_un.d_val < str.sh_size &&
+          str.sh_offset + d.d_un.d_val < image.size()) {
+        const char* s = image.data() + str.sh_offset + d.d_un.d_val;
+        return {s, strnlen(s, image.size() - (str.sh_offset + d.d_un.d_val))};
+      }
+    }
+  }
+  return {};
 }
 
 TEST(AbiFreeze, FrozenHeadersAreAbi10) {
@@ -139,6 +185,17 @@ TEST(AbiFreeze, HostFacadeExportsEveryV10Function) {
   EXPECT_EQ(abi_version(), (static_cast<uint32_t>(value_of(live, BABE_KV_ABI_ROW_MAJOR)) << 16U) |
                                static_cast<uint32_t>(value_of(live, BABE_KV_ABI_ROW_MINOR)));
   // never unloaded: the facade library keeps process-wide state (log sink)
+}
+
+// The SONAME of the facade library follows the C ABI major, not the project
+// version: binaries linked against any 1.x library record
+// libbabe_kv_host.so.1 and keep starting with every later 1.x release.
+TEST(AbiFreeze, HostFacadeSonameFollowsTheAbiMajor) {
+  const auto live = rows_of(&babe_kv_abi_rows_c_live);
+  const std::string expected =
+      "libbabe_kv_host.so." + std::to_string(value_of(live, BABE_KV_ABI_ROW_MAJOR));
+  EXPECT_EQ(elf64_soname(BABE_KV_HOST_LIBRARY), expected);
+  EXPECT_EQ(std::string(BABE_KV_HOST_SONAME_FILE), expected);
 }
 
 }  // namespace

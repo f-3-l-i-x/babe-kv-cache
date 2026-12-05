@@ -13,6 +13,7 @@
 #include <babe_kv/rope_shift.hpp>
 #include <babe_kv/tensor.hpp>
 #include <babe_kv/types.hpp>
+#include <babe_kv/version.hpp>
 
 #include <cmath>
 #include <cstddef>
@@ -134,7 +135,8 @@ std::vector<babe_kv_pos> range(babe_kv_pos from, babe_kv_pos to) {
 }
 
 TEST(HostFacade, VersionsAndStatusNames) {
-  EXPECT_STREQ(babe_kv_version(), "0.1.0");
+  // the release literal is pinned once, in Version.ReleaseIs010
+  EXPECT_STREQ(babe_kv_version(), BABE_KV_VERSION_STRING);
   EXPECT_EQ(babe_kv_abi_version(), (uint32_t{BABE_KV_ABI_MAJOR} << 16U) | BABE_KV_ABI_MINOR);
   EXPECT_STREQ(babe_kv_status_name(BABE_KV_OK), "OK");
   EXPECT_STREQ(babe_kv_status_name(BABE_KV_E_NO_SLOT), "E_NO_SLOT");

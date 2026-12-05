@@ -46,7 +46,8 @@ babe_kv_add_test(babe_kv_abi_freeze_tests
 target_include_directories(babe_kv_abi_freeze_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_dependencies(babe_kv_abi_freeze_tests babe_kv_host)
 target_compile_definitions(babe_kv_abi_freeze_tests PRIVATE
-  BABE_KV_HOST_LIBRARY="$<TARGET_FILE:babe_kv_host>")
+  BABE_KV_HOST_LIBRARY="$<TARGET_FILE:babe_kv_host>"
+  BABE_KV_HOST_SONAME_FILE="$<TARGET_SONAME_FILE_NAME:babe_kv_host>")
 
 add_test(NAME AbiFreeze.FrozenFilesAreUnchanged
   COMMAND "${CMAKE_COMMAND}" -DDIR=${CMAKE_CURRENT_SOURCE_DIR}
