@@ -2,7 +2,9 @@
 // S-87): every allocation of an operation is failed in turn, and after each
 // failure the memory must be unchanged (V2, the strong guarantee) with every
 // invariant intact. Covers the sequence operations and the batch path of
-// kv_cache, the composite operations of memory_hybrid (seq_keep across
+// kv_cache, the apply() and prepare_apply() of kv_cache and memory_recurrent
+// (a retry after a failure must give the context views of a run without
+// one, S-89), the composite operations of memory_hybrid (seq_keep across
 // streams, the atomic checkpoint restore, the atomic apply() of both
 // children, S-79), the checkpoint restore and the apply() of kv_iswa and
 // batch_allocr::init. Every allocation of this executable goes through the
@@ -11,22 +13,28 @@
 
 #include <babe_kv/batch.hpp>
 #include <babe_kv/batch_allocr.hpp>
+#include <babe_kv/composite_memory.hpp>
+#include <babe_kv/dtype.hpp>
 #include <babe_kv/io.hpp>
 #include <babe_kv/kv_cache.hpp>
 #include <babe_kv/kv_cache_iswa.hpp>
 #include <babe_kv/memory.hpp>
 #include <babe_kv/memory_hybrid.hpp>
+#include <babe_kv/memory_recurrent.hpp>
 #include <babe_kv/model_spec.hpp>
 #include <babe_kv/params.hpp>
 #include <babe_kv/rope_shift.hpp>
+#include <babe_kv/tensor.hpp>
 #include <babe_kv/types.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <memory>
 #include <new>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,6 +43,7 @@
 #include "batch_builder.hpp"
 #include "hybrid_test_util.hpp"
 #include "kv_test_util.hpp"
+#include "recurrent_test_util.hpp"
 
 namespace babe::kv::test {
 namespace {
@@ -115,20 +124,155 @@ int64_t sweep(const std::string& what, const make_fn& make, const op_fn& op, boo
   return max_points;
 }
 
+// Upper bound on the layer ids of the specs of these tests.
+constexpr int32_t max_layers = 8;
+
+/// FNV-1a over the f32 elements of a view (any strides); other types are
+/// only described by their shape.
+uint64_t content_hash(const tensor_view& t) {
+  uint64_t h = 1469598103934665603ULL;
+  if (t.data == nullptr || t.type != dtype::f32) {
+    return h;
+  }
+  const auto* base = static_cast<const std::byte*>(t.data);
+  for (int64_t i3 = 0; i3 < t.ne[3]; ++i3) {
+    for (int64_t i2 = 0; i2 < t.ne[2]; ++i2) {
+      for (int64_t i1 = 0; i1 < t.ne[1]; ++i1) {
+        for (int64_t i0 = 0; i0 < t.ne[0]; ++i0) {
+          const size_t off = static_cast<size_t>(i0) * t.nb[0] + static_cast<size_t>(i1) * t.nb[1] +
+                             static_cast<size_t>(i2) * t.nb[2] + static_cast<size_t>(i3) * t.nb[3];
+          uint32_t bits = 0;
+          std::memcpy(&bits, base + off, sizeof(bits));
+          h = (h ^ bits) * 1099511628211ULL;
+        }
+      }
+    }
+  }
+  return h;
+}
+
+/// Shape, strides, offset from `origin` and content of a view.
+void describe(std::ostringstream& os, const tensor_view& t, const void* origin) {
+  if (t.data == nullptr) {
+    os << " null";
+    return;
+  }
+  os << " [" << t.ne[0] << ',' << t.ne[1] << ',' << t.ne[2] << ',' << t.ne[3] << "]/[" << t.nb[0]
+     << ',' << t.nb[1] << ',' << t.nb[2] << ',' << t.nb[3] << "]@"
+     << (origin != nullptr
+             ? static_cast<const std::byte*>(t.data) - static_cast<const std::byte*>(origin)
+             : 0)
+     << '#' << content_hash(t);
+}
+
+/// What an engine reads from the attention view of the current ubatch.
+void attn_views(std::ostringstream& os, const attn_context_i& a) {
+  os << "attn n_stream " << a.n_stream() << '\n';
+  for (uint32_t s = 0; s < a.n_stream(); ++s) {
+    os << " stream " << s << " tokens";
+    for (const uint32_t t : a.stream_tokens(s)) {
+      os << ' ' << t;
+    }
+    os << " slot";
+    for (const uint32_t i : a.slot_indices(s)) {
+      os << ' ' << i;
+    }
+    os << '\n';
+  }
+  for (int32_t il = 0; il < max_layers; ++il) {
+    if (!a.has_layer(il)) {
+      continue;
+    }
+    const uint32_t n_kv = a.get_n_kv(il);
+    os << " layer " << il << " n_kv " << n_kv << '\n';
+    const void* k0 = a.get_k(il, 0).data;
+    const void* v0 = a.get_v(il, 0).data;
+    for (uint32_t s = 0; s < a.n_stream(); ++s) {
+      os << "  k" << s;
+      describe(os, a.get_k(il, s), k0);
+      os << " v" << s;
+      describe(os, a.get_v(il, s), v0);
+      const size_t n_tok = a.stream_tokens(s).size();
+      std::vector<float> mask(n_tok * n_kv + 1, 1.0F);
+      os << " mask " << a.set_input_kq_mask(il, s, mask.data(), n_kv, mask_flags{});
+      os << '#'
+         << content_hash(tensor_view::contiguous(mask.data(), dtype::f32,
+                                                 {static_cast<int64_t>(mask.size()), 1, 1, 1}))
+         << '\n';
+    }
+  }
+}
+
+/// What an engine reads from the recurrent view of the current ubatch.
+void recr_views(std::ostringstream& os, const recr_context_i& r) {
+  os << "recr n_seqs " << r.n_seqs() << " cell/s_copy";
+  for (uint32_t i = 0; i <= r.n_seqs(); ++i) {  // one behind: -1
+    os << ' ' << r.cell(i) << '/' << r.s_copy(i);
+  }
+  os << '\n';
+  for (int32_t il = 0; il < max_layers; ++il) {
+    if (!r.has_layer(il)) {
+      continue;
+    }
+    os << " layer " << il << " r";
+    describe(os, r.get_r(il), nullptr);
+    os << " s";
+    describe(os, r.get_s(il), nullptr);
+    os << '\n';
+  }
+}
+
+/// Every view of the current ubatch of a batch context that an engine reads
+/// (S-89): the attention view (stream tokens, slot indices, n_kv, K/V views
+/// with their content, the KQ mask) and the recurrent view (cell, s_copy,
+/// r/s with their content), of the context and of every child of a
+/// composite context.
+std::string views_of(memory_context_i& ctx) {
+  std::ostringstream os;
+  if (const attn_context_i* a = ctx.attn(); a != nullptr) {
+    attn_views(os, *a);
+  }
+  if (const recr_context_i* r = ctx.recr(); r != nullptr) {
+    recr_views(os, *r);
+  }
+  if (const auto* cc = dynamic_cast<const composite_context*>(&ctx); cc != nullptr) {
+    for (size_t i = 0; i < cc->n_children(); ++i) {
+      os << "child " << i << '\n';
+      const memory_context_i* c = cc->child_context(i);
+      if (const auto* a = dynamic_cast<const attn_context_i*>(c); a != nullptr) {
+        attn_views(os, *a);
+      }
+      if (const auto* r = dynamic_cast<const recr_context_i*>(c); r != nullptr) {
+        recr_views(os, *r);
+      }
+    }
+  }
+  return os.str();
+}
+
+/// Where sweep_apply injects the failure.
+enum class fail_in {
+  apply,          // ctx.apply(), retried by ctx.apply()
+  prepare_apply,  // composable_i::prepare_apply(ctx), then prepared again and applied
+};
+
 /// For every ubatch u of the batch that `fill` builds and every allocation k
-/// of its apply(): a fresh memory, the ubatches before u applied, then
-/// apply() of u with the k-th allocation failing. The failed apply() must
-/// return false and leave the memory unchanged with every invariant intact
-/// (also the composite's: H1 of a hybrid); the retry of the same context
-/// must apply, and the rest of the batch must end where a run without a
-/// failure ends. Returns the number of failure points.
+/// of its apply() (or prepare_apply()): a fresh memory, the ubatches before
+/// u applied, then apply() (prepare_apply()) of u with the k-th allocation
+/// failing. The failure must leave the memory unchanged with every
+/// invariant intact (also the composite's: H1 of a hybrid); the retry of the
+/// same context must apply (after a failed prepare_apply(): prepare again,
+/// then apply without allocating), the views of the context must be those
+/// of a run without a failure (S-89), and the rest of the batch must end
+/// where a run without a failure ends, with the same views. Returns the
+/// number of failure points.
 int64_t sweep_apply(const std::string& what, const make_fn& make,
                     const std::function<void(batch_builder&)>& fill, uint32_t n_seq_max,
-                    uint32_t n_ubatch) {
+                    uint32_t n_ubatch, fail_in where = fail_in::apply) {
   batch_builder b;
   fill(b);
   uint64_t expected = 0;
-  size_t n_ub = 0;
+  std::vector<std::string> expected_views;  // per ubatch, after its apply()
   {
     const std::unique_ptr<memory_i> m = make();
     batch_allocr balloc;
@@ -137,14 +281,20 @@ int64_t sweep_apply(const std::string& what, const make_fn& make,
     EXPECT_EQ(ctx->get_status(), memory_status::success) << what;
     do {
       EXPECT_TRUE(ctx->apply()) << what;
-      ++n_ub;
+      expected_views.push_back(views_of(*ctx));
     } while (ctx->next());
     expected = m->state_digest();
   }
+  const size_t n_ub = expected_views.size();
   int64_t points = 0;
   for (size_t u = 0; u < n_ub; ++u) {
     for (int64_t k = 0; k < max_points; ++k) {
       const std::unique_ptr<memory_i> m = make();
+      auto* comp = dynamic_cast<detail::composable_i*>(m.get());
+      if (comp == nullptr) {
+        ADD_FAILURE() << what << ": not composable";
+        return points;
+      }
       batch_allocr balloc;
       balloc.init(b.view(), m.get(), n_seq_max, false);
       memory_context_ptr ctx = m->init_batch(balloc, n_ubatch, false);
@@ -158,26 +308,55 @@ int64_t sweep_apply(const std::string& what, const make_fn& make,
       }
       const uint64_t before = m->state_digest();
       bool ok = false;
+      bool threw = false;
       bool fired = false;
       {
         const alloc_failure_scope scope(k);
-        ok = ctx->apply();
+        if (where == fail_in::apply) {
+          ok = ctx->apply();
+        } else {
+          try {
+            ok = comp->prepare_apply(*ctx);
+          } catch (const std::bad_alloc&) {
+            threw = true;
+          }
+        }
         fired = scope.fired();
       }
-      const std::string at =
-          what + ", ubatch " + std::to_string(u) + ", failed allocation #" + std::to_string(k);
+      const std::string at = what + (where == fail_in::apply ? "" : ", prepare_apply") +
+                             ", ubatch " + std::to_string(u) + ", failed allocation #" +
+                             std::to_string(k);
       if (!fired) {
         EXPECT_TRUE(ok) << at;
         points += k;
         break;
       }
-      EXPECT_FALSE(ok) << at;
+      if (where == fail_in::apply) {
+        EXPECT_FALSE(ok) << at;
+      } else {
+        EXPECT_TRUE(threw) << at;
+      }
       EXPECT_EQ(m->state_digest(), before) << at << " changed the memory";
       EXPECT_EQ(invariants_of(*m), "") << at;
-      // nothing changed: the same context applies on a retry
-      EXPECT_TRUE(ctx->apply()) << at;
-      while (ctx->next()) {
+      if (where == fail_in::apply) {
+        // nothing changed: the same context applies on a retry
         EXPECT_TRUE(ctx->apply()) << at;
+      } else {
+        // a preparation after a failed one is complete: apply() does not
+        // allocate any more
+        EXPECT_TRUE(comp->prepare_apply(*ctx)) << at;
+        bool retry_fired = false;
+        {
+          const alloc_failure_scope scope(0);
+          EXPECT_TRUE(ctx->apply()) << at;
+          retry_fired = scope.fired();
+        }
+        EXPECT_FALSE(retry_fired) << at << ": the prepared apply() allocated";
+      }
+      EXPECT_EQ(views_of(*ctx), expected_views[u]) << at << ": views after the retry";
+      for (size_t v = u + 1; ctx->next(); ++v) {
+        EXPECT_TRUE(ctx->apply()) << at;
+        EXPECT_EQ(views_of(*ctx), v < n_ub ? expected_views[v] : std::string()) << at;
       }
       EXPECT_EQ(m->state_digest(), expected) << at;
       EXPECT_EQ(invariants_of(*m), "") << at;
@@ -315,6 +494,73 @@ TEST(OomKvCache, FailedApplyChangesNothingAndCanBeRetried) {  // S-87
   }
 }
 
+TEST(OomKvCache, FailedApplyOrPreparationIsRetriedWithTheSameViews) {  // S-87, S-89
+  // every allocation of apply() and of prepare_apply() of every ubatch: the
+  // retry gives the slot, the stream maps, n_kv and the K/V views of a run
+  // without a failure
+  for (const fail_in where : {fail_in::apply, fail_in::prepare_apply}) {
+    for (const bool unified : {true, false}) {
+      sweep_apply(
+          unified ? "kv_cache (unified)" : "kv_cache (streams)",
+          [unified]() -> std::unique_ptr<memory_i> { return make_kv(unified); },
+          [](batch_builder& b) { b.add_run(0, 9, 3).add_run(2, 7, 2, true); }, 3, 2, where);
+    }
+    sweep_apply(
+        "kv_cache (reuse of masked cells)",
+        []() -> std::unique_ptr<memory_i> { return make_swa_kv(); },
+        [](batch_builder& b) { b.add_run(0, 2, 3, true); }, 2, 2, where);
+  }
+}
+
+// --- memory_recurrent -------------------------------------------------------------
+
+/// Sequences 2 / 0 / 1 with 3 / 4 / 2 tokens (cells 0 / 1 / 2, recr_engine
+/// data); with `drop`, sequence 2 is removed again, so that the next ubatch
+/// of sequences 0 and 1 moves their states (reorder).
+std::unique_ptr<memory_recurrent> make_recr(bool drop) {
+  auto m = std::make_unique<memory_recurrent>(recr_spec(), recr_params(3));
+  recr_engine e(*m);
+  for (const auto& [s, n] : {std::pair<seq_id_t, uint32_t>{2, 3}, {0, 4}, {1, 2}}) {
+    batch_builder b;
+    b.add_run(s, 0, n, true);
+    EXPECT_EQ(e.decode(b), memory_status::success);
+  }
+  if (drop) {
+    EXPECT_TRUE(m->seq_rm(2, -1, -1));
+  }
+  return m;
+}
+
+TEST(OomRecurrent, FailedApplyOrPreparationIsRetriedWithTheSameViews) {  // S-64, S-89
+  // every allocation of apply() and of prepare_apply() of every ubatch: the
+  // memory is unchanged, and the retry gives the cells, the sources and the
+  // state rows of a run without a failure (before the fix, a failure after
+  // the plan was made left it marked ready without the views: the retry
+  // reported cell() == -1)
+  for (const fail_in where : {fail_in::apply, fail_in::prepare_apply}) {
+    sweep_apply(
+        "recurrent (new sequences)",
+        []() -> std::unique_ptr<memory_i> {
+          return std::make_unique<memory_recurrent>(recr_spec(), recr_params(2));
+        },
+        [](batch_builder& b) { b.add_run(0, 0, 2).add_run(1, 0, 2, true); }, 2, 16, where);
+    for (const bool drop : {false, true}) {
+      sweep_apply(
+          drop ? "recurrent (reorder)" : "recurrent (continued)",
+          [drop]() -> std::unique_ptr<memory_i> { return make_recr(drop); },
+          [](batch_builder& b) { b.add_run(0, 4, 2).add_run(1, 2, 2, true); }, 3, 2, where);
+    }
+    sweep_apply(
+        "recurrent (copy-on-write)",
+        []() -> std::unique_ptr<memory_i> {
+          std::unique_ptr<memory_recurrent> m = make_recr(true);
+          m->seq_cp(0, 2, -1, -1);
+          return m;
+        },
+        [](batch_builder& b) { b.add_run(0, 4, 2).add_run(2, 4, 2, true); }, 3, 2, where);
+  }
+}
+
 // --- memory_hybrid --------------------------------------------------------------
 
 /// Sequences 0 / 1 / 2 with 9 / 5 / 7 tokens (hyb_engine data).
@@ -383,15 +629,34 @@ TEST(OomHybrid, StateReadsAreAtomic) {  // S-78, plan section 9
 TEST(OomHybrid, FailedApplyChangesNothingAndCanBeRetried) {  // S-79, S-87
   // both children reserve what their apply allocates before the first one
   // applies: a failed allocation changes neither child, H1 holds and the
-  // same context applies on a retry
-  for (const uint32_t window : {0u, 4u}) {
-    for (const bool unified : {true, false}) {
-      const std::string what =
-          "hybrid (window " + std::to_string(window) + (unified ? ", unified)" : ", streams)");
-      sweep_apply(
-          what, [=]() -> std::unique_ptr<memory_i> { return make_hyb(window, unified); },
-          [](batch_builder& b) { b.add_run(0, 9, 3).add_run(2, 7, 2, true); }, 3, 2);
+  // same context applies on a retry, with the views of both children of a
+  // run without a failure (S-89); also when the preparation itself fails
+  for (const fail_in where : {fail_in::apply, fail_in::prepare_apply}) {
+    for (const uint32_t window : {0u, 4u}) {
+      for (const bool unified : {true, false}) {
+        const std::string what =
+            "hybrid (window " + std::to_string(window) + (unified ? ", unified)" : ", streams)");
+        sweep_apply(
+            what, [=]() -> std::unique_ptr<memory_i> { return make_hyb(window, unified); },
+            [](batch_builder& b) { b.add_run(0, 9, 3).add_run(2, 7, 2, true); }, 3, 2, where);
+        // sequence 1 is gone: the recurrent child moves the state of
+        // sequence 2 next to that of sequence 0 (reorder)
+        sweep_apply(
+            what + " reorder",
+            [=]() -> std::unique_ptr<memory_i> {
+              std::unique_ptr<memory_hybrid> m = make_hyb(window, unified);
+              EXPECT_TRUE(m->seq_rm(1, -1, -1));
+              return m;
+            },
+            [](batch_builder& b) { b.add_run(0, 9, 2).add_run(2, 7, 2, true); }, 3, 2, where);
+      }
     }
+    sweep_apply(
+        "hybrid (new sequences)",
+        []() -> std::unique_ptr<memory_i> {
+          return std::make_unique<memory_hybrid>(hyb_spec(0), hyb_params(32, 2, false));
+        },
+        [](batch_builder& b) { b.add_run(0, 0, 2).add_run(1, 0, 2, true); }, 2, 16, where);
   }
 }
 
@@ -518,22 +783,26 @@ TEST(OomIswa, FailedApplyChangesNothingAndCanBeRetried) {  // S-79, S-87
   spec.layers[1].kind = layer_kind::attn_swa;
   spec.swa = swa_type::standard;
   spec.n_swa = 4;
-  for (const bool unified : {true, false}) {
-    memory_params p = small_params(64, 3, unified);
-    p.n_ubatch = 4;
-    sweep_apply(
-        unified ? "kv_iswa (unified)" : "kv_iswa (streams)",
-        [=]() -> std::unique_ptr<memory_i> {
-          auto m = std::make_unique<kv_cache_iswa>(spec, p);
-          run(*m, 3, 4, 0, 0, 9);
-          run(*m, 3, 4, 1, 0, 5);
-          run(*m, 3, 4, 2, 0, 7);
-          // the SWA child already reuses masked cells
-          EXPECT_LT(m->get_swa()->get_breakdown().cells_used,
-                    m->get_base()->get_breakdown().cells_used);
-          return m;
-        },
-        [](batch_builder& b) { b.add_run(0, 9, 3).add_run(2, 7, 2, true); }, 3, 2);
+  // (the views of both children after the retry are those of a run without
+  // a failure, S-89; also when the preparation itself fails)
+  for (const fail_in where : {fail_in::apply, fail_in::prepare_apply}) {
+    for (const bool unified : {true, false}) {
+      memory_params p = small_params(64, 3, unified);
+      p.n_ubatch = 4;
+      sweep_apply(
+          unified ? "kv_iswa (unified)" : "kv_iswa (streams)",
+          [=]() -> std::unique_ptr<memory_i> {
+            auto m = std::make_unique<kv_cache_iswa>(spec, p);
+            run(*m, 3, 4, 0, 0, 9);
+            run(*m, 3, 4, 1, 0, 5);
+            run(*m, 3, 4, 2, 0, 7);
+            // the SWA child already reuses masked cells
+            EXPECT_LT(m->get_swa()->get_breakdown().cells_used,
+                      m->get_base()->get_breakdown().cells_used);
+            return m;
+          },
+          [](batch_builder& b) { b.add_run(0, 9, 3).add_run(2, 7, 2, true); }, 3, 2, where);
+    }
   }
 }
 

@@ -172,7 +172,8 @@ class BABE_KV_EXPORT memory_recurrent final : public memory_i, public detail::co
   /// llama_memory_recurrent::find_slot on the metadata (B4); the row moves of
   /// the slot are made by apply_ubatch. false (metadata possibly changed;
   /// prepare and apply_ubatch restore it) if there is no empty cell for a
-  /// copy-on-write.
+  /// copy-on-write. A mutating call: advances the generation, so that the
+  /// contexts and plans made before are refused (L1, S-89).
   bool find_slot(const ubatch& ub, slot_info* slot = nullptr);
   /// find_slot plus the data moves of the slot (reorder, copy-on-write,
   /// zeroing). Throws (and changes nothing) if the ubatch does not fit or
@@ -246,6 +247,9 @@ class BABE_KV_EXPORT memory_recurrent final : public memory_i, public detail::co
   void drop_seq(seq_id_t seq) noexcept;  // erases seq from its tail cell
   void free_cell(uint32_t i) noexcept;   // an emptied cell
   void move_head_back(uint32_t new_head) noexcept;
+  // find_slot without advancing the generation: for the callers that
+  // restore the metadata afterwards (prepare, plan_ubatch, state staging)
+  bool find_slot_impl(const ubatch& ub, slot_info* slot);
   memory_context_ptr make_batch_context(std::span<const ubatch> ubatches,
                                         batch_allocr::epoch_token epoch);
 
@@ -313,7 +317,8 @@ class BABE_KV_EXPORT memory_recurrent_context final : public memory_context_i,
   /// scratch rows of its moves) and sizes the context's own views, so that
   /// apply() cannot fail on an allocation afterwards; changes nothing in the
   /// memory. false (nothing planned) if apply() would return false (not a
-  /// batch context, stale, applied); throws on an allocation failure.
+  /// batch context, stale, applied); throws on an allocation failure and
+  /// then leaves nothing prepared (the next attempt plans again, S-89).
   [[nodiscard]] bool prepare_apply();
   /// The memory of the context (nullptr for a context without one).
   [[nodiscard]] const memory_recurrent* owner() const noexcept { return mem_; }

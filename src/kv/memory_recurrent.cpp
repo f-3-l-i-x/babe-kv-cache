@@ -407,6 +407,11 @@ void memory_recurrent::move_head_back(uint32_t new_head) noexcept {
 }
 
 bool memory_recurrent::find_slot(const ubatch& ub, slot_info* slot) {
+  ++gen_;  // before: the metadata may change also if the search throws
+  return find_slot_impl(ub, slot);
+}
+
+bool memory_recurrent::find_slot_impl(const ubatch& ub, slot_info* slot) {
   const uint32_t n_seq_tokens = ub.n_seq_tokens;
   const uint32_t n_seqs = ub.n_seqs;
   if (n_seqs == 0 || n_seq_tokens == 0 || !ub.equal_seqs) {
@@ -553,7 +558,7 @@ bool memory_recurrent::prepare(std::span<const ubatch> ubatches) {
   bool ok = true;
   try {
     for (const ubatch& ub : ubatches) {
-      if (!find_slot(ub)) {
+      if (!find_slot_impl(ub, nullptr)) {
         ok = false;
         break;
       }
@@ -584,7 +589,7 @@ void memory_recurrent::plan_ubatch(const ubatch& ub, ubatch_plan& plan) {
   };
   bool fits = false;
   try {
-    fits = find_slot(ub, &plan.slot);
+    fits = find_slot_impl(ub, &plan.slot);
   } catch (...) {
     restore();
     throw;
@@ -1103,7 +1108,7 @@ std::unique_ptr<detail::state_stage> memory_recurrent::stage_state_read(io_read_
       ub.n_seq_id = n_seq_id;
       ub.seq_id = seq_ids;
       ub.seq_id_unq = unq;
-      if (!find_slot(ub)) {
+      if (!find_slot_impl(ub, nullptr)) {
         state_fail(errc::no_slot, "no free cell for the state");  // unreachable
       }
       st->idxs.push_back(static_cast<uint32_t>(cells_[static_cast<size_t>(seq)].tail));
@@ -1329,12 +1334,17 @@ bool memory_recurrent_context::prepare_apply() {
   if (plan_.ready && plan_i_ == i_cur_ && plan_.gen == mem_->generation()) {
     return true;
   }
+  // The plan counts as made for this ubatch only once every allocation of
+  // the preparation succeeded: a preparation that throws half-way (here or
+  // in plan_ubatch) leaves no ready plan behind, so the next attempt plans
+  // again instead of applying a plan without its views (S-89).
+  plan_.ready = false;
   const ubatch& ub = ubatches_[i_cur_];
-  mem_->plan_ubatch(ub, plan_);
-  plan_i_ = i_cur_;
-  // the views of the ubatch, from the metadata after the slot
+  // the views of the ubatch first (the plan cannot be ready without them),
+  // filled from the metadata after the slot below without allocating
   next_cells_.assign(ub.n_seqs_unq, -1);
   next_copies_.assign(ub.n_seqs_unq, -1);
+  mem_->plan_ubatch(ub, plan_);  // sets plan_.ready last
   const memory_recurrent::slot_info& slot = plan_.slot;
   for (uint32_t k = 0; k < ub.n_seqs_unq && k < ub.seq_id_unq.size(); ++k) {
     const seq_id_t q = ub.seq_id_unq[k];
@@ -1348,6 +1358,7 @@ bool memory_recurrent_context::prepare_apply() {
       next_copies_[k] = slot.src0[static_cast<size_t>(c) - slot.head];
     }
   }
+  plan_i_ = i_cur_;
   return true;
 }
 

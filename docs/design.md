@@ -773,7 +773,7 @@ expectations: `semantics.md` S-82 to S-86.
 ### Implementation notes M10 (second review)
 
 Follow-up of the review of "M10: apply review fixes". Semantics: S-24,
-S-79, S-87, S-88.
+S-79, S-87, S-88, S-89.
 
 - **Atomic composite `apply()`.** `detail::composable_i::prepare_apply(ctx)`
   is the context-level counterpart of `prepare_seq_op`: the memory reserves
@@ -792,6 +792,13 @@ S-79, S-87, S-88.
   as before. `kv_cache_context::next()` no longer allocates (the stream maps
   are sized in the constructor), so `next()` of a composite cannot leave
   its children at different ubatches.
+- **Retry-safe preparations (S-89).** A kept preparation is a cache of
+  work on one state for one ubatch: `memory_recurrent_context` clears the
+  readiness of its plan before it prepares, allocates the views first and
+  takes the plan as ready (with the ubatch index) only once everything was
+  allocated; the readiness is checked against the ubatch index and the
+  generation. The `kv_cache_context` reservation has no flag (it counts
+  its nodes). `memory_recurrent::find_slot` advances the generation.
 - **Dry run.** `kv_cache::prepare()` places every ubatch but the last one
   and undoes the placements. The undo log is per cell: before a placement
   it records the state of every slot cell and, if the slot reuses occupied

@@ -870,6 +870,32 @@ TEST(RecurrentContext, ApplyEndsOtherContexts) {
   m.check_invariants();
 }
 
+// L1, S-89: find_slot changes the metadata, so it ends the contexts and the
+// plans made before; a prepared context does not apply its plan over the
+// changed metadata.
+TEST(RecurrentContext, FindSlotEndsPreparedContexts) {
+  memory_recurrent m(recr_spec(), recr_params(2));
+  batch_builder b;
+  b.add(0, {0}).add(0, {1}, true);
+  batch_allocr balloc;
+  balloc.init(b.view(), &m, 2, false);
+  memory_context_ptr ctx = m.init_batch(balloc, 16, false);
+  ASSERT_EQ(ctx->get_status(), memory_status::success);
+  ASSERT_TRUE(m.prepare_apply(*ctx));
+  const uint64_t gen = m.generation();
+  ubatch only0 = ctx->get_ubatch();  // the first sequence alone
+  only0.n_tokens = 1;
+  only0.n_seqs = 1;
+  only0.n_seqs_unq = 1;
+  ASSERT_TRUE(m.find_slot(only0));
+  EXPECT_NE(m.generation(), gen);
+  EXPECT_EQ(m.tail(0), 0);
+  EXPECT_FALSE(ctx->apply());  // stale: the plan of both sequences is not applied
+  EXPECT_FALSE(m.prepare_apply(*ctx));
+  EXPECT_EQ(m.tail(1), -1);
+  EXPECT_EQ(m.get_used(), 1u);
+}
+
 // L2: the views of an applied context end when its allocator is
 // re-initialised.
 TEST(RecurrentContext, ViewsEndWithTheAllocator) {
