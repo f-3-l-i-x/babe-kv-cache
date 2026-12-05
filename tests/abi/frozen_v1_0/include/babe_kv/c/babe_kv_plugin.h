@@ -1,6 +1,9 @@
-/* FROZEN COPY of the C ABI v1.0 header (PL-04, docs/abi.md "Versioning").
- * Never edit: plugins built against it must keep loading in every 1.x host.
- * The original evolves in include/babe_kv/c/. */
+/* FROZEN COPY of the babe_kv C ABI 1.0 header (docs/abi.md, "ABI 1.0 freeze
+ * and evolution"). Never edit: plugins and hosts built against it must keep
+ * working with every 1.x library. tests/abi checks that the live header
+ * (include/babe_kv/c/) keeps every layout, constant and signature of this
+ * copy, and that this copy is unchanged (AbiFreeze.FrozenFilesAreUnchanged).
+ */
 /* babe_kv_plugin.h: plugin ABI v1 of babe_kv (C11), docs/abi.md and
  * docs/plan.md 11.2-11.4.
  *
@@ -82,7 +85,9 @@ typedef struct babe_kv_memory_vtbl {
   babe_kv_status (*init_update)(babe_kv_memory* m, const babe_kv_shift_cb* shift, uint32_t optimize,
                                 babe_kv_mctx** out, babe_kv_error* err);
   uint32_t (*get_can_shift)(const babe_kv_memory* m);
-  /* BABE_KV_CAP_STATE_IO (both); seq -1 = all, flags BABE_KV_STATE_* */
+  /* BABE_KV_CAP_STATE_IO (both); seq -1 = all, flags BABE_KV_STATE_*.
+   * state_read is atomic: read everything, announce the commit point
+   * (io->read(io->user, NULL, 0)), then change the memory. */
   babe_kv_status (*state_write)(const babe_kv_memory* m, const babe_kv_io* io, babe_kv_seq_id seq,
                                 uint32_t flags, babe_kv_error* err);
   babe_kv_status (*state_read)(babe_kv_memory* m, const babe_kv_io* io, babe_kv_seq_id seq,

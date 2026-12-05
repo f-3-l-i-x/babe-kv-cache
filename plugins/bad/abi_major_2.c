@@ -4,7 +4,7 @@
 
 static const babe_kv_plugin bad_descriptor = {
     .struct_size = (uint32_t)sizeof(babe_kv_plugin),
-    .abi_major = 2,
+    .abi_major = BABE_KV_ABI_MAJOR + 1, /* the next major (ABI 1.0 frozen: 2) */
     .abi_minor = 0,
     .name = "babe_test.abi_major_2",
     .version = "2.0.0",

@@ -14,7 +14,7 @@
 #   babe_kv_bad_throws             PL-08  SDK plugin whose operations throw
 #   babe_kv_bad_raw_throw          PL-08  non-SDK plugin: exception escapes / abort()
 #   babe_kv_test_host_cb           PL-15  calls every host callback
-#   babe_kv_test_frozen_v1_0       PL-04  c_minimal_kv against the frozen v1.0 headers
+#   babe_kv_test_frozen_v1_0       PL-04  c_minimal_kv against the frozen ABI 1.0 headers
 #   babe_kv_test_future_v1_1       PL-16  plugin of a hypothetical ABI 1.1
 #
 # The C plugins include plugins/c_minimal_kv/c_minimal_kv_impl.h. Warnings
@@ -64,16 +64,17 @@ target_include_directories(babe_kv_bad_raw_throw PRIVATE "${BABE_KV_CMK_DIR}")
 babe_kv_add_plugin(babe_kv_test_host_cb SOURCES host_cb.cpp)
 babe_kv_set_warnings(babe_kv_test_host_cb)
 
-# PL-04: c_minimal_kv compiled against the frozen copy of the v1.0 headers
-# (found before the current ones) under another name; the layout freeze of
-# tests/plugin/abi_layout.h is checked against the frozen copy as well.
+# PL-04: c_minimal_kv compiled against the frozen copy of the ABI 1.0
+# headers (tests/abi/frozen_v1_0, found before the current ones) under
+# another name; the freeze table tests/abi/abi_v1_0.def is checked against
+# the frozen copy as well (frozen_v1_0/layout_check.c).
 babe_kv_add_plugin(babe_kv_test_frozen_v1_0 C_ONLY SOURCES
   "${BABE_KV_CMK_DIR}/c_minimal_kv.c" frozen_v1_0/layout_check.c)
 babe_kv_set_warnings(babe_kv_test_frozen_v1_0)
 target_include_directories(babe_kv_test_frozen_v1_0 BEFORE PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/frozen_v1_0/include")
+  "${PROJECT_SOURCE_DIR}/tests/abi/frozen_v1_0/include")
 target_include_directories(babe_kv_test_frozen_v1_0 PRIVATE
-  "${BABE_KV_CMK_DIR}" "${PROJECT_SOURCE_DIR}/tests/plugin")
+  "${BABE_KV_CMK_DIR}" "${PROJECT_SOURCE_DIR}/tests/abi")
 target_compile_definitions(babe_kv_test_frozen_v1_0 PRIVATE
   "CMK_NAME=\"babe_test.frozen_v1_0\""
   "CMK_DESCRIPTION=\"c_minimal_kv built against the frozen ABI 1.0 headers\"")

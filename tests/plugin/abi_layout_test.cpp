@@ -1,6 +1,7 @@
-// PL-14 in C++: the frozen layout of the C ABI v1 (abi_layout.h) as
-// static_asserts, and the C compiler's view (abi_layout_c.c) compared at run
-// time.
+// PL-14 in C++: the frozen layout of the C ABI v1 (tests/abi/abi_v1_0.def:
+// sizes, offsets, standard layout) as static_asserts, and the C compiler's
+// view (abi_layout_c.c) compared at run time. tests/abi checks every row of
+// the freeze, also against the frozen copies of the headers.
 #include <gtest/gtest.h>
 
 #include <babe_kv/c/babe_kv_plugin.h>
@@ -12,15 +13,21 @@
 #include <type_traits>
 #include <vector>
 
-#define BABE_KV_LAYOUT(type, size)                                 \
-  static_assert(sizeof(type) == (size), "size of " #type);         \
-  static_assert(std::is_standard_layout_v<type>, #type " layout"); \
+#define BABE_KV_ABI_TYPEDEF(name, type)
+#define BABE_KV_ABI_STRUCT(type, size, align)                                             \
+  static_assert(BABE_KV_ABI_MINOR == 0 ? sizeof(type) == (size) : sizeof(type) >= (size), \
+                "size of " #type);                                                        \
+  static_assert(std::is_standard_layout_v<type>, #type " layout");                        \
   static_assert(std::is_trivially_copyable_v<type>, #type " copy");
-#define BABE_KV_OFFSET(type, field, off) \
+#define BABE_KV_ABI_FIELD(type, field, off, size, field_type) \
   static_assert(offsetof(type, field) == (off), "offset of " #type "." #field);
-#include "abi_layout.h"
-#undef BABE_KV_LAYOUT
-#undef BABE_KV_OFFSET
+#define BABE_KV_ABI_CONST(name, value)
+#define BABE_KV_ABI_VERSION(major, minor)
+#define BABE_KV_ABI_STRING(name, value)
+#define BABE_KV_ABI_FUNC(name, type)
+#include "abi_v1_0.def"
+#undef BABE_KV_ABI_STRUCT
+#undef BABE_KV_ABI_FIELD
 
 extern "C" size_t babe_kv_layout_c_size(int i);
 
@@ -50,11 +57,11 @@ static_assert(BABE_KV_MAX_SEQ == max_seq);
 
 TEST(AbiLayout, CAndCppAgree) {
   const std::vector<size_t> cpp = {
-#define BABE_KV_LAYOUT(type, size) sizeof(type),
-#define BABE_KV_OFFSET(type, field, off)
-#include "abi_layout.h"
-#undef BABE_KV_LAYOUT
-#undef BABE_KV_OFFSET
+#define BABE_KV_ABI_STRUCT(type, size, align) sizeof(type),
+#define BABE_KV_ABI_FIELD(type, field, off, size, field_type)
+#include "abi_v1_0.def"
+#undef BABE_KV_ABI_STRUCT
+#undef BABE_KV_ABI_FIELD
   };
   for (size_t i = 0; i < cpp.size(); ++i) {
     EXPECT_EQ(babe_kv_layout_c_size(static_cast<int>(i)), cpp[i]) << "struct #" << i;

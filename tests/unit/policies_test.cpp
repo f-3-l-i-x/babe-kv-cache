@@ -421,6 +421,21 @@ TEST(PromptCacheReuseChunks, SkippedWithoutShiftOrBelowTheThreshold) {
 // ---------------------------------------------------------------------------
 // checkpoint_store
 
+// The defaults are the plan's (10.2), not llama-server's 32 checkpoints with
+// a spacing of 8192 (llama-verification.md part 3, item 9; semantics.md
+// S-91); the server-like tests pass the server's values explicitly.
+TEST(CheckpointStore, DefaultsAreThePlansNotTheServers) {
+  const pol::checkpoint_store store;
+  EXPECT_EQ(store.max_per_seq(), 8u);
+  EXPECT_EQ(store.min_interval_tokens(), 512u);
+  const pol::checkpoint_store server(32, 8192);
+  EXPECT_EQ(server.max_per_seq(), 32u);
+  EXPECT_EQ(server.min_interval_tokens(), 8192u);
+  // memory_params defaults to one stream per sequence like llama_context
+  // (llama-server: a unified stream with its automatic n_parallel)
+  EXPECT_FALSE(memory_params{}.unified);
+}
+
 TEST(CheckpointStore, SpacingEvictionAndReplacement) {
   kv_cache kv(small_spec(), small_params(64));
   batch_allocr balloc;

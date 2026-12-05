@@ -3,7 +3,7 @@
 Only what the Python tests need. The library is libbabe_kv_host.so, whose
 path comes from the environment variable BABE_KV_HOST_LIB (set by CTest).
 The struct layouts mirror the C headers (LP64); test_layout.py checks the
-sizes against the frozen values of tests/plugin/abi_layout.h.
+sizes against the frozen values of tests/abi/abi_v1_0.def and host_v1_0.def.
 """
 
 import ctypes

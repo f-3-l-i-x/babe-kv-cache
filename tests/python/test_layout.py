@@ -1,5 +1,5 @@
-"""The ctypes mirrors have the frozen sizes of the C ABI v1 (abi_layout.h)
-and of the facade structs (host_facade_c.c)."""
+"""The ctypes mirrors have the frozen sizes of the C ABI 1.0 (tests/abi/abi_v1_0.def)
+and of the facade structs (tests/abi/host_v1_0.def)."""
 
 import ctypes
 

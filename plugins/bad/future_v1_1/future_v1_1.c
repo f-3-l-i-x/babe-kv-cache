@@ -11,6 +11,14 @@
 
 #define FUTURE_CAP_NEW (UINT64_C(1) << 40)
 
+/* The plugin is always one minor version ahead of the headers it is built
+ * with (ABI 1.0 frozen in M11: 1.1), so PL-16 keeps testing a future minor
+ * after the host's minor grows; the new capability bit is one no 1.x minor
+ * has defined yet. */
+#define FUTURE_ABI_MINOR (BABE_KV_ABI_MINOR + 1)
+_Static_assert(BABE_KV_ABI_MAJOR == 1, "PL-16 tests a future minor of major 1");
+_Static_assert((FUTURE_CAP_NEW & BABE_KV_CAP_ALL_V1_0) == 0, "capability bit unknown to 1.0");
+
 /* babe_kv_host_api of ABI 1.1: one appended service */
 typedef struct future_host_api {
   babe_kv_host_api v1_0;
@@ -92,7 +100,7 @@ static const future_plugin future_descriptor = {
         {
             .struct_size = (uint32_t)sizeof(future_plugin),
             .abi_major = BABE_KV_ABI_MAJOR,
-            .abi_minor = 1,
+            .abi_minor = FUTURE_ABI_MINOR,
             .name = "babe_test.future_v1_1",
             .version = "1.1.0",
             .description = "c_minimal_kv built for a hypothetical ABI 1.1",

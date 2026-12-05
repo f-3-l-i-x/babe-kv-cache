@@ -141,9 +141,15 @@ jobs:
           name: coverage-report
           path: coverage/
 
-  # PL-04 / PL-14 / PL-16: plugins built against the frozen v1.0 headers and
-  # for a future 1.1 load into this host; every plugin exports only its entry
-  # (nm -D); the negative plugins are rejected with their reasons.
+  # ABI 1.0 freeze (docs/abi.md "ABI 1.0 freeze and evolution"): the live C
+  # headers keep every layout, constant and signature of the frozen copies in
+  # tests/abi/frozen_v1_0 (static_asserts in C11 and C++, so a drift already
+  # fails the build of every job; AbiFreeze.* compares the C and C++ views at
+  # run time, checks the exports of libbabe_kv_host.so and that the frozen
+  # files are unchanged). PL-04 / PL-14 / PL-16: plugins built against the
+  # frozen 1.0 headers and for a future minor load into this host; every
+  # plugin exports only its entry (nm -D); the negative plugins are rejected
+  # with their reasons.
   abi:
     runs-on: ubuntu-24.04
     env:
@@ -159,10 +165,10 @@ jobs:
         run: cmake --preset dev-debug
       - name: Build
         run: cmake --build --preset dev-debug
-      - name: ABI tests (frozen v1.0, future v1.1, negative plugins, exports)
+      - name: ABI tests (1.0 freeze, frozen v1.0, future v1.1, negative plugins, exports)
         run: |
           ctest --test-dir build/dev-debug --output-on-failure \
-            -R 'AbiLayout|AbiVersions|BadPlugins|CabiDescriptor|PluginExports|CMinimalKv|RawThrow'
+            -R 'AbiFreeze|AbiLayout|AbiVersions|BadPlugins|CabiDescriptor|PluginExports|CMinimalKv|RawThrow'
       - name: Conformance of the plugins (tool)
         run: |
           build/dev-debug/tools/babe-kv-conformance -v \

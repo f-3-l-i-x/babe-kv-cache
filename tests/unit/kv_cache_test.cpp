@@ -1246,6 +1246,31 @@ TEST(KvCacheMask, SwaWindowInMask) {
   EXPECT_EQ(m, want);
 }
 
+// The window applies independently of causal masking, as in llama.cpp's
+// set_input_kq_mask (llama-verification.md part 1, 3.14). llama.cpp's
+// non-causal LLAMA_NON_CAUSAL_TYPE_SWA_FULL exception (cells of the ubatch's
+// sequence from its first position on stay visible) is not modelled
+// (semantics.md S-91): a symmetric window sees both directions, a standard
+// one only cells less than n_swa before the token, also without causality.
+TEST(KvCacheMask, NonCausalMaskKeepsTheWindow) {
+  kv_cache kv(swa_spec(swa_type::symmetric, 2), small_params(16));
+  mask_fixture mf(kv);
+  batch_builder b;
+  b.add_run(0, 0, 4, true);
+  attn_context_i* a = mf.start(b.view());
+  // symmetric, n_swa 2: |p_token - p_cell| <= 1 is visible
+  const std::vector<float> want{0,       0, neg_inf, neg_inf, 0,       0,       0, neg_inf,
+                                neg_inf, 0, 0,       0,       neg_inf, neg_inf, 0, 0};
+  EXPECT_EQ(mask_of(a, 0, {false, false}), want);
+  kv_cache std_kv(swa_spec(swa_type::standard, 2), small_params(16));
+  mask_fixture mf2(std_kv);
+  attn_context_i* a2 = mf2.start(b.view());
+  // standard, n_swa 2, non-causal: cells after the token are visible, cells
+  // two or more before it are not
+  const std::vector<float> want2{0, 0, 0, 0, 0, 0, 0, 0, neg_inf, 0, 0, 0, neg_inf, neg_inf, 0, 0};
+  EXPECT_EQ(mask_of(a2, 0, {false, false}), want2);
+}
+
 TEST(KvCacheMask, IsMaskedSwaBoundaries) {
   using k = kv_cache;
   // standard: masked iff p_tok - p_cell >= n_swa

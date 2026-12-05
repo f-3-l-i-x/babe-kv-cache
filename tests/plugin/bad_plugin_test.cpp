@@ -429,15 +429,15 @@ TEST(AbiVersions, PluginOfAFutureMinorVersionLoads) {  // PL-16
   // the unknown capability bit (1 << 40) is ignored
   EXPECT_EQ(f->caps, BABE_KV_CAP_ATTN_FULL | BABE_KV_CAP_UNIFIED | BABE_KV_CAP_SEQ_CP);
   const auto lib = plugin_library::open(BABE_KV_PLUGIN_babe_kv_test_future_v1_1);
-  EXPECT_EQ(lib->descriptors()[0]->abi_minor, 1u);
+  EXPECT_EQ(lib->descriptors()[0]->abi_minor, BABE_KV_ABI_MINOR + 1u);  // one minor ahead
   EXPECT_GT(lib->descriptors()[0]->struct_size, BABE_KV_PLUGIN_V1_0_SIZE);
   memory_params p = f32_params(16, 2, true);
   p.impl = "babe_test.future_v1_1";
   const auto mem = reg->create(small_spec(), p);
   EXPECT_EQ(mem->info().caps, f->caps);
   // the plugin saw a 1.0 host API and did not use the 1.1 services
-  const std::string expected = "host API struct_size " +
-                               std::to_string(BABE_KV_HOST_API_V1_0_SIZE) + ", 1.1 services absent";
+  const std::string expected =
+      "host API struct_size " + std::to_string(sizeof(babe_kv_host_api)) + ", 1.1 services absent";
   EXPECT_EQ(logs.count(expected), 1u) << expected;
   batch_allocr balloc;
   EXPECT_EQ(decode_run(*mem, small_spec(), balloc, 0, 0, 5, 2), memory_status::success);

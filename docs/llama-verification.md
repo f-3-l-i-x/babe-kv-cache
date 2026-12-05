@@ -17,6 +17,10 @@ Verdicts: CONFIRMED, DEVIATES (with a recommendation for the plan), NOT FOUND.
 2. Part 2: iSWA, recurrent, hybrid, `batch_allocr`
 3. Part 3: formats, numerics, RoPE/K-shift, decode rollback, server policies
 
+The M11 audit maps every DEVIATES item (and every CONFIRMED item on which
+babe deliberately differs) to babe's behaviour, its `semantics.md` entry and
+its tests: see `deviations.md`.
+
 ---
 
 # Verification: memory interface, kv_cells, kv_cache vs. llama.cpp 32da68d

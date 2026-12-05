@@ -36,6 +36,7 @@ babe_kv_add_test(babe_kv_plugin_tests
     ../support/sanitizer_options.cpp
   LINK_LIBRARIES babe_kv babe_kv_testkit ${CMAKE_DL_LIBS})
 target_include_directories(babe_kv_plugin_tests PRIVATE
+  "${PROJECT_SOURCE_DIR}/tests/abi"
   "${PROJECT_SOURCE_DIR}/tests/support"
   "${PROJECT_SOURCE_DIR}/plugins/loopback")
 add_dependencies(babe_kv_plugin_tests

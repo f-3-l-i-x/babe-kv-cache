@@ -1,6 +1,9 @@
-/* FROZEN COPY of the C ABI v1.0 header (PL-04, docs/abi.md "Versioning").
- * Never edit: plugins built against it must keep loading in every 1.x host.
- * The original evolves in include/babe_kv/c/. */
+/* FROZEN COPY of the babe_kv C ABI 1.0 header (docs/abi.md, "ABI 1.0 freeze
+ * and evolution"). Never edit: plugins and hosts built against it must keep
+ * working with every 1.x library. tests/abi checks that the live header
+ * (include/babe_kv/c/) keeps every layout, constant and signature of this
+ * copy, and that this copy is unchanged (AbiFreeze.FrozenFilesAreUnchanged).
+ */
 /* babe_kv_types.h: base types of the babe_kv C ABI v1 (C11).
  *
  * Shared by the plugin ABI (babe_kv_plugin.h) and the host C facade. The
@@ -18,6 +21,11 @@
  *
  * Status values are negative on error. The V1_0 size macros give the size of
  * each struct as of ABI 1.0: the smallest struct_size a 1.x receiver accepts.
+ *
+ * ABI 1.0 is frozen (this header, babe_kv_plugin.h and babe_kv_host.h): the
+ * frozen copies in tests/abi/frozen_v1_0 and the static_asserts of tests/abi
+ * fail the build if a 1.0 layout, constant or signature changes. Evolution
+ * rules: docs/abi.md, "ABI 1.0 freeze and evolution".
  */
 #ifndef BABE_KV_C_TYPES_H
 #define BABE_KV_C_TYPES_H
@@ -276,7 +284,11 @@ typedef struct babe_kv_splitter {
 #define BABE_KV_SPLITTER_V1_0_SIZE BABE_KV_SIZE_THROUGH(babe_kv_splitter, n_used)
 
 /* Byte stream of state_write / state_read. write appends n bytes, read reads
- * exactly n bytes; both return BABE_KV_OK or a negative status. */
+ * exactly n bytes; both return BABE_KV_OK or a negative status. A read of 0
+ * bytes with dst == NULL is the commit point of state_read: the plugin has
+ * read and checked its whole payload and is about to change the memory; a
+ * negative status (e.g. a damaged envelope) means it must not (docs/abi.md
+ * "State I/O"). */
 typedef struct babe_kv_io {
   uint32_t struct_size;
   uint32_t reserved;

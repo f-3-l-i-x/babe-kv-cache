@@ -4,7 +4,7 @@ A standalone C++20 library (`babe_kv`) that re-implements the memory subsystem
 of [llama.cpp](https://github.com/ggml-org/llama.cpp): KV cache,
 sliding-window cache (iSWA), recurrent memory and hybrid memory. On top of that
 it provides a plugin architecture with a built-in registry and `dlopen` plugins
-through a stable C ABI v1.
+through a stable C ABI, frozen as ABI 1.0.
 
 ## Goals
 
@@ -12,7 +12,9 @@ through a stable C ABI v1.
   `llama_kv_cache`, `_iswa`, `llama_memory_recurrent`, `llama_memory_hybrid`,
   `llama_batch_allocr`) without depending on llama.cpp or GGML.
 - Behaviour is checked against llama.cpp (commit `32da68d`). Every deliberate
-  deviation is documented, with a test, in [`docs/semantics.md`](docs/semantics.md).
+  deviation is documented, with a test, in [`docs/semantics.md`](docs/semantics.md);
+  [`docs/deviations.md`](docs/deviations.md) maps every verified llama.cpp
+  item to babe's behaviour, its entry and its tests.
 - **Level 1:** the model architecture (`model_memory_spec`) picks the
   implementation. **Level 2:** the operator configures policies (`memory_params`).
 - New model families get their memory through a plugin, without changing the core.
@@ -184,7 +186,8 @@ Important CMake options: `BABE_KV_BUILD_TESTS`, `BABE_KV_WERROR`,
   built-in implementations `kv`, `kv_iswa`, `recurrent`, `hybrid`.
 - **Registry and plugins:** `memory_registry` selects the implementation by
   architecture, plugin binding or explicit override. Plugins are `.so` files
-  whose only export is `babe_kv_plugin_entry_v1` (C ABI v1, details in
+  whose only export is `babe_kv_plugin_entry_v1` (C ABI v1, frozen as 1.0
+  together with the C facade; details and evolution rules in
   [`docs/abi.md`](docs/abi.md)).
 - **`babe_kv_policies`:** engine-side helpers (prompt cache reuse, context
   shift, checkpoints, rollback).
@@ -199,9 +202,11 @@ Further documents:
 - [`docs/plan.md`](docs/plan.md): binding implementation plan
 - [`docs/design.md`](docs/design.md): design overview
 - [`docs/llama-mapping.md`](docs/llama-mapping.md): mapping llama.cpp → babe_kv
-- [`docs/abi.md`](docs/abi.md): plugin C ABI v1
+- [`docs/abi.md`](docs/abi.md): plugin C ABI and host C facade (ABI 1.0 freeze)
 - [`docs/state-format.md`](docs/state-format.md): state format
 - [`docs/semantics.md`](docs/semantics.md): semantics and deviations from llama.cpp
+- [`docs/deviations.md`](docs/deviations.md): deviation audit (verification items and plan (tbv) markers → S-IDs → tests)
+- [`docs/llama-verification.md`](docs/llama-verification.md): verified llama.cpp facts
 - [`docs/policies.md`](docs/policies.md): policies and engine helpers
 
 ## License

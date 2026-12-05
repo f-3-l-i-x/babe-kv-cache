@@ -1363,6 +1363,8 @@ Matrix: {kv, kv_iswa, recurrent, hybrid} × {direct, in-process ABI (`as_c_vtabl
 
 ### Appendix: To be verified against llama.cpp 32da68d before or during implementation (tbv)
 
+Resolved (M11): every item below and every (tbv) marker in this plan is mapped to the verified behaviour, its `semantics.md` entry and its tests in `deviations.md`.
+
 - **Interface:** method list and status values of `llama_memory_i` and `llama_memory_context_i`.
 - **`find_slot` and `apply_ubatch`:**
   - `slot_info`, head heuristic in `find_slot`, non-contiguous slots.

@@ -15,6 +15,11 @@
  *
  * Status values are negative on error. The V1_0 size macros give the size of
  * each struct as of ABI 1.0: the smallest struct_size a 1.x receiver accepts.
+ *
+ * ABI 1.0 is frozen (this header, babe_kv_plugin.h and babe_kv_host.h): the
+ * frozen copies in tests/abi/frozen_v1_0 and the static_asserts of tests/abi
+ * fail the build if a 1.0 layout, constant or signature changes. Evolution
+ * rules: docs/abi.md, "ABI 1.0 freeze and evolution".
  */
 #ifndef BABE_KV_C_TYPES_H
 #define BABE_KV_C_TYPES_H

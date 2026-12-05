@@ -13,6 +13,7 @@
 #include <babe_kv/memory.hpp>
 #include <babe_kv/model_spec.hpp>
 #include <babe_kv/params.hpp>
+#include <babe_kv/policies/sizing.hpp>
 #include <babe_kv_testkit/engine_sim.hpp>
 
 #include <cstdint>
@@ -259,6 +260,47 @@ TEST(G14Halving, IdleSlotIsPurgedBeforeHalving) {
   EXPECT_EQ(r.attempts[1].ret, 0);
   EXPECT_EQ(kv.seq_pos_max(1), -1);
   EXPECT_EQ(kv.seq_pos_max(0), 199);
+}
+
+// The defaults of llama-server (llama-verification.md part 1, 3.8 and part 3,
+// item 15; semantics.md S-91): with the automatic n_parallel the server runs
+// 4 slots on one unified KV stream of n_ctx (padded to 256) cells, each slot
+// with the whole context. memory_params (unified = false, like
+// llama_context) and engine_config (the board's 2 slots) do not default to
+// it, so a server-like run sets it explicitly. Empty slots are taken first,
+// then the slot with the most similar prompt; all slots share the stream.
+TEST(G14ServerDefaults, FourSlotsShareOneUnifiedStream) {
+  memory_params p = board_params(true);
+  p.n_seq_max = 4;
+  p.kv_size = policies::kv_size_from_n_ctx(4000, 4, true);  // 4000 -> 4096 cells
+  ASSERT_EQ(p.kv_size, 4096u);
+  kv_cache kv(model_memory_spec::transformer(32, 8, 128), p);
+  engine_config ec = board_engine(true);
+  ec.n_slots = 4;
+  ec.n_ctx_slot = p.kv_size;
+  engine_sim eng(kv, ec);
+  EXPECT_EQ(kv.info().n_stream, 1u);
+  for (int s = 0; s < 4; ++s) {
+    const prompt_result r = eng.process_prompt(ids(1000 * (s + 1), 100));
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_EQ(r.slot, s);  // an empty slot first
+    EXPECT_FALSE(r.by_similarity);
+    eng.release(r.slot);
+  }
+  EXPECT_EQ(kv.cells(0).get_used(), 400u);
+  // a prompt that continues slot 2's prompt goes to slot 2 by similarity
+  std::vector<int32_t> prompt = ids(3000, 100);
+  for (const int32_t t : ids(9000, 20)) {
+    prompt.push_back(t);
+  }
+  const prompt_result r = eng.process_prompt(prompt);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(r.slot, 2);
+  EXPECT_TRUE(r.by_similarity);
+  EXPECT_EQ(r.n_past, 100);
+  EXPECT_EQ(kv.seq_pos_max(2), 119);
+  EXPECT_EQ(kv.cells(0).get_used(), 420u);
+  kv.check_invariants();
 }
 
 }  // namespace

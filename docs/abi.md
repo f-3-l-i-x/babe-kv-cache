@@ -5,25 +5,87 @@ This document describes the stable C interface for memory plugins
 C++ helpers around it (`include/babe_kv/abi.hpp`), the plugin SDK
 (`include/babe_kv/plugin_sdk.hpp`, `cmake/BabeKvPlugin.cmake`), the loader and
 the registry. It is based on `plan.md`, section 11; the deliberate refinements
-of the plan's header sketch are listed in `semantics.md` (S-39). Until the tag
-v0.1.0 the ABI is considered a draft; with M11 it is frozen (frozen header and
-`static_assert`s). The host C facade (`babe_kv_host.h`) follows in M6 part B.
+of the plan's header sketch are listed in `semantics.md` (S-39). The ABI was
+a draft until M11, which **froze it as ABI 1.0** for the release v0.1.0
+(next section), together with the host C facade (`babe_kv_host.h`).
 
-## Versioning
+## ABI 1.0 freeze and evolution
+
+**What is frozen.** ABI 1.0 consists of the three public C headers
+`babe_kv_types.h`, `babe_kv_plugin.h` and `babe_kv_host.h`:
+
+- the plugin ABI (types, descriptor, vtables, host services, the entry point
+  `babe_kv_plugin_entry_v1`), and
+- the host C facade (its three structs, `BABE_KV_KIND_*` and its 55
+  functions). The facade is frozen as well: it follows the same rules (plan
+  11.5: fixed-width types, `struct_size`, status codes), and its users
+  (Python `ctypes`, a cgo engine) bind to its symbols and layouts exactly as
+  a plugin binds to the plugin ABI. It is versioned with the same
+  `BABE_KV_ABI_MAJOR` / `BABE_KV_ABI_MINOR` (`babe_kv_abi_version()`).
+
+Frozen are, for every struct, its size and alignment and the offset, size and
+exact type of every field; the value of every constant (status codes, memory
+status, dtypes, layer kinds, SWA types, log levels, `BABE_KV_MAX_SEQ`,
+`BABE_KV_ERROR_MESSAGE_SIZE`, capability bits, `BABE_KV_PARAM_*`,
+`BABE_KV_MODEL_*`, `BABE_KV_MASK_*`, `BABE_KV_STATE_*`, `BABE_KV_WHICH_*`,
+`BABE_KV_KIND_*`, the `BABE_KV_<STRUCT>_V1_0_SIZE` macros, the entry symbol
+name); the typedefs (`babe_kv_pos`, `babe_kv_seq_id`, `babe_kv_status`,
+`babe_kv_plugin_entry_v1_fn`, `babe_kv_log_fn`) and the signature of every
+function. The values are those of the LP64 Linux ABI (x86-64, aarch64).
+
+**How it is enforced** (`tests/abi`, built and run in every CI job; the `abi`
+job runs `AbiFreeze.*` explicitly):
+
+| Piece | Role |
+|---|---|
+| `tests/abi/frozen_v1_0/include/babe_kv/c/*.h` | frozen copies of the three headers as of the freeze (never edited) |
+| `tests/abi/abi_v1_0.def`, `tests/abi/host_v1_0.def` | freeze tables: one row per struct (size, alignment), field (offset, size, type), constant, typedef and function |
+| `tests/abi/abi_freeze_c.c` | `_Static_assert` of every row in C11 (types through `__builtin_types_compatible_p`); compiled against the live headers and against the frozen copies |
+| `tests/abi/abi_freeze_cpp.cpp` | the same in C++ (`static_assert`; `std::is_same_v` of every field, typedef and function type; standard layout, trivially copyable); compiled twice as well, the frozen declarations in a namespace of their own |
+| `AbiFreeze.CAndCppAgreeOnTheLiveHeaders`, `AbiFreeze.CAndCppAgreeOnTheFrozenHeaders`, `AbiFreeze.LiveHeadersKeepEveryFrozenRow`, `AbiFreeze.LiveHeadersAreLayoutIdenticalWhileTheMinorIsZero`, `AbiFreeze.FrozenHeadersAreAbi10` | the four views (C or C++, live or frozen) computed by the compilers agree at run time |
+| `AbiFreeze.HostFacadeExportsEveryV10Function` | `libbabe_kv_host.so` exports every function of `host_v1_0.def` and reports the live ABI version |
+| `AbiFreeze.FrozenFilesAreUnchanged` | SHA-256 of the frozen copies and the tables (`tests/abi/check_frozen.cmake`), so the freeze cannot be loosened by editing it |
+| `babe_kv_test_frozen_v1_0` (`AbiVersions.PluginBuiltAgainstTheFrozenV10HeadersLoads`) | `c_minimal_kv` built against the frozen copies loads and works (PL-04) |
+| `babe_kv_test_future_v1_1` (`AbiVersions.PluginOfAFutureMinorVersionLoads`) | a plugin one minor ahead of the headers (`BABE_KV_ABI_MINOR + 1`, appended fields, an unknown capability bit, a larger expected host API) loads (PL-16) |
+| `babe_kv_bad_abi_major_2`, `babe_kv_bad_abi_major_2_layout` (`BadPlugins.AbiMajor2*`) | a descriptor of the next major (`BABE_KV_ABI_MAJOR + 1`) is refused without reading past `abi_minor` (PL-03) |
+
+A drift of the live headers therefore fails the build with a static
+assertion. `tests/plugin/abi_layout_*` checks sizes and offsets from the same
+table next to the C++ enums of the core (PL-14).
+
+**Versioning rules.**
 
 - `BABE_KV_ABI_MAJOR` (1) / `BABE_KV_ABI_MINOR` (0). The major is part of the
   entry symbol (`babe_kv_plugin_entry_v1`) and of every descriptor
   (`abi_major`); a host loads only descriptors with its own major ("ABI major
-  mismatch", PL-03).
-- Compatible extensions (minor bump) only **append** fields to structs and
-  define new capability bits. A host ignores capability bits it does not know
+  mismatch", PL-03). A host accepts every minor of its major, older and
+  newer: compatibility comes from `struct_size`, not from `abi_minor`.
+- **Compatible changes (minor bump, 1.x):** fields appended at the end of a
+  struct (without raising its alignment), new capability bits, constants,
+  flag bits, typedefs and facade functions. Every minor version adds a frozen
+  copy of its own (`frozen_v1_<minor>`) and a table with the new rows only;
+  the 1.0 copy and table stay as they are, and every older table keeps
+  applying to newer headers (`sizeof` at least the frozen size, everything
+  else equal).
+- **Incompatible changes (major bump, 2.0):** removing, reordering, retyping
+  or resizing a field; changing a constant or a signature; removing a
+  function; giving a capability bit or a `reserved` field another meaning. A
+  new major has a new entry symbol (`babe_kv_plugin_entry_v2`); a 1.x host
+  reports such a library as "not a v1 plugin".
+- Receivers stay tolerant: a host ignores capability bits it does not know
   (`BABE_KV_CAP_ALL_V1_0` masks them, PL-16) and fields beyond the size it
-  knows; a plugin reads `babe_kv_host_api` only up to `host->struct_size`.
+  knows; a plugin reads `babe_kv_host_api` only up to `host->struct_size`; a
+  caller of the facade sets `struct_size` of its out structs to the size it
+  knows.
 - For every struct the header defines `BABE_KV_<STRUCT>_V1_0_SIZE`: the size as
   of ABI 1.0 (`BABE_KV_SIZE_THROUGH(type, last v1.0 field)`). It is the smallest
   `struct_size` a 1.x receiver accepts. Today it equals `sizeof`; after an
   extension it stays at the 1.0 value, so an old plugin keeps loading and the
   new pointers read as NULL (PL-04).
+- `reserved` fields are 0 in 1.0 and keep that meaning within major 1 (a
+  minor appends instead).
+- Comments of the live headers may be clarified; only declarations are
+  frozen. The frozen copies keep the text of the freeze.
 
 ## Entry point and export
 
@@ -48,8 +110,9 @@ babe_kv_plugin_entry_v1(const babe_kv_host_api* host, uint32_t* n);
 - Every struct begins with `uint32_t struct_size`. Fields are fixed-width
   (`uint32_t` instead of `bool` and enums, `uint64_t` for sizes); padding is
   explicit (`reserved` fields, always 0), so the layout is the same for every
-  LP64 compiler. Sizes and offsets are frozen in `tests/plugin/abi_layout.h`
-  and checked by the C11 and the C++ compiler (PL-14).
+  LP64 compiler. Sizes, alignments, offsets and field types are frozen in
+  `tests/abi/abi_v1_0.def` and checked by the C11 and the C++ compiler
+  (PL-14, "ABI 1.0 freeze and evolution").
 - **Inputs** (host → plugin and plugin → host) are read with
   `cabi::read_struct`: `struct_size` below the v1.0 size is `E_ABI`; only
   `min(struct_size, sizeof)` bytes are read, the rest is zero.
@@ -355,8 +418,8 @@ and serves as an example of a hand-written plugin:
 | `throws` | SDK plugin whose operations throw (PL-08) | `E_INTERNAL` / `E_OOM` / the `babe::kv::error` code with the message; the process keeps running |
 | `raw_throw` | non-SDK C++ plugin: an exception escapes, `clear` calls `abort()` (PL-08) | the process terminates (death tests) |
 | `host_cb` | calls every host callback: log, alloc, io, shift, split (PL-15) | throwing or failing host callbacks become statuses |
-| `frozen_v1_0` | `c_minimal_kv.c` built against the frozen copy of the v1.0 headers (PL-04) | loads and works; the frozen layout matches `abi_layout.h` |
-| `future_v1_1` | ABI 1.1 plugin: `abi_minor` 1, appended fields, capability bit 40, larger expected host API (PL-16) | loads; the host ignores the extra fields and the bit; the plugin uses only the 1.0 host services |
+| `frozen_v1_0` | `c_minimal_kv.c` built against the frozen copy of the ABI 1.0 headers (`tests/abi/frozen_v1_0`, PL-04) | loads and works; the frozen layout matches `tests/abi/abi_v1_0.def` |
+| `future_v1_1` | plugin of the next minor (`abi_minor` = `BABE_KV_ABI_MINOR + 1`, i.e. 1.1 today): appended fields, capability bit 40, larger expected host API (PL-16) | loads; the host ignores the extra fields and the bit; the plugin uses only the services within the host's `struct_size` |
 
 PL-14: `nm -D --defined-only` shows only `babe_kv_plugin_entry_v1` for every
 plugin built with `babe_kv_add_plugin` (C and C++), and only `babe_kv_*` for
@@ -399,7 +462,10 @@ A narrow C11 interface to the host side (plan 11.5) for Python (`ctypes`) and
 a future engine (cgo). It follows the ABI rules: fixed-width types,
 `struct_size` in every struct (out parameters as above), status codes and an
 optional `babe_kv_error` buffer; no exception leaves a facade function.
-Deviations from the plan sketch: semantics.md S-40.
+Deviations from the plan sketch: semantics.md S-40. The facade is part of
+the ABI 1.0 freeze (`tests/abi/host_v1_0.def`, semantics.md S-90): its
+structs, constants and the signatures of its 55 functions are frozen, and
+`libbabe_kv_host.so` must keep exporting every one of them.
 
 | Group | Functions |
 |---|---|
