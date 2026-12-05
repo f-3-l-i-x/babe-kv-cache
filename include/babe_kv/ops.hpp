@@ -27,6 +27,9 @@ namespace babe::kv::ops {
 /// Transposed V write: dst_vtrans has ne = {kv_size, n_embd, n_stream, 1};
 /// element (dst_cells[i] % kv_size, j, dst_cells[i] / kv_size) = src(j, i).
 /// src.ne[0] == dst.ne[1]; dst type f32|f16 (q8_0 cannot be transposed).
+/// Duplicate targets are allowed (last write wins). src must not overlap dst,
+/// and no two elements of dst may share memory; otherwise the result is
+/// unspecified (the write order is not part of the contract).
 [[nodiscard]] BABE_KV_EXPORT bool set_cols(tensor_view dst_vtrans, const tensor_view& src,
                                            std::span<const uint32_t> dst_cells) noexcept;
 
