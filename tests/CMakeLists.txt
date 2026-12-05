@@ -53,6 +53,58 @@ function(babe_kv_add_test name)
     PROPERTIES LABELS ${arg_LABEL})
 endfunction()
 
+# babe_kv_find_pytest(<what>): the Python interpreter (find_package(Python3),
+# hint: -DPython3_EXECUTABLE=/path/to/venv/bin/python) with pytest; <what>
+# names the option for the error message. A macro, so that the Python3_*
+# results are visible to the caller.
+macro(babe_kv_find_pytest what)
+  find_package(Python3 3.9 COMPONENTS Interpreter REQUIRED)
+  execute_process(COMMAND "${Python3_EXECUTABLE}" -c "import pytest"
+    RESULT_VARIABLE babe_kv_pytest_missing OUTPUT_QUIET ERROR_QUIET)
+  if(babe_kv_pytest_missing)
+    message(FATAL_ERROR "${what}: pytest is not installed for ${Python3_EXECUTABLE}")
+  endif()
+endmacro()
+
+# babe_kv_python_test_env(<out_var>): the ENVIRONMENT of a pytest run over
+# the host C facade (tests/python, tests/crosscheck): BABE_KV_HOST_LIB and,
+# in sanitizer builds, the sanitizer runtime. The interpreter is not
+# instrumented, so the runtime must be loaded first (LD_PRELOAD, docs/abi.md
+# "Sanitizers"); leak detection is off for the interpreter (Python does not
+# free everything at exit).
+function(babe_kv_python_test_env out_var)
+  set(env
+    "BABE_KV_HOST_LIB=$<TARGET_FILE:babe_kv_host>"
+    "PYTHONDONTWRITEBYTECODE=1")
+  set(san_lib "")
+  if("address" IN_LIST BABE_KV_SANITIZE)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      set(san_lib libasan.so)
+    else()
+      set(san_lib libclang_rt.asan-${CMAKE_SYSTEM_PROCESSOR}.so)
+    endif()
+  elseif("thread" IN_LIST BABE_KV_SANITIZE)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      set(san_lib libtsan.so)
+    else()
+      set(san_lib libclang_rt.tsan-${CMAKE_SYSTEM_PROCESSOR}.so)
+    endif()
+  endif()
+  if(san_lib)
+    execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -print-file-name=${san_lib}
+      OUTPUT_VARIABLE san_runtime OUTPUT_STRIP_TRAILING_WHITESPACE)
+    # libstdc++ first as well: the instrumented library and the interpreter
+    # must share one C++ runtime with the sanitizer's interceptors
+    execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -print-file-name=libstdc++.so
+      OUTPUT_VARIABLE stdcxx OUTPUT_STRIP_TRAILING_WHITESPACE)
+    list(APPEND env
+      "LD_PRELOAD=${san_runtime} ${stdcxx}"
+      "ASAN_OPTIONS=detect_leaks=0:abort_on_error=1"
+      "UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1")
+  endif()
+  set(${out_var} "${env}" PARENT_SCOPE)
+endfunction()
+
 add_subdirectory(unit)
 add_subdirectory(numeric)
 add_subdirectory(golden)
@@ -63,4 +115,7 @@ add_subdirectory(abi)
 add_subdirectory(conformance)
 if(BABE_KV_PYTHON_TESTS)
   add_subdirectory(python)
+endif()
+if(BABE_KV_CROSSCHECK)
+  add_subdirectory(crosscheck)
 endif()

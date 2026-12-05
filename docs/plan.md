@@ -1260,7 +1260,7 @@ Matrix: {kv, kv_iswa, recurrent, hybrid} × {direct, in-process ABI (`as_c_vtabl
   - q8_0 against a numpy port of `quantize_row_q8_0_ref` **(tbv)**.
   - Board attention: create → decode_begin/apply → cpy/get_kv/mask via the loopback plugin, compared with numpy softmax with GQA.
 - **`tests/crosscheck`:** option `BABE_KV_CROSSCHECK`, default off, **local only, not in CI**.
-  1. **Without a model (v0.1):** `libggml-base.so` from llama-cpp-python via ctypes, with `ggml_fp32_to_fp16_row`, `quantize_row_q8_0_ref` and `ggml_quantize_chunk` **(tbv: export and names)**.
+  1. **Without a model (v0.1):** `libggml-base.so` from llama-cpp-python via ctypes, with `ggml_fp32_to_fp16_row`, `quantize_row_q8_0_ref` and `ggml_quantize_chunk` **(tbv: export and names)**. *Done in M11: the names are exported; `ggml_quantize_chunk` is the reference path, the SIMD path is `quantize_row_q8_0` of `libggml-cpu.so`; results in `tests/crosscheck/README.md` (semantics.md S-92, S-93).*
      - f16 must be bit-identical.
      - For q8_0, two results are reported **separately**:
        - against `_ref`: should be bit-identical;
@@ -1293,7 +1293,7 @@ Matrix: {kv, kv_iswa, recurrent, hybrid} × {direct, in-process ABI (`as_c_vtabl
     | Tools | `babe-kv-inspect`, `babe-kv-conformance` |
 
   - Plugin paths reach the test environment via `$<TARGET_FILE:…>`.
-- **Options:** `BABE_KV_BUILD_TESTS`, `BABE_KV_WERROR`, `BABE_KV_SANITIZE=address;undefined|thread`, `BABE_KV_COVERAGE`, `BABE_KV_PYTHON_TESTS`, `BABE_KV_CROSSCHECK`, `BABE_KV_INSTALL_REF`; v0.2 adds `BABE_KV_FUZZ`.
+- **Options:** `BABE_KV_BUILD_TESTS`, `BABE_KV_WERROR`, `BABE_KV_SANITIZE=address;undefined|thread`, `BABE_KV_COVERAGE`, `BABE_KV_PYTHON_TESTS`, `BABE_KV_CROSSCHECK`, `BABE_KV_INSTALL_REF`, `BABE_KV_BENCHMARKS` (M11: `babe-kv-bench`, `docs/benchmarks.md`); v0.2 adds `BABE_KV_FUZZ`.
 - **Warnings:** `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wnon-virtual-dtor -Wold-style-cast`. In Debug additionally `-D_GLIBCXX_ASSERTIONS -fno-omit-frame-pointer`.
 - **Tests:** GoogleTest. First `find_package(GTest)`, otherwise FetchContent with a pinned version and `FETCHCONTENT_TRY_FIND_PACKAGE_MODE`. Offline: `-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=<pfad>`. CTest labels: `unit golden property conformance plugin python crosscheck`.
 - **Presets:** `debug`, `release`, `asan-ubsan`, `tsan`, `coverage`.
@@ -1308,6 +1308,7 @@ Matrix: {kv, kv_iswa, recurrent, hybrid} × {direct, in-process ABI (`as_c_vtabl
   | abi | build and load plugins from `frozen_v1_0/` and `future_v1_1/`; `nm -D` check |
   | install-test | `cmake --install`, then `examples/plugin_example` via `find_package` |
   | python | Python 3.13, numpy, pytest |
+  | bench-smoke | M11: build `babe-kv-bench`, run every case once (`--smoke`), no timing gate |
   | nightly | property tests with 20 000 iterations |
 
   The crosscheck runs locally only (label `crosscheck`). v0.2 adds `abidiff`, fuzz smoke and nightly fuzzing.

@@ -17,9 +17,20 @@ namespace {
 // babe_kv defines it, modelled on gcc's scalar x86-64 code generation:
 // cvttss2si to int32 (NaN, inf and out-of-range give INT32_MIN), then keep the
 // low byte. Other compilers/vectorization may saturate instead (S-01).
-int8_t to_int8_like_x86(float r) noexcept {
-  const int32_t i =
-      (r >= -2147483648.0f && r < 2147483648.0f) ? static_cast<int32_t>(r) : INT32_MIN;
+//
+// round_to_int8_like_x86(x) == that conversion of roundf(x) (halves away
+// from zero), without the libm call: for x in [-2^31, 2^31) the truncation
+// t = (int32) x is exact, and so is the fraction x - t (|x| < 1: t = 0;
+// 1 <= |x| < 2^24: Sterbenz; |x| >= 2^24: x is an integer), so rounding adds
+// the sign of x when |x - t| >= 0.5. x < -2^31 rounds below -2^31 as well,
+// x >= 2^31 and NaN stay out of range: INT32_MIN like roundf + cvttss2si.
+int8_t round_to_int8_like_x86(float x) noexcept {
+  if (!(x >= -2147483648.0f && x < 2147483648.0f)) {
+    return static_cast<int8_t>(INT32_MIN);  // modular since C++20: 0
+  }
+  int32_t i = static_cast<int32_t>(x);
+  const float frac = x - static_cast<float>(i);
+  i += static_cast<int32_t>(frac >= 0.5f) - static_cast<int32_t>(frac <= -0.5f);
   return static_cast<int8_t>(i);  // modular since C++20
 }
 
@@ -42,7 +53,7 @@ void quantize_row_q8_0(const float* x, block_q8_0* y, int64_t n) noexcept {
     y[i].d = fp32_to_fp16(d);
     for (int64_t j = 0; j < qk8_0; ++j) {
       const float x0 = xb[j] * id;
-      y[i].qs[j] = to_int8_like_x86(std::round(x0));
+      y[i].qs[j] = round_to_int8_like_x86(x0);
     }
   }
 }

@@ -829,7 +829,8 @@ S-79, S-87, S-88, S-89.
   The last row is the least favourable case of the per-cell log: a small
   SWA stream (4608 cells) whose three placed ubatches touch about as many
   cells as a stream copy holds. The micro-benchmark is an M11 benchmark
-  candidate (plan 15).
+  candidate (plan 15); it is `prefill/iswa_*` of `babe-kv-bench` since M11
+  (docs/benchmarks.md).
 - **Tests.** `OomIswa.FailedApplyChangesNothingAndCanBeRetried` and
   `OomHybrid.FailedApplyChangesNothingAndCanBeRetried` (every allocation of
   every ubatch's `apply()` failed in turn), `OomContexts.ApplyAfterPrepareApplyDoesNotAllocate`,
@@ -840,3 +841,43 @@ S-79, S-87, S-88, S-89.
   a sequence with one cell (`*.ShiftingTheOnlyCellOfAMergedSequenceKeepsTheMark`,
   S-24) and `KvIswa.ChildrenNeedNotAgreeOnTheLastPosition` (S-88: why
   `kv_cache_iswa::check_invariants` has no cross-child position check).
+
+### Implementation notes M11 (part B)
+
+Crosscheck item 1 of plan 13.8 and the benchmarks of plan 15. Semantics:
+S-92, S-93.
+
+- **Crosscheck (`tests/crosscheck`, option `BABE_KV_CROSSCHECK`, label
+  `crosscheck`, local only).** pytest over ctypes, like `tests/python`:
+  `xcheck.py` loads babe through the host C facade and llama-cpp-python's
+  `libggml-base.so` and `libggml-cpu.so` (found in the `llama_cpp` package
+  without importing it, or `BABE_KV_GGML_LIB_DIR` as an environment or CMake
+  cache variable); nothing from the llama.cpp sources is built. A run in
+  which every test was skipped exits with 77 (`SKIP_RETURN_CODE`), so
+  missing libraries show as "skipped", not "passed". The Python environment
+  of the sanitizer builds (preloaded runtime) moved from `tests/python` into
+  `babe_kv_python_test_env` / `babe_kv_find_pytest` in `tests/CMakeLists.txt`
+  and is shared by both. fp16 is compared for all 2^32 inputs (about 45 s),
+  q8_0 for 268M values in 9 classes; the results and how to run it are in
+  `tests/crosscheck/README.md`.
+- **Benchmarks (`bench/`, option `BABE_KV_BENCHMARKS`, `babe-kv-bench`).** An
+  in-repo harness (calibration, warm-up, repetitions, median / min, ns per
+  operation and item, GB/s, JSON) and six suites; docs/benchmarks.md has the
+  cases, the baseline and the v0.2 list. CI: the `bench-smoke` job runs every
+  case once (`--smoke`, 8192 cells) and does not gate on timing; the lint job
+  configures with the benchmarks so that clang-tidy sees their sources.
+- **Hot-path fixes** (before / after in docs/benchmarks.md; results
+  unchanged): the KQ mask works on column blocks with the positions of the
+  row's sequence gathered once per block and the causal rule and every SWA
+  type as one interval (`mask_window`), through the new `noexcept` span
+  accessors `kv_cells::positions()` / `seq_sets()`; `fp32_to_fp16` rounds
+  the normal range without a branch; `quantize_row_q8_0` rounds inline
+  instead of calling `roundf` (exact for `|x| < 2^31`, the out-of-range
+  result of S-01 unchanged); `ops::set_cols` writes transposed V dimension
+  by dimension over blocks of 64 tokens; `find_slot` reads the positions
+  span and checks the reuse of an occupied cell only with a window.
+- **Tests.** `KvCacheMask.MatchesTheCellwiseDefinition` (the blocked mask
+  against the cell-wise definition, bit for bit) and
+  `SetColsTest.ManyTokensInBlocksAndAnyCellOrder` (four dtype
+  combinations); the fp16 and q8_0 changes are covered by the existing
+  oracle tests and the crosscheck.

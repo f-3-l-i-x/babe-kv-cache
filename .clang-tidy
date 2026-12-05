@@ -26,7 +26,7 @@ Checks: >
   readability-redundant-smartptr-get
 WarningsAsErrors: '*'
 # Header filter assumes the checkout directory is named babe-kv-cache (as in CI).
-HeaderFilterRegex: '.*/babe-kv-cache/(include|src|policies|ref|testkit|plugins|tools|tests)/.*'
+HeaderFilterRegex: '.*/babe-kv-cache/(include|src|policies|ref|testkit|plugins|tools|tests|bench)/.*'
 FormatStyle: file
 CheckOptions:
   - key: cppcoreguidelines-special-member-functions.AllowSoleDefaultDtor

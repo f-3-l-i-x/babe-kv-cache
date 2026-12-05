@@ -22,6 +22,9 @@ the tests `G14ServerDefaults.FourSlotsShareOneUnifiedStream`,
 `CheckpointStore.DefaultsAreThePlansNotTheServers` and
 `KvCacheMask.NonCausalMaskKeepsTheWindow`, and S-92 (the crosscheck items of
 plan 13.8: `ggml_quantize_chunk` is the reference path, not the SIMD path).
+M11 part B added S-93: the results of crosscheck item 1 (the tests
+`crosscheck.*`, label `crosscheck`, run locally only; the plan's "1 LSB
+against the SIMD path" holds for blocks with a non-zero fp16 scale).
 No undocumented and unintended deviation of the code was found, so no code
 change was needed. All test names below exist (checked against `ctest -N`
 and `tests/python`).
@@ -176,9 +179,9 @@ resolution of each is below. Plan line numbers refer to plan.md as of M11.
 | 13.1 reference RoPE (l. 1132) | NORM, NEOX, dequantize-rotate-requantize | p3 6-7: CONFIRMED | as llama.cpp without YaRN | S-04 | `RefRope.*` |
 | 13.1 `engine_sim` (l. 1141, 1143) | similarity 0.1, `n_batch` halving | p3 12-13: CONFIRMED with details | as the server | S-31 | `G14.*`, `G14Halving.*` |
 | 13.8 numpy port (l. 1260) | of `quantize_row_q8_0_ref` | p3 3: CONFIRMED | as stated | S-02 | `python.test_q8_0` |
-| 13.8 exports (l. 1263) | `ggml_fp32_to_fp16_row`, `quantize_row_q8_0_ref`, `ggml_quantize_chunk` | M11: exported by `libggml-base.so` | confirmed | S-92 | (crosscheck, M11 part B) |
-| 13.8 SIMD path (l. 1267) | `ggml_quantize_chunk` / `set_rows` | M11: `ggml_quantize_chunk` is the reference path | use `quantize_row_q8_0` of `libggml-cpu.so` | S-92 | (crosscheck, M11 part B) |
-| 13.8 log line (l. 1269) | KV size from the log | M11: `llama_kv_cache: size = %7.2f MiB (...)` | compare to 0.01 MiB | S-92 | (crosscheck, M11 part B) |
-| 13.8 operations (l. 1270) | `llama_memory_*` or `llama_kv_self_*` | M11: `llama_memory_*` exported | `llama_memory_*` | S-92 | (crosscheck, M11 part B) |
-| 13.8 state data (l. 1272) | format of `llama_state_seq_get_data` | p1 3.17 | the payload reader of `babe.kv.1` | S-45, S-92 | (crosscheck, M11 part B) |
+| 13.8 exports (l. 1263) | `ggml_fp32_to_fp16_row`, `quantize_row_q8_0_ref`, `ggml_quantize_chunk` | M11: exported by `libggml-base.so` | confirmed; f16 bit-identical for all 2^32 inputs, q8_0 bit-identical with `_ref` | S-92, S-93 | `crosscheck.test_xcheck_fp16`, `crosscheck.test_xcheck_q8_0` (local) |
+| 13.8 SIMD path (l. 1267) | `ggml_quantize_chunk` / `set_rows` | M11: `ggml_quantize_chunk` is the reference path; `set_rows` uses `quantize_row_q8_0` of `libggml-cpu.so` | compared with `quantize_row_q8_0`: 1-LSB deviations counted (about 2-3 * 10^-6 of the quants of natural data); zero-scale and undefined blocks counted separately | S-92, S-93 | `crosscheck.test_xcheck_q8_0` (local), `test_set_rows_uses_the_cpu_converters` |
+| 13.8 log line (l. 1269) | KV size from the log | M11: `llama_kv_cache: size = %7.2f MiB (...)` | compare to 0.01 MiB | S-92 | (crosscheck item 2, v0.2) |
+| 13.8 operations (l. 1270) | `llama_memory_*` or `llama_kv_self_*` | M11: `llama_memory_*` exported | `llama_memory_*` | S-92 | (crosscheck item 2, v0.2) |
+| 13.8 state data (l. 1272) | format of `llama_state_seq_get_data` | p1 3.17 | the payload reader of `babe.kv.1` | S-45, S-92 | (crosscheck item 2, v0.2) |
 | Appendix (l. 1364-1392) | the list of all (tbv) items | llama-verification.md parts 1-3 | this document | — | — |

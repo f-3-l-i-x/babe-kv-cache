@@ -1,7 +1,8 @@
 # CI for babe-kv-cache (docs/plan.md section 14).
-# Jobs: build-test, sanitizers, lint, coverage, abi, install-test, python.
+# Jobs: build-test, sanitizers, lint, coverage, abi, install-test, python,
+# bench-smoke.
 # ctest labels: unit golden property conformance plugin python (crosscheck
-# runs locally only).
+# runs locally only, tests/crosscheck/README.md).
 name: ci
 
 on:
@@ -102,7 +103,7 @@ jobs:
         env:
           CC: clang-18
           CXX: clang++-18
-        run: cmake --preset dev-debug
+        run: cmake --preset dev-debug -DBABE_KV_BENCHMARKS=ON
       - name: clang-tidy
         run: |
           git ls-files -z '*.c' '*.cpp' \
@@ -238,3 +239,26 @@ jobs:
         run: cmake --build --preset dev-debug
       - name: Python tests
         run: ctest --test-dir build/dev-debug -L python --output-on-failure
+
+  # babe-kv-bench (docs/benchmarks.md): build the benchmarks and run every
+  # case once with 8192 cells (--smoke). Checks that the benchmarks work;
+  # the timings are not compared (shared runners are too noisy).
+  bench-smoke:
+    runs-on: ubuntu-24.04
+    env:
+      CC: gcc-13
+      CXX: g++-13
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build gcc-13 g++-13
+      - name: Configure
+        run: cmake --preset dev-release -DBABE_KV_BUILD_TESTS=OFF -DBABE_KV_BENCHMARKS=ON
+      - name: Build
+        run: cmake --build --preset dev-release --target babe-kv-bench
+      - name: Smoke run
+        run: |
+          build/dev-release/bench/babe-kv-bench --smoke --json "$RUNNER_TEMP/bench.json"
+          python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert d["results"]; print(len(d["results"]), "cases")' "$RUNNER_TEMP/bench.json"

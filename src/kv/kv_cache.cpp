@@ -605,6 +605,7 @@ kv_cache::slot_info kv_cache::find_slot(const ubatch& ub, bool cont) const {
     idxs.reserve(n_tokens);
 
     const kv_cells& cells = v_cells_[strm];
+    const std::span<const pos_t> cell_pos = cells.positions();
     const uint32_t size = cells.size();
     uint32_t head_cur = v_heads_[strm];
 
@@ -629,24 +630,27 @@ kv_cache::slot_info kv_cache::find_slot(const ubatch& ub, bool cont) const {
         ++head_cur;
         ++n_tested;
 
-        bool can_use = cells.is_empty(idx);
-        if (!can_use && cells.seq_count(idx) == 1) {
-          // SWA: reuse a cell that is masked for its sequence's next token
-          // (and, with keep_last_, not its sequence's last position, S-82)
-          const pos_t p_last = cells.seq_pos_max(cells.seq_get(idx));
-          can_use = is_masked_swa(n_swa_, swa_, cells.pos_get(idx), p_last + 1) &&
-                    !(keep_last_ && cells.pos_get(idx) == p_last);
-        } else if (!can_use && n_swa_ > 0 && swa_ != swa_type::none) {
-          // shared cell: must be masked for every owner (verified part 1, 3.2)
-          const pos_t p_cell = cells.pos_get(idx);
-          can_use = true;
-          cells.seq_get_all(idx).for_each([&](seq_id_t s) {
-            const pos_t p_last = cells.seq_pos_max(s);
-            if (can_use && (!is_masked_swa(n_swa_, swa_, p_cell, p_last + 1) ||
-                            (keep_last_ && p_cell == p_last))) {
-              can_use = false;
-            }
-          });
+        bool can_use = cell_pos[idx] == -1;  // empty (kv_cells I1)
+        // without a window an occupied cell is never reused
+        if (!can_use && swa_ != swa_type::none) {
+          if (cells.seq_count(idx) == 1) {
+            // SWA: reuse a cell that is masked for its sequence's next token
+            // (and, with keep_last_, not its sequence's last position, S-82)
+            const pos_t p_last = cells.seq_pos_max(cells.seq_get(idx));
+            can_use = is_masked_swa(n_swa_, swa_, cells.pos_get(idx), p_last + 1) &&
+                      !(keep_last_ && cells.pos_get(idx) == p_last);
+          } else if (n_swa_ > 0) {
+            // shared cell: must be masked for every owner (verified part 1, 3.2)
+            const pos_t p_cell = cells.pos_get(idx);
+            can_use = true;
+            cells.seq_get_all(idx).for_each([&](seq_id_t s) {
+              const pos_t p_last = cells.seq_pos_max(s);
+              if (can_use && (!is_masked_swa(n_swa_, swa_, p_cell, p_last + 1) ||
+                              (keep_last_ && p_cell == p_last))) {
+                can_use = false;
+              }
+            });
+          }
         }
 
         if (can_use) {
@@ -2209,6 +2213,68 @@ tensor_view kv_cache_context::get_v(int32_t il, uint32_t s) const noexcept {
   return data_ready() ? kv_->v_view(il, s, n_kv_) : tensor_view{};
 }
 
+namespace {
+
+// The cell positions a token at p_tok sees, [lo, hi] (lo > hi: none): the
+// causal rule (p_cell <= p_tok) and kv_cache::is_masked_swa as an interval.
+// Occupied cells have positions >= 0 (kv_cells I1), so lo >= 0 also masks
+// the -1 of an empty or foreign cell.
+struct mask_window {
+  int64_t lo = 0;
+  int64_t hi = std::numeric_limits<int64_t>::max();
+
+  static mask_window of(pos_t p_tok, bool causal, uint32_t n_swa, swa_type swa) noexcept {
+    mask_window w;
+    const int64_t p = p_tok;
+    if (causal) {
+      w.hi = p;
+    }
+    switch (swa) {
+      case swa_type::none:
+        break;
+      case swa_type::standard:  // masked if p - p_cell >= n_swa
+        w.lo = std::max(w.lo, p - static_cast<int64_t>(n_swa) + 1);
+        break;
+      case swa_type::chunked:  // masked if p_cell < (p / n_swa) * n_swa; n_swa 0: all
+        if (n_swa == 0) {
+          w.lo = 1;
+          w.hi = 0;
+        } else {
+          const int64_t n = n_swa;
+          w.lo = std::max(w.lo, (p / n) * n);
+        }
+        break;
+      case swa_type::symmetric: {  // masked if |p - p_cell| > n_swa / 2
+        const int64_t half = static_cast<int64_t>(n_swa / 2);
+        w.lo = std::max(w.lo, p - half);
+        w.hi = std::min(w.hi, p + half);
+        break;
+      }
+    }
+    return w;
+  }
+};
+
+// One mask row over nb columns: 0 (or -|p_cell - p_tok| with ALiBi) where the
+// cell position vis[k] lies in the window, -INFINITY elsewhere.
+void fill_mask_row(float* row, const pos_t* vis, uint32_t nb, const mask_window& w, pos_t p_tok,
+                   bool alibi) noexcept {
+  constexpr float neg_inf = -std::numeric_limits<float>::infinity();
+  if (!alibi) {
+    for (uint32_t k = 0; k < nb; ++k) {
+      const int64_t pc = vis[k];
+      row[k] = pc >= w.lo && pc <= w.hi ? 0.0f : neg_inf;
+    }
+    return;
+  }
+  for (uint32_t k = 0; k < nb; ++k) {
+    const int64_t pc = vis[k];
+    row[k] = pc >= w.lo && pc <= w.hi ? -static_cast<float>(std::abs(pc - p_tok)) : neg_inf;
+  }
+}
+
+}  // namespace
+
 bool kv_cache_context::set_input_kq_mask(int32_t il, uint32_t s, float* dst, size_t row_stride,
                                          mask_flags flags) const noexcept {
   if (!has_layer(il) || s >= kv_->n_stream() || !applied_ || i_cur_ >= ubatches_.size() ||
@@ -2225,26 +2291,34 @@ bool kv_cache_context::set_input_kq_mask(int32_t il, uint32_t s, float* dst, siz
   }
   const ubatch& ub = ubatches_[i_cur_];
   const kv_cells& cells = kv_->cells(s);
+  const std::span<const pos_t> cell_pos = cells.positions();
+  const std::span<const seq_set> cell_seq = cells.seq_sets();
+  const uint32_t n_cells = std::min<uint32_t>(n_kv, cells.size());  // columns past it: masked
   const uint32_t n_swa = kv_->n_swa();
   const swa_type swa = kv_->swa();
-  const float neg_inf = -std::numeric_limits<float>::infinity();
-  for (size_t r = 0; r < toks.size(); ++r) {
-    const uint32_t i = toks[r];
-    const seq_id_t seq = ub.seq_id[i][0];  // first sequence of the token (verified part 1, 3.14)
-    const pos_t p_tok = ub.pos[i];
-    float* row = dst + r * row_stride;
-    for (uint32_t j = 0; j < n_kv; ++j) {
-      float v = neg_inf;
-      if (j < cells.size() && !cells.is_empty(j) && cells.seq_has(j, seq)) {
-        const pos_t p_cell = cells.pos_get(j);
-        const bool masked =
-            (flags.causal && p_cell > p_tok) || kv_cache::is_masked_swa(n_swa, swa, p_cell, p_tok);
-        if (!masked) {
-          v = flags.alibi ? -static_cast<float>(std::abs(static_cast<int64_t>(p_cell) - p_tok))
-                          : 0.0f;
+  // Column blocks: per block the position of every cell that holds the
+  // row's sequence (-1 otherwise: empty cells, other sequences, columns past
+  // the cells), recomputed only when the sequence changes; then a row is a
+  // comparison of those positions with the row's visible window [lo, hi]
+  // (mask_window: causal and SWA together), which the compiler vectorises.
+  constexpr uint32_t block = 256;
+  std::array<pos_t, block> vis{};
+  for (uint32_t j0 = 0; j0 < n_kv; j0 += block) {
+    const uint32_t nb = std::min(block, n_kv - j0);
+    seq_id_t vis_seq = -1;
+    for (size_t r = 0; r < toks.size(); ++r) {
+      const uint32_t i = toks[r];
+      const seq_id_t seq = ub.seq_id[i][0];  // first sequence of the token (verified part 1, 3.14)
+      if (seq != vis_seq) {
+        for (uint32_t k = 0; k < nb; ++k) {
+          const uint32_t j = j0 + k;
+          vis[k] = j < n_cells && cell_seq[j].test(seq) ? cell_pos[j] : -1;
         }
+        vis_seq = seq;
       }
-      row[j] = v;
+      const pos_t p_tok = ub.pos[i];
+      const mask_window w = mask_window::of(p_tok, flags.causal, n_swa, swa);
+      fill_mask_row(dst + r * row_stride + j0, vis.data(), nb, w, p_tok, flags.alibi);
     }
   }
   return true;

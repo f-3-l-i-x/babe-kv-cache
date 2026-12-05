@@ -1017,6 +1017,11 @@ Verdict: **CONFIRMED** that a SIMD deviation exists (plan 13 "deviations of 1 LS
 Crosscheck should state: on x86-AVX2 llama.cpp's cache bytes are produced by the SIMD path, so bit-equality
 is only expected vs `quantize_row_q8_0_ref`, and only ±1 in qs (never in d) vs the SIMD path.
 
+M11 (crosscheck item 1 against llama-cpp-python 0.3.38, semantics.md S-93): confirmed for every block
+whose scale is non-zero as fp16. Exceptions on x86: a subnormal `amax` below `127 / FLT_MAX` makes the
+SIMD `id = 127 / amax` overflow (quants -128; `d` is 0 as fp16, so the block dequantizes to 0 either way),
+and blocks with NaN / Inf saturate in the SIMD path.
+
 ## 4. (kept for completeness) dequantize -> f32 path
 `dequantize_row_q8_0` is also the CPU `to_float` (ggml.c:751) used by `ggml_cast(k, F32)` in the
 quantized K-shift. **CONFIRMED**.

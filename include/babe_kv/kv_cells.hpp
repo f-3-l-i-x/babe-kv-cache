@@ -129,6 +129,12 @@ class BABE_KV_EXPORT kv_cells {
   /// Index of the first occupied cell, 0 if none (llama_kv_cells::used_min).
   [[nodiscard]] uint32_t used_min() const noexcept { return used_.empty() ? 0 : *used_.begin(); }
 
+  /// Position of every cell (-1 = empty, otherwise >= 0), for hot loops that
+  /// keep the index in range themselves (the KQ mask).
+  [[nodiscard]] std::span<const pos_t> positions() const noexcept { return pos_; }
+  /// Sequence set of every cell, parallel to positions().
+  [[nodiscard]] std::span<const seq_set> seq_sets() const noexcept { return seq_; }
+
   // --- per cell (i < size(), otherwise error(invalid_arg))
   [[nodiscard]] bool is_empty(uint32_t i) const;
   [[nodiscard]] pos_t pos_get(uint32_t i) const;

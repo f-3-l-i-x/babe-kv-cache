@@ -47,13 +47,14 @@ constexpr uint16_t fp32_to_fp16(float f) noexcept {
     }
     return static_cast<uint16_t>(sign | q);
   }
-  // Normal range: rebias the exponent (127 -> 15) and round the 13 dropped bits.
-  uint32_t h = (ax - 0x38000000u) >> 13;
-  const uint32_t rem = ax & 0x1FFFu;
-  if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) {
-    ++h;  // a mantissa carry correctly increments the exponent
-  }
-  return static_cast<uint16_t>(sign | h);
+  // Normal range: rebias the exponent (127 -> 15) and round the 13 dropped
+  // bits to nearest even without a branch: adding 0xFFF plus the lowest kept
+  // bit carries into the kept bits exactly when the dropped bits exceed half,
+  // or equal half with an odd lowest kept bit (0x38000000 has no bit below
+  // 2^13, so the lowest kept bit of ax and of ax - 0x38000000 agree). A
+  // mantissa carry correctly increments the exponent.
+  const uint32_t lsb = (ax >> 13) & 1u;
+  return static_cast<uint16_t>(sign | ((ax - 0x38000000u + 0x0FFFu + lsb) >> 13));
 }
 
 constexpr float fp16_to_fp32(uint16_t h) noexcept {

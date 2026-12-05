@@ -5,6 +5,8 @@
 #include <babe_kv/ops.hpp>
 #include <babe_kv/q8_0.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <limits>
@@ -140,17 +142,31 @@ bool set_cols(tensor_view dst_vtrans, const tensor_view& src,
     }
   }
   const size_t ss = src.type == dtype::f32 ? sizeof(float) : sizeof(uint16_t);
-  for (size_t i = 0; i < dst_cells.size(); ++i) {
-    const std::byte* srow = src.flat_row(static_cast<int64_t>(i));
-    const int64_t g = dst_cells[i];
-    const int64_t c = g % kv_size;
-    const int64_t s = g / kv_size;
-    std::byte* base = static_cast<std::byte*>(d.data) + static_cast<size_t>(c) * d.nb[0] +
-                      static_cast<size_t>(s % d.ne[2]) * d.nb[2] +
-                      static_cast<size_t>(s / d.ne[2]) * d.nb[3];
+  // Element j of the cells of a block of tokens lies in one dst row (stride
+  // nb[1] between rows): write dimension by dimension over a block of
+  // tokens, so that consecutive slot cells give consecutive stores, instead
+  // of one row-strided store per element. The block keeps its source rows
+  // in the cache.
+  constexpr size_t block = 64;
+  std::array<std::byte*, block> base{};
+  std::array<const std::byte*, block> srow{};
+  for (size_t i0 = 0; i0 < dst_cells.size(); i0 += block) {
+    const size_t nb = std::min(block, dst_cells.size() - i0);
+    for (size_t k = 0; k < nb; ++k) {
+      const int64_t g = dst_cells[i0 + k];
+      const int64_t c = g % kv_size;
+      const int64_t s = g / kv_size;
+      base[k] = static_cast<std::byte*>(d.data) + static_cast<size_t>(c) * d.nb[0] +
+                static_cast<size_t>(s % d.ne[2]) * d.nb[2] +
+                static_cast<size_t>(s / d.ne[2]) * d.nb[3];
+      srow[k] = src.flat_row(static_cast<int64_t>(i0 + k));
+    }
     for (int64_t j = 0; j < src.ne[0]; ++j) {
-      store_elem(base + static_cast<size_t>(j) * d.nb[1], d.type,
-                 load_elem(srow + static_cast<size_t>(j) * ss, src.type));
+      const size_t dof = static_cast<size_t>(j) * d.nb[1];
+      const size_t sof = static_cast<size_t>(j) * ss;
+      for (size_t k = 0; k < nb; ++k) {
+        store_elem(base[k] + dof, d.type, load_elem(srow[k] + sof, src.type));
+      }
     }
   }
   return true;

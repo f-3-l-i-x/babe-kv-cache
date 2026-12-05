@@ -97,8 +97,16 @@ of M8, the recurrent memory of M9 and the hybrid memory of M10:
   part, the context shift of the attention part, rollbacks reported as
   refused) and the conformance suite on every path.
 
-The remaining milestone (M11: crosscheck, benchmarks, ABI freeze, release
-v0.1.0) is described in [`docs/plan.md`](docs/plan.md), section 15.
+M11 (part of the release v0.1.0) adds the ABI 1.0 freeze of the C ABI and
+the host facade ([`docs/abi.md`](docs/abi.md)), the deviation audit
+([`docs/deviations.md`](docs/deviations.md)), crosscheck item 1 against
+llama-cpp-python's ggml (fp16 bit-identical for all 2^32 inputs, q8_0
+bit-identical with `quantize_row_q8_0_ref`; local only,
+[`tests/crosscheck/README.md`](tests/crosscheck/README.md)) and the
+benchmarks `babe-kv-bench` with a baseline
+([`docs/benchmarks.md`](docs/benchmarks.md)).
+
+The release v0.1.0 completes M11 ([`docs/plan.md`](docs/plan.md), section 15).
 
 ## Build
 
@@ -177,7 +185,9 @@ from explicit paths and every load is logged.
 Important CMake options: `BABE_KV_BUILD_TESTS`, `BABE_KV_WERROR`,
 `BABE_KV_SANITIZE` (`address;undefined` or `thread`), `BABE_KV_COVERAGE`,
 `BABE_KV_SHARED`, `BABE_KV_BUILD_TOOLS`, `BABE_KV_INSTALL_REF`,
-`BABE_KV_PYTHON_TESTS`, `BABE_KV_CROSSCHECK`.
+`BABE_KV_PYTHON_TESTS`, `BABE_KV_CROSSCHECK` (local crosscheck against
+llama-cpp-python's ggml, [`tests/crosscheck/README.md`](tests/crosscheck/README.md)),
+`BABE_KV_BENCHMARKS` (`babe-kv-bench`, [`docs/benchmarks.md`](docs/benchmarks.md)).
 
 ## Architecture overview
 
@@ -208,6 +218,8 @@ Further documents:
 - [`docs/deviations.md`](docs/deviations.md): deviation audit (verification items and plan (tbv) markers → S-IDs → tests)
 - [`docs/llama-verification.md`](docs/llama-verification.md): verified llama.cpp facts
 - [`docs/policies.md`](docs/policies.md): policies and engine helpers
+- [`docs/benchmarks.md`](docs/benchmarks.md): `babe-kv-bench`, baseline results and known costs
+- [`tests/crosscheck/README.md`](tests/crosscheck/README.md): crosscheck against llama.cpp's ggml (results)
 
 ## License
 

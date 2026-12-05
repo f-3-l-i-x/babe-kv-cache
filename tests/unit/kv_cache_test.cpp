@@ -5,13 +5,17 @@
 #include <babe_kv/batch_allocr.hpp>
 #include <babe_kv/error.hpp>
 #include <babe_kv/kv_cache.hpp>
+#include <babe_kv/kv_cells.hpp>
 #include <babe_kv/memory.hpp>
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <random>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -1308,6 +1312,84 @@ TEST(KvCacheMask, OtherStreamsNeverAppear) {
   EXPECT_TRUE(a->set_input_kq_mask(0, 2, &dummy, 2, {}));  // nothing to write
   EXPECT_EQ(dummy, 3.0f);
   EXPECT_EQ(mask_of(a, 0), (std::vector<float>{0, neg_inf, 0, 0}));
+}
+
+// The column-blocked mask construction (M11, docs/benchmarks.md) equals the
+// cell-wise definition: a cell is visible to a token if it holds the
+// token's first sequence and neither the causal rule nor
+// kv_cache::is_masked_swa masks it; ALiBi gives -|p_cell - p_token|.
+// Random states over more than two blocks of 256 columns, shared cells,
+// holes, interleaved sequences in one ubatch, a padded n_kv, every window
+// type and every flag combination; compared bit for bit (-0.0 included).
+TEST(KvCacheMask, MatchesTheCellwiseDefinition) {
+  std::mt19937 rng(2024);
+  for (const swa_type t :
+       {swa_type::none, swa_type::standard, swa_type::chunked, swa_type::symmetric}) {
+    for (const uint32_t n_swa : {1U, 7U, 300U}) {
+      if (t == swa_type::none && n_swa != 1) {
+        continue;
+      }
+      memory_params p = small_params(700, 3, true);
+      p.n_kv_pad = 64;
+      kv_cache kv(t == swa_type::none ? small_spec() : swa_spec(t, n_swa), p);
+      batch_allocr balloc;
+      batch_builder shared;
+      for (pos_t q = 0; q < 10; ++q) {
+        shared.add(q, {0, 1});
+      }
+      ASSERT_EQ(decode(kv, balloc, shared.view()).status, memory_status::success);
+      for (seq_id_t s = 0; s < 3; ++s) {
+        const auto n = std::uniform_int_distribution<uint32_t>(180, 220)(rng);
+        const pos_t p0 = kv.seq_pos_max(s) + 1;
+        ASSERT_EQ(decode_run(kv, balloc, s, p0, n).status, memory_status::success);
+      }
+      for (int k = 0; k < 8; ++k) {
+        const auto s = std::uniform_int_distribution<seq_id_t>(0, 2)(rng);
+        const auto a = std::uniform_int_distribution<pos_t>(0, 150)(rng);
+        ASSERT_TRUE(kv.seq_rm(s, a, a + std::uniform_int_distribution<pos_t>(1, 6)(rng)));
+      }
+      mask_fixture mf(kv);
+      batch_builder b;
+      pos_t next[3] = {kv.seq_pos_max(0) + 1, kv.seq_pos_max(1) + 1, kv.seq_pos_max(2) + 1};
+      for (int k = 0; k < 12; ++k) {
+        const auto s = static_cast<seq_id_t>(k % 3);
+        b.add(next[s]++, {s}, k == 11);
+      }
+      attn_context_i* a = mf.start(b.view());
+      ASSERT_NE(a, nullptr);
+      const ubatch& ub = mf.ctx->get_ubatch();
+      const uint32_t n_kv = a->get_n_kv(0);
+      if (t == swa_type::none) {
+        ASSERT_GT(n_kv, 512U);  // three column blocks
+      }
+      const kv_cells& cells = kv.cells(0);
+      const auto toks = a->stream_tokens(0);
+      for (const bool causal : {true, false}) {
+        for (const bool alibi : {false, true}) {
+          const auto m = mask_of(a, 0, {causal, alibi});
+          for (size_t r = 0; r < toks.size(); ++r) {
+            const seq_id_t seq = ub.seq_id[toks[r]][0];
+            const pos_t p_tok = ub.pos[toks[r]];
+            for (uint32_t j = 0; j < n_kv; ++j) {
+              float want = neg_inf;
+              if (j < cells.size() && !cells.is_empty(j) && cells.seq_has(j, seq)) {
+                const pos_t pc = cells.pos_get(j);
+                if (!((causal && pc > p_tok) ||
+                      kv_cache::is_masked_swa(kv.n_swa(), kv.swa(), pc, p_tok))) {
+                  want = alibi ? -static_cast<float>(std::abs(static_cast<int64_t>(pc) - p_tok))
+                               : 0.0f;
+                }
+              }
+              const float got = m[r * n_kv + j];
+              ASSERT_EQ(std::bit_cast<uint32_t>(got), std::bit_cast<uint32_t>(want))
+                  << "swa " << static_cast<int>(t) << " n_swa " << n_swa << " causal " << causal
+                  << " alibi " << alibi << " row " << r << " cell " << j;
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 // --- contexts ---------------------------------------------------------------------

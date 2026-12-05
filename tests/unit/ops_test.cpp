@@ -223,6 +223,48 @@ TEST_P(SetColsTest, WritesTransposedV) {
   EXPECT_EQ(snapshot(buf), before);
 }
 
+// set_cols writes blocks of 64 tokens dimension by dimension (M11,
+// docs/benchmarks.md): more than two blocks, cells out of order and in both
+// streams, a padded source row stride; every element of every cell is
+// checked, the untouched cells stay zero.
+TEST_P(SetColsTest, ManyTokensInBlocksAndAnyCellOrder) {
+  const auto [st, dt] = GetParam();
+  constexpr int64_t kv_size = 100;
+  constexpr int64_t n_embd = 8;
+  constexpr int64_t n_tok = 150;
+  const size_t es = dt == bk::dtype::f32 ? 4 : 2;
+  bk::buffer buf(static_cast<size_t>(kv_size * n_embd * 2) * es, bk::default_allocator());
+  const bk::tensor vt("v", dt, {kv_size, n_embd, 2, 1}, buf, 0);
+  const src_tensor src(st, n_embd, n_tok, 6);
+  std::vector<uint32_t> cells;
+  for (int64_t i = 0; i < n_tok; ++i) {
+    cells.push_back(static_cast<uint32_t>((i * 37 + 11) % (2 * kv_size)));  // a permutation
+  }
+  ASSERT_TRUE(bk::ops::set_cols(vt.view(), src.view, cells));
+  const bk::tensor_view v = vt.view();
+  std::vector<int64_t> token_of(2 * kv_size, -1);
+  for (int64_t i = 0; i < n_tok; ++i) {
+    token_of[cells[static_cast<size_t>(i)]] = i;
+  }
+  for (int64_t g = 0; g < 2 * kv_size; ++g) {
+    for (int64_t j = 0; j < n_embd; ++j) {
+      const std::byte* p =
+          static_cast<const std::byte*>(v.data) + static_cast<size_t>(g % kv_size) * v.nb[0] +
+          static_cast<size_t>(j) * v.nb[1] + static_cast<size_t>(g / kv_size) * v.nb[2];
+      float got = 0.0f;
+      if (dt == bk::dtype::f32) {
+        std::memcpy(&got, p, 4);
+      } else {
+        uint16_t h = 0;
+        std::memcpy(&h, p, 2);
+        got = bk::fp16_to_fp32(h);
+      }
+      const int64_t i = token_of[static_cast<size_t>(g)];
+      ASSERT_EQ(got, i < 0 ? 0.0f : value(i, j)) << "cell " << g << " dim " << j;
+    }
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(FloatCombos, SetColsTest,
                          ::testing::Combine(::testing::Values(bk::dtype::f32, bk::dtype::f16),
                                             ::testing::Values(bk::dtype::f32, bk::dtype::f16)),
